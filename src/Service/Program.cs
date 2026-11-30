@@ -16,6 +16,7 @@ using Azure.DataApiBuilder.Core.Telemetry;
 using Azure.DataApiBuilder.Core.Telemetry.Product;
 using Azure.DataApiBuilder.Mcp.Core;
 using Azure.DataApiBuilder.Mcp.Telemetry;
+using Azure.DataApiBuilder.Product;
 using Azure.DataApiBuilder.Service.Exceptions;
 using Azure.DataApiBuilder.Service.Telemetry;
 using Azure.DataApiBuilder.Service.Utilities;
@@ -28,6 +29,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.ApplicationInsights;
+using Microsoft.Extensions.Logging.Console;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Resources;
@@ -93,9 +95,56 @@ namespace Azure.DataApiBuilder.Service
             return StartEngineCore(args, runMcpStdio, mcpRole, productTelemetry, validateUrls: false);
         }
 
-        internal static bool StartEngineCore(string[] args, bool runMcpStdio, string? mcpRole,
-            EngineTelemetrySession productTelemetry, bool validateUrls)
+        // Only the CLI's actual preflight-approved handoff supplies linkage. No process-global
+        // markers are used, and the original public service entry points remain independent.
+        internal static bool StartEngine(string[] args, ProductTelemetryLaunchContext? launchContext, Action? startupFailureObserved = null)
+            => StartEngine(args, launchContext, EngineLaunchDependencies.Default,
+                startupFailureObserved: startupFailureObserved);
+
+        // Instance-scoped validation seam: tests exercise this same bootstrap and serving loop
+        // with an offline sender and local host transport, never a mutable static factory.
+        internal static bool StartEngine(string[] args, ProductTelemetryLaunchContext? launchContext,
+            EngineLaunchDependencies dependencies, Action? startupFailureObserved = null)
         {
+            bool stdio = McpStdioHelper.ShouldRunMcpStdio(args, out string? role);
+            string? configPath = null;
+            if (launchContext is not null)
+            {
+                try
+                {
+                    configPath = new ConfigurationBuilder().AddCommandLine(args).Build()["ConfigFileName"];
+                }
+                catch (Exception)
+                {
+                    // Optional correlation must not replace the application's parser behavior.
+                }
+            }
+
+            using EngineTelemetrySession productTelemetry = dependencies.SessionFactory(stdio, launchContext, configPath);
+            try
+            {
+                return StartEngineCore(args, stdio, role, productTelemetry, validateUrls: false, dependencies.ConfigureHost);
+            }
+            finally
+            {
+                if (productTelemetry.HasStartupFailed)
+                {
+                    try
+                    {
+                        startupFailureObserved?.Invoke();
+                    }
+                    catch (Exception)
+                    {
+                        // An optional observer cannot alter the legacy return/exception path.
+                    }
+                }
+            }
+        }
+
+        internal static bool StartEngineCore(string[] args, bool runMcpStdio, string? mcpRole,
+            EngineTelemetrySession productTelemetry, bool validateUrls, Func<IHostBuilder, IHostBuilder>? configureHost = null)
+        {
+            bool previousStandardErrorRouting = BootstrapLogger.WriteAllOutputToStandardError;
             try
             {
                 // Main's existing URL preflight belongs to the same bootstrap lifetime as
@@ -103,21 +152,19 @@ namespace Azure.DataApiBuilder.Service
                 if (validateUrls && !ValidateAspNetCoreUrls())
                 {
                     productTelemetry.StartupFailed(TelemetryFailureStage.Configuration);
-                    Console.Error.WriteLine("Invalid ASPNETCORE_URLS format. e.g.: ASPNETCORE_URLS=\"http://localhost:5000;https://localhost:5001\"");
+                    BootstrapLogger.Instance.LogError("Invalid ASPNETCORE_URLS format. e.g.: ASPNETCORE_URLS=\"http://localhost:5000;https://localhost:5001\"");
                     return false;
                 }
 
-                // Initialize log level EARLY, before building the host.
-                // This ensures logging filters are effective during the entire host build process.
-                // For MCP mode, we also read the config file early to check for log level override.
-                LogLevel initialLogLevel = GetLogLevelFromCommandLineArgsOrConfig(args, runMcpStdio, out bool isCliOverriding, out bool isConfigOverriding, out bool isLogLevelLegacy);
-
-                LogLevelProvider.SetInitialLogLevel(initialLogLevel, isCliOverriding, isConfigOverriding, isLogLevelLegacy);
+                LogLevel initialLogLevel = InitializeLogLevel(args, runMcpStdio);
 
                 // For MCP stdio mode, redirect Console.Out to keep stdout clean for JSON-RPC.
                 // MCP SDK uses Console.OpenStandardOutput() which gets the real stdout, unaffected by this redirect.
                 if (runMcpStdio)
                 {
+                    // stdout is reserved for the JSON-RPC protocol stream.
+                    BootstrapLogger.WriteAllOutputToStandardError = true;
+
                     // LogLevel.None suppresses diagnostic console output. An explicitly enabled
                     // product-telemetry notice still goes directly to stderr; it is not a log.
                     // Otherwise redirect to stderr so logs don't pollute JSON-RPC.
@@ -132,7 +179,10 @@ namespace Azure.DataApiBuilder.Service
                     }
                 }
 
-                using IHost host = CreateHostBuilderCore(args, runMcpStdio, mcpRole, productTelemetry).Build();
+                IHostBuilder hostBuilder = CreateHostBuilderCore(args, runMcpStdio, mcpRole, productTelemetry);
+                // Each runner owns host disposal: web Run/RunAsync disposes in its finally;
+                // the stdio helper drains the config loader and telemetry before disposing.
+                IHost host = (configureHost is null ? hostBuilder : configureHost(hostBuilder)).Build();
 
                 if (runMcpStdio)
                 {
@@ -155,22 +205,42 @@ namespace Azure.DataApiBuilder.Service
                 productTelemetry.StartupFailed();
                 // Do not log the exception here because exceptions raised during startup
                 // are already automatically written to the console.
-                Console.Error.WriteLine("Unable to launch the Data API builder engine.");
+                BootstrapLogger.Instance.LogError("Unable to launch the Data API builder engine.");
                 return false;
             }
             // Catch all remaining unhandled exceptions which may be due to server host operation.
             catch (Exception ex)
             {
                 productTelemetry.StartupFailed();
-                Console.Error.WriteLine($"Unable to launch the runtime due to: {ex}");
+                BootstrapLogger.Instance.LogError($"Unable to launch the runtime due to: {ex}");
                 return false;
             }
             finally
             {
+                // Stdio routing is scoped to this run; in-process hosts must not inherit it.
+                BootstrapLogger.WriteAllOutputToStandardError = previousStandardErrorRouting;
+
                 // Keep the synchronous public API: delivery awaits never capture the caller's
                 // SynchronizationContext, and graceful draining has a shared two-second budget.
                 productTelemetry.StopAsync().GetAwaiter().GetResult();
             }
+        }
+
+        /// <summary>
+        /// Resolves the initial log level from the engine args (and, in MCP stdio mode, the config file)
+        /// and applies it to <see cref="LogLevelProvider"/> and <see cref="Startup"/>.
+        /// Must run before the host is built so logging filters apply during host construction.
+        /// </summary>
+        /// <param name="args">Engine arguments that may contain --log-level or --LogLevel.</param>
+        /// <param name="runMcpStdio">Whether the engine runs in MCP stdio mode.</param>
+        /// <returns>The resolved initial log level.</returns>
+        public static LogLevel InitializeLogLevel(string[] args, bool runMcpStdio)
+        {
+            LogLevel initialLogLevel = GetLogLevelFromCommandLineArgsOrConfig(args, runMcpStdio, out bool isCliOverriding, out bool isConfigOverriding, out bool isLogLevelLegacy);
+            LogLevelProvider.SetInitialLogLevel(initialLogLevel, isCliOverriding, isConfigOverriding, isLogLevelLegacy);
+            Startup.MinimumLogLevel = LogLevelProvider.CurrentLogLevel;
+            Startup.IsCliOverriding = LogLevelProvider.IsCliOverriding;
+            return initialLogLevel;
         }
 
         // Compatibility overload used by external callers that do not pass the runMcpStdio flag.
@@ -213,48 +283,68 @@ namespace Azure.DataApiBuilder.Service
                             serviceProvider.GetRequiredService<McpStdioToolListChangedNotifier>());
                     }
                 })
-                .ConfigureLogging(logging =>
-                {
-                    // For MCP stdio mode, we need dynamic log level control via logging/setLevel.
-                    // Set framework minimum to Trace so all logs pass through to the dynamic filter.
-                    // The dynamic AddFilter() will do the actual filtering based on current level.
-                    // For non-MCP mode, use the configured level directly.
-                    if (runMcpStdio)
-                    {
-                        // Clear all default providers (Console, Debug, EventSource, EventLog)
-                        // to ensure stdout remains pure JSON-RPC for MCP protocol compliance.
-                        logging.ClearProviders();
-
-                        // Allow all logs through framework, filter dynamically
-                        logging.SetMinimumLevel(LogLevel.Trace);
-                    }
-                    else
-                    {
-                        logging.SetMinimumLevel(LogLevelProvider.CurrentLogLevel);
-                    }
-
-                    // Add filter for dynamic log level changes (e.g., via MCP logging/setLevel)
-                    logging.AddFilter(logLevel => LogLevelProvider.ShouldLog(logLevel));
-                    logging.AddFilter("Microsoft", logLevel => LogLevelProvider.ShouldLog(logLevel));
-                    logging.AddFilter("Microsoft.Hosting.Lifetime", logLevel => LogLevelProvider.ShouldLog(logLevel));
-
-                    // For MCP stdio mode, add the MCP logger provider to send logs as notifications
-                    if (runMcpStdio)
-                    {
-                        logging.AddProvider(new McpLoggerProvider(_mcpNotificationWriter));
-                    }
-                })
+                .ConfigureLogging(logging => ConfigureHostLogging(logging, runMcpStdio))
                 .ConfigureWebHostDefaults(webBuilder =>
                 {
-                    // LogLevelProvider was already initialized in StartEngine before CreateHostBuilder.
-                    // Use the already-set values to avoid re-parsing args.
-                    Startup.MinimumLogLevel = LogLevelProvider.CurrentLogLevel;
-                    Startup.IsCliOverriding = LogLevelProvider.IsCliOverriding;
+                    // Startup log level was already set by InitializeLogLevel in StartEngine.
                     ILoggerFactory loggerFactory = GetLoggerFactoryForLogLevel(Startup.MinimumLogLevel, stdio: runMcpStdio);
                     ILogger<Startup> startupLogger = loggerFactory.CreateLogger<Startup>();
                     DisableHttpsRedirectionIfNeeded(args);
                     webBuilder.UseStartup(builder => new Startup(builder.Configuration, startupLogger) { ProductTelemetry = productTelemetry });
                 });
+        }
+
+        /// <summary>
+        /// Configures the web host's logging pipeline.
+        /// For MCP stdio mode all default providers are cleared (stdout is reserved for
+        /// JSON-RPC) and the framework minimum is lowered to Trace so the dynamic filter
+        /// alone decides what is emitted. Otherwise the console provider already registered
+        /// by <see cref="Host.CreateDefaultBuilder(string[])"/> is reused - no second provider
+        /// is added - and only its formatter options are adjusted so every entry is prefixed
+        /// with an ISO 8601 UTC timestamp.
+        /// </summary>
+        /// <param name="logging">Logging builder supplied by the host.</param>
+        /// <param name="runMcpStdio">True when running as an MCP stdio server.</param>
+        public static void ConfigureHostLogging(ILoggingBuilder logging, bool runMcpStdio)
+        {
+            // For MCP stdio mode, we need dynamic log level control via logging/setLevel.
+            // Set framework minimum to Trace so all logs pass through to the dynamic filter.
+            // The dynamic AddFilter() will do the actual filtering based on current level.
+            // For non-MCP mode, use the configured level directly.
+            if (runMcpStdio)
+            {
+                // Clear all default providers (Console, Debug, EventSource, EventLog)
+                // to ensure stdout remains pure JSON-RPC for MCP protocol compliance.
+                logging.ClearProviders();
+
+                // Allow all logs through framework, filter dynamically
+                logging.SetMinimumLevel(LogLevel.Trace);
+            }
+            else
+            {
+                logging.SetMinimumLevel(LogLevelProvider.CurrentLogLevel);
+
+                // The console provider registered by Host.CreateDefaultBuilder() is reused as-is;
+                // only its formatter is configured so no second provider is registered (which would
+                // emit every entry twice). ConsoleLoggerOptions.FormatterName must be set explicitly
+                // when no console format was configured (AddUtcTimestampConsoleFormatter does so):
+                // when it is left unset the provider ignores the registered formatters and derives its
+                // behavior from ConsoleLoggerOptions' own (obsolete) properties instead, which would
+                // silently drop the timestamp. An explicitly configured "json"/"systemd" format keeps its
+                // record structure through the matching DAB formatter, which supplies the timestamp.
+                logging.AddUtcTimestampConsoleFormatter();
+            }
+
+            // Add filter for dynamic log level changes (e.g., via MCP logging/setLevel)
+            logging.AddFilter(logLevel => LogLevelProvider.ShouldLog(logLevel));
+            logging.AddFilter("Microsoft", logLevel => LogLevelProvider.ShouldLog(logLevel));
+            logging.AddFilter("Microsoft.Hosting.Lifetime", logLevel => LogLevelProvider.ShouldLog(logLevel));
+
+            // For MCP stdio mode, add the MCP logger provider to send logs as notifications
+            if (runMcpStdio)
+            {
+                logging.AddProvider(new McpLoggerProvider(_mcpNotificationWriter));
+            }
         }
 
         /// <summary>
@@ -501,7 +591,11 @@ namespace Azure.DataApiBuilder.Service
                         // When LogLevel.None, skip the console logger entirely for true silence.
                         if (LogLevelProvider.CurrentLogLevel != LogLevel.None)
                         {
-                            builder.AddConsole(options =>
+                            builder.AddConsole();
+                            builder.AddUtcTimestampConsoleFormatter();
+                            // Route all levels to stderr to keep stdout clean for MCP JSON-RPC.
+                            // Uses Services.Configure (not a second AddConsole) so no second provider is registered.
+                            builder.Services.Configure<ConsoleLoggerOptions>(options =>
                             {
                                 options.LogToStandardErrorThreshold = LogLevel.Trace;
                             });
@@ -510,6 +604,7 @@ namespace Azure.DataApiBuilder.Service
                     else
                     {
                         builder.AddConsole();
+                        builder.AddUtcTimestampConsoleFormatter();
                     }
                 });
         }
@@ -528,7 +623,7 @@ namespace Azure.DataApiBuilder.Service
             ParseResult result = GetParseResult(cmd, args);
             if (result.Tokens.Count - result.UnmatchedTokens.Count - result.UnparsedTokens.Count > 0)
             {
-                Console.WriteLine("Redirecting to https is disabled.");
+                BootstrapLogger.Instance.LogInformation("Redirecting to https is disabled.");
                 IsHttpsRedirectionDisabled = true;
                 return;
             }

@@ -316,6 +316,7 @@ public class AuthorizationResolver : IAuthorizationResolver
             // this will help in copying over permissions from anonymous role to authenticated role.
             HashSet<string> allowedColumnsForAnonymousRole = new();
             string dataSourceName = runtimeConfig.GetDataSourceNameFromEntityName(entityName);
+            DatabaseType databaseType = runtimeConfig.GetDataSourceFromEntityName(entityName).DatabaseType;
             ISqlMetadataProvider metadataProvider = _metadataProviderFactory.GetMetadataProvider(dataSourceName);
             foreach (EntityPermission permission in entity.Permissions)
             {
@@ -324,6 +325,7 @@ public class AuthorizationResolver : IAuthorizationResolver
                 EntityAction[] entityActions = permission.Actions;
                 foreach (EntityAction entityAction in entityActions)
                 {
+                    RuntimeConfigValidator.ValidateCreatePolicy(databaseType, entity.Source.Type, entityAction, entityName, role);
                     EntityActionOperation operation = entityAction.Action;
                     OperationMetadata operationToColumn = new();
 
@@ -808,6 +810,62 @@ public class AuthorizationResolver : IAuthorizationResolver
         // Remove occurrences of @item. directives
         processedPolicy = processedPolicy.Replace(FIELD_PREFIX, "");
         return new ResolvedDatabasePolicy(processedPolicy, claimValues);
+    }
+
+    /// <summary>
+    /// Returns the field names a database policy references through "@item.", skipping single-quoted
+    /// literals, in which a doubled quote is an escaped quote.
+    /// </summary>
+    internal static IEnumerable<string> GetFieldReferencesInDatabasePolicy(string? policy)
+    {
+        if (string.IsNullOrEmpty(policy))
+        {
+            yield break;
+        }
+
+        int index = 0;
+        while (index < policy.Length)
+        {
+            if (policy[index] == '\'')
+            {
+                index++;
+                while (index < policy.Length)
+                {
+                    if (policy[index++] != '\'')
+                    {
+                        continue;
+                    }
+
+                    if (index < policy.Length && policy[index] == '\'')
+                    {
+                        index++;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                continue;
+            }
+
+            if (string.CompareOrdinal(policy, index, FIELD_PREFIX, 0, FIELD_PREFIX.Length) != 0)
+            {
+                index++;
+                continue;
+            }
+
+            int fieldStart = index + FIELD_PREFIX.Length;
+            index = fieldStart;
+            while (index < policy.Length && (char.IsAsciiLetterOrDigit(policy[index]) || policy[index] == '_'))
+            {
+                index++;
+            }
+
+            if (index > fieldStart)
+            {
+                yield return policy[fieldStart..index];
+            }
+        }
     }
 
     /// <summary>

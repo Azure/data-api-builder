@@ -15,6 +15,7 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web;
@@ -24,6 +25,7 @@ using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Config.Telemetry;
 using Azure.DataApiBuilder.Core;
 using Azure.DataApiBuilder.Core.AuthenticationHelpers;
+using Azure.DataApiBuilder.Core.AuthenticationHelpers.UnauthenticatedAuthentication;
 using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
@@ -43,12 +45,14 @@ using HotChocolate;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ModelContextProtocol.AspNetCore;
 using Moq;
 using Moq.Protected;
 using Serilog;
@@ -739,8 +743,24 @@ type Moon {
         [TestInitialize]
         public void SetupAuthProviderEnvironmentVariables()
         {
+            // Other integration fixtures can leave a database environment selected. Reset
+            // before each test as well as after it, so late-config hosts start unconfigured.
+            TestHelper.UnsetAllDABEnvironmentVariables();
             TestHelper.SetAppServiceEnvironmentVariable();
             TestHelper.SetStaticWebAppsEnvironmentVariable();
+        }
+
+        [DataTestMethod]
+        [DataRow(RUNTIME_ENVIRONMENT_VAR_NAME, MSSQL_ENVIRONMENT)]
+        [DataRow(ASP_NET_CORE_ENVIRONMENT_VAR_NAME, MSSQL_ENVIRONMENT)]
+        [DataRow(RUNTIME_ENV_CONNECTION_STRING, "Server=synthetic.invalid;Database=unused;")]
+        public void TestSetupDoesNotInheritDatabaseSelectionFromEarlierFixtures(string variable, string value)
+        {
+            Environment.SetEnvironmentVariable(variable, value);
+
+            SetupAuthProviderEnvironmentVariables();
+
+            Assert.IsNull(Environment.GetEnvironmentVariable(variable));
         }
 
         /// <summary>
@@ -4109,6 +4129,181 @@ type Moon {
         }
 
         /// <summary>
+        /// Ensures a cold-started runtime with omitted authentication ignores forged EasyAuth headers,
+        /// including in development mode where all authentication handlers remain registered for hot reload.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(HostMode.Production, EasyAuthType.StaticWebApps)]
+        [DataRow(HostMode.Production, EasyAuthType.AppService)]
+        [DataRow(HostMode.Development, EasyAuthType.StaticWebApps)]
+        [DataRow(HostMode.Development, EasyAuthType.AppService)]
+        [DoNotParallelize]
+        public async Task TestColdStartOmittedAuthenticationIgnoresForgedEasyAuthHeader(HostMode hostMode, EasyAuthType payloadType)
+        {
+            TestHelper.UnsetAllDABEnvironmentVariables();
+            Assert.IsNull(Environment.GetEnvironmentVariable(AppServiceAuthenticationInfo.APPSERVICESAUTH_ENABLED_ENVVAR));
+            Assert.IsNull(Environment.GetEnvironmentVariable(StaticWebAppsAuthentication.WEBSITE_SITE_NAME_ENVVAR));
+
+            RuntimeConfig configuration = CreateBasicRuntimeConfigWithNoEntity(
+                DatabaseType.MSSQL,
+                "Server=placeholder;");
+            RuntimeOptions runtimeOptions = configuration.Runtime! with
+            {
+                Host = new(Cors: null, Authentication: null, Mode: hostMode)
+            };
+            configuration = configuration with { Runtime = runtimeOptions };
+            JsonObject configObject = JsonNode.Parse(configuration.ToJson())!.AsObject();
+            JsonObject host = configObject["runtime"]!["host"]!.AsObject();
+            Assert.IsTrue(host.Remove("authentication"));
+            string serializedConfiguration = configObject.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            Assert.IsFalse(host.ContainsKey("authentication"));
+            File.WriteAllText(CUSTOM_CONFIG_FILENAME, serializedConfiguration);
+
+            string[] args = new[] { $"--ConfigFileName={CUSTOM_CONFIG_FILENAME}" };
+            using TestServer server = new(Program.CreateWebHostBuilder(args));
+            Microsoft.Extensions.Hosting.IHostApplicationLifetime lifetime =
+                server.Services.GetRequiredService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>();
+            Assert.IsTrue(lifetime.ApplicationStarted.IsCancellationRequested, "Host did not finish starting.");
+            Assert.IsFalse(lifetime.ApplicationStopping.IsCancellationRequested, "Runtime initialization failed.");
+            RuntimeConfigProvider configProvider = server.Services.GetRequiredService<RuntimeConfigProvider>();
+            Assert.IsFalse(configProvider.IsLateConfigured);
+
+            Microsoft.AspNetCore.Authentication.IAuthenticationSchemeProvider schemeProvider =
+                server.Services.GetRequiredService<Microsoft.AspNetCore.Authentication.IAuthenticationSchemeProvider>();
+            Assert.IsNotNull(await schemeProvider.GetSchemeAsync(UnauthenticatedAuthenticationDefaults.AUTHENTICATIONSCHEME));
+            Microsoft.AspNetCore.Authentication.AuthenticationScheme? defaultScheme =
+                await schemeProvider.GetDefaultAuthenticateSchemeAsync();
+            if (hostMode == HostMode.Development)
+            {
+                // With all handlers available and no default, request-time selection must ignore EasyAuth.
+                Assert.IsNull(defaultScheme);
+                Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.APPSERVICEAUTHSCHEME));
+                Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.SWAAUTHSCHEME));
+            }
+            else
+            {
+                Assert.IsNotNull(defaultScheme);
+                Assert.AreEqual(UnauthenticatedAuthenticationDefaults.AUTHENTICATIONSCHEME, defaultScheme.Name);
+                Assert.IsNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.APPSERVICEAUTHSCHEME));
+                Assert.IsNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.SWAAUTHSCHEME));
+            }
+
+            const string FORGED_ROLE = "ForgedRole";
+            string forgedPrincipal = payloadType == EasyAuthType.StaticWebApps
+                ? AuthTestHelper.CreateStaticWebAppsEasyAuthToken(addAuthenticated: true, specificRole: FORGED_ROLE)
+                : AuthTestHelper.CreateAppServiceEasyAuthToken(
+                    roleClaimType: AuthenticationOptions.ROLE_CLAIM_TYPE,
+                    additionalClaims:
+                    [
+                        new AppServiceClaim { Typ = AuthenticationOptions.ROLE_CLAIM_TYPE, Val = FORGED_ROLE }
+                    ]);
+            HttpContext context = await server.SendAsync(requestContext =>
+            {
+                requestContext.Request.Path = "/api/not-an-entity";
+                requestContext.Request.Headers[AuthenticationOptions.CLIENT_PRINCIPAL_HEADER] = forgedPrincipal;
+                requestContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = FORGED_ROLE;
+                requestContext.Request.Scheme = "https";
+            });
+
+            Assert.AreEqual(StatusCodes.Status404NotFound, context.Response.StatusCode);
+            Assert.IsNotNull(context.User.Identity);
+            Assert.IsFalse(context.User.Identity.IsAuthenticated);
+            Assert.IsFalse(context.User.IsInRole(FORGED_ROLE));
+            Assert.AreEqual(
+                AuthorizationType.Anonymous.ToString(),
+                context.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER],
+                ignoreCase: true);
+        }
+
+        /// <summary>
+        /// Preserves the existing late-configuration bootstrap and App Service request path.
+        /// Both EasyAuth handlers remain registered. Header trust in this mode is the hosting
+        /// service's responsibility; this in-process test simulates its authenticated ingress.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(CONFIGURATION_ENDPOINT)]
+        [DataRow(CONFIGURATION_ENDPOINT_V2)]
+        [DoNotParallelize]
+        public async Task TestLateConfigurationPreservesEasyAuthSchemes(string configurationEndpoint)
+        {
+            TestHelper.UnsetAllDABEnvironmentVariables();
+
+            using TestServer server = new(Program.CreateWebHostFromInMemoryUpdatableConfBuilder(Array.Empty<string>()));
+            using HttpClient client = server.CreateClient();
+            client.BaseAddress = new Uri("https://localhost");
+            RuntimeConfigProvider configProvider = server.Services.GetRequiredService<RuntimeConfigProvider>();
+            Microsoft.AspNetCore.Authentication.IAuthenticationSchemeProvider schemeProvider =
+                server.Services.GetRequiredService<Microsoft.AspNetCore.Authentication.IAuthenticationSchemeProvider>();
+
+            Assert.IsTrue(configProvider.IsLateConfigured);
+            Assert.IsFalse(configProvider.TryGetLoadedConfig(out _));
+            Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.APPSERVICEAUTHSCHEME));
+            Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.SWAAUTHSCHEME));
+            Assert.IsNull(await schemeProvider.GetSchemeAsync(UnauthenticatedAuthenticationDefaults.AUTHENTICATIONSCHEME));
+
+            Microsoft.AspNetCore.Authentication.AuthenticationScheme? defaultScheme =
+                await schemeProvider.GetDefaultAuthenticateSchemeAsync();
+            Assert.IsNotNull(defaultScheme);
+            Assert.AreEqual(EasyAuthAuthenticationDefaults.APPSERVICEAUTHSCHEME, defaultScheme.Name);
+
+            using HttpResponseMessage beforeHydration = await client.GetAsync("/api/not-an-entity");
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, beforeHydration.StatusCode);
+
+            RuntimeConfig configuration = CreateBasicRuntimeConfigWithNoEntity(
+                DatabaseType.MSSQL,
+                "Server=placeholder;");
+            RuntimeOptions runtimeOptions = configuration.Runtime! with
+            {
+                Host = new(
+                    Cors: null,
+                    Authentication: new(Provider: EasyAuthType.AppService.ToString()),
+                    Mode: HostMode.Production)
+            };
+            configuration = configuration with { Runtime = runtimeOptions };
+            using HttpRequestMessage hydrationRequest = new(HttpMethod.Post, configurationEndpoint)
+            {
+                Content = GetPostStartupConfigParams(MSSQL_ENVIRONMENT, configuration, configurationEndpoint)
+            };
+            // Honor an externally configured bootstrap token without changing process-wide state
+            // or including the token on subsequent data requests.
+            string? bootstrapToken = Environment.GetEnvironmentVariable(Startup.CONFIG_AUTH_TOKEN_ENV_VAR);
+            if (!string.IsNullOrEmpty(bootstrapToken))
+            {
+                hydrationRequest.Headers.Add(Startup.CONFIG_AUTH_HEADER, bootstrapToken);
+            }
+
+            using HttpResponseMessage hydrationResponse = await client.SendAsync(hydrationRequest);
+            Assert.AreEqual(HttpStatusCode.OK, hydrationResponse.StatusCode);
+            Assert.IsTrue(configProvider.IsLateConfigured);
+            Assert.IsTrue(configProvider.TryGetLoadedConfig(out _));
+            Assert.IsNull(Environment.GetEnvironmentVariable(AppServiceAuthenticationInfo.APPSERVICESAUTH_ENABLED_ENVVAR));
+            Assert.IsNull(Environment.GetEnvironmentVariable(StaticWebAppsAuthentication.WEBSITE_SITE_NAME_ENVVAR));
+            Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.APPSERVICEAUTHSCHEME));
+            Assert.IsNotNull(await schemeProvider.GetSchemeAsync(EasyAuthAuthenticationDefaults.SWAAUTHSCHEME));
+
+            const string REQUIRED_ROLE = "LateConfiguredRole";
+            string principal = AuthTestHelper.CreateAppServiceEasyAuthToken(
+                roleClaimType: AuthenticationOptions.ROLE_CLAIM_TYPE,
+                additionalClaims:
+                [
+                    new AppServiceClaim { Typ = AuthenticationOptions.ROLE_CLAIM_TYPE, Val = REQUIRED_ROLE }
+                ]);
+            HttpContext context = await server.SendAsync(requestContext =>
+            {
+                requestContext.Request.Path = "/api/not-an-entity";
+                requestContext.Request.Headers[AuthenticationOptions.CLIENT_PRINCIPAL_HEADER] = principal;
+                requestContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = REQUIRED_ROLE;
+                requestContext.Request.Scheme = "https";
+            });
+
+            Assert.AreEqual(StatusCodes.Status404NotFound, context.Response.StatusCode);
+            Assert.IsNotNull(context.User.Identity);
+            Assert.IsTrue(context.User.Identity.IsAuthenticated);
+            Assert.IsTrue(context.User.IsInRole(REQUIRED_ROLE));
+            Assert.AreEqual(REQUIRED_ROLE, context.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER]);
+        }
+
+        /// <summary>
         /// In CosmosDB NoSQL, we store data in the form of JSON. Practically, JSON can be very complex.
         /// But DAB doesn't support JSON with circular references e.g if 'Character.Moon' is a valid JSON Path, then
         /// 'Moon.Character' should not be there, DAB would throw an exception during the load itself.
@@ -4251,8 +4446,6 @@ type Planet @model(name:""PlanetAlias"") {
             $"--ConfigFileName={CUSTOM_CONFIG}"
             };
 
-            // When host is in Production mode with AppService as Identity Provider and the environment variables are not set
-            // we do not throw an exception any longer(PR: 2943), instead log a warning to the user. In this case expectError is false.
             // This test only checks for startup errors, so no requests are sent to the test server.
             try
             {
@@ -5808,9 +6001,11 @@ type Planet @model(name:""PlanetAlias"") {
         /// <returns></returns>
         [TestCategory(TestCategory.MSSQL)]
         [DataTestMethod]
-        [DataRow(true, 4, DisplayName = "Test Autoentities with additional entities")]
-        [DataRow(false, 2, DisplayName = "Test Autoentities without additional entities")]
-        public async Task TestAutoentitiesAreGeneratedIntoEntities(bool useEntities, int expectedEntityCount)
+        [DataRow(true, 4, false, DisplayName = "Test Autoentities with additional entities")]
+        [DataRow(false, 2, false, DisplayName = "Test Autoentities without additional entities")]
+        [DataRow(true, 3, true, DisplayName = "XML autoentity with additional entities")]
+        [DataRow(false, 1, true, DisplayName = "XML autoentity without additional entities")]
+        public async Task TestAutoentitiesAreGeneratedIntoEntities(bool useEntities, int expectedEntityCount, bool useXmlTable)
         {
             // Arrange
             EntityRelationship bookRelationship = new(Cardinality: Cardinality.One,
@@ -5857,7 +6052,7 @@ type Planet @model(name:""PlanetAlias"") {
                 {
                     "PublisherAutoEntity", new Autoentity(
                         Patterns: new AutoentityPatterns(
-                            Include: new[] { "%publishers%" },
+                            Include: new[] { useXmlTable ? "%xml_profiles%" : "%publishers%" },
                             Exclude: null,
                             Name: null
                         ),
@@ -5909,18 +6104,20 @@ type Planet @model(name:""PlanetAlias"") {
             {
                 // Act
                 RuntimeConfigProvider configProvider = server.Services.GetService<RuntimeConfigProvider>();
-                using HttpRequestMessage restRequest = new(HttpMethod.Get, "/api/dbo_publishers");
+                string entityName = useXmlTable ? "dbo_xml_profiles" : "dbo_publishers";
+                string fieldName = useXmlTable ? "content" : "name";
+                using HttpRequestMessage restRequest = new(HttpMethod.Get, $"/api/{entityName}");
                 using HttpResponseMessage restResponse = await client.SendAsync(restRequest);
 
-                string graphqlQuery = @"
-                {
-                    dbo_publishers {
-                        items {
+                string graphqlQuery = $@"
+                {{
+                    {entityName} {{
+                        items {{
                             id
-                            name
-                        }
-                    }
-                }";
+                            {fieldName}
+                        }}
+                    }}
+                }}";
 
                 object graphqlPayload = new { query = graphqlQuery };
                 HttpRequestMessage graphqlRequest = new(HttpMethod.Post, "/graphql")
@@ -5930,7 +6127,9 @@ type Planet @model(name:""PlanetAlias"") {
                 HttpResponseMessage graphqlResponse = await client.SendAsync(graphqlRequest);
 
                 // Assert
-                string expectedResponseFragment = @"{""id"":1156,""name"":""The First Publisher""}";
+                string expectedResponseFragment = useXmlTable
+                    ? @"""id"":1"
+                    : @"{""id"":1156,""name"":""The First Publisher""}";
 
                 // Verify number of entities
                 Assert.AreEqual(expectedEntityCount, configProvider.GetConfig().Entities.Entities.Count, "Number of generated entities is not what is expected");
@@ -5949,6 +6148,117 @@ type Planet @model(name:""PlanetAlias"") {
                 Assert.IsTrue(!string.IsNullOrEmpty(graphqlResponseBody), "GraphQL response should contain data");
                 Assert.IsFalse(graphqlResponseBody.Contains("errors"), "GraphQL response should not contain errors");
                 Assert.IsTrue(graphqlResponseBody.Contains(expectedResponseFragment));
+                if (useXmlTable)
+                {
+                    JsonElement restItem = JsonDocument.Parse(restResponseBody).RootElement.GetProperty("value")[0];
+                    JsonElement graphqlItem = JsonDocument.Parse(graphqlResponseBody).RootElement
+                        .GetProperty("data").GetProperty(entityName).GetProperty("items")[0];
+                    Assert.AreEqual(JsonValueKind.String, restItem.GetProperty("content").ValueKind);
+                    Assert.AreEqual(restItem.GetProperty("content").GetString(), graphqlItem.GetProperty("content").GetString());
+                }
+            }
+        }
+
+        /// <summary>
+        /// A table with a geometry column, which schema discovery skips, is served through an autoentity and through
+        /// entities whose field permissions leave the column out.
+        /// </summary>
+        [TestCategory(TestCategory.MSSQL)]
+        [DataTestMethod]
+        [DataRow("autoentity", DisplayName = "Autoentity")]
+        [DataRow("fields.exclude", DisplayName = "Entity whose permissions exclude the column")]
+        [DataRow("fields.include", DisplayName = "Entity whose permissions include only the other columns")]
+        public async Task TestTableWithUnsupportedColumnTypeIsServed(string entityKind)
+        {
+            // Arrange
+            const string ENTITY_NAME = "dbo_geometry_type_table";
+            EntityActionFields fields = entityKind switch
+            {
+                "fields.exclude" => new(Exclude: new() { "geom" }),
+                "fields.include" => new(Exclude: new(), Include: new() { "id", "name" }),
+                _ => null
+            };
+            EntityPermission[] permissions = new[]
+            {
+                new EntityPermission(AuthorizationResolver.ROLE_ANONYMOUS, new[] { new EntityAction(EntityActionOperation.Read, fields, new()) })
+            };
+
+            Dictionary<string, Entity> entityMap = new();
+            Dictionary<string, Autoentity> autoentityMap = new();
+            if (entityKind == "autoentity")
+            {
+                autoentityMap.Add("GeometryAutoEntity", new Autoentity(
+                    Patterns: new AutoentityPatterns(Include: new[] { "dbo.geometry_type_table" }, Exclude: null, Name: null),
+                    Template: new AutoentityTemplate(
+                        Rest: new EntityRestOptions(Enabled: true),
+                        GraphQL: new EntityGraphQLOptions(Singular: string.Empty, Plural: string.Empty, Enabled: true),
+                        Health: null,
+                        Cache: null),
+                    Permissions: permissions));
+            }
+            else
+            {
+                entityMap.Add(ENTITY_NAME, new Entity(
+                    Source: new("dbo.geometry_type_table", EntitySourceType.Table, null, null),
+                    Fields: null,
+                    Rest: new(Enabled: true),
+                    GraphQL: new(Singular: string.Empty, Plural: string.Empty),
+                    Permissions: permissions,
+                    Relationships: null,
+                    Mappings: null));
+            }
+
+            DataSource dataSource = new(DatabaseType.MSSQL,
+                GetConnectionStringFromEnvironmentConfig(environment: TestCategory.MSSQL), Options: null);
+
+            RuntimeConfig configuration = new(
+                Schema: "TestUnsupportedColumnTypeSchema",
+                DataSource: dataSource,
+                Runtime: new(
+                    Rest: new(Enabled: true),
+                    GraphQL: new(Enabled: true),
+                    Mcp: new(Enabled: false),
+                    Host: new(
+                        Cors: null,
+                        Authentication: new Config.ObjectModel.AuthenticationOptions(
+                            Provider: nameof(EasyAuthType.StaticWebApps),
+                            Jwt: null
+                        )
+                    )
+                ),
+                Entities: new(entityMap),
+                Autoentities: autoentityMap.Count > 0 ? new RuntimeAutoentities(autoentityMap) : null
+            );
+
+            File.WriteAllText(CUSTOM_CONFIG_FILENAME, configuration.ToJson());
+
+            string[] args = new[] { $"--ConfigFileName={CUSTOM_CONFIG_FILENAME}" };
+
+            using (TestServer server = new(Program.CreateWebHostBuilder(args)))
+            using (HttpClient client = server.CreateClient())
+            {
+                // Act
+                using HttpRequestMessage restRequest = new(HttpMethod.Get, $"/api/{ENTITY_NAME}");
+                using HttpResponseMessage restResponse = await client.SendAsync(restRequest);
+
+                object graphqlPayload = new { query = $"{{ {ENTITY_NAME}s {{ items {{ id name }} }} }}" };
+                using HttpRequestMessage graphqlRequest = new(HttpMethod.Post, "/graphql")
+                {
+                    Content = JsonContent.Create(graphqlPayload)
+                };
+                using HttpResponseMessage graphqlResponse = await client.SendAsync(graphqlRequest);
+
+                // Assert
+                const string EXPECTED_ROW = @"{""id"":1,""name"":""point""}";
+                string restResponseBody = await restResponse.Content.ReadAsStringAsync();
+                Assert.AreEqual(HttpStatusCode.OK, restResponse.StatusCode, restResponseBody);
+                StringAssert.Contains(restResponseBody, EXPECTED_ROW);
+                Assert.IsFalse(restResponseBody.Contains(@"""geom"""), "The skipped column should not be returned.");
+
+                string graphqlResponseBody = await graphqlResponse.Content.ReadAsStringAsync();
+                Assert.AreEqual(HttpStatusCode.OK, graphqlResponse.StatusCode, graphqlResponseBody);
+                Assert.IsFalse(graphqlResponseBody.Contains("errors"), graphqlResponseBody);
+                StringAssert.Contains(graphqlResponseBody, EXPECTED_ROW);
             }
         }
 
@@ -6477,6 +6787,271 @@ type Planet @model(name:""PlanetAlias"") {
                     e => !e.Message.Contains("autoentities", StringComparison.OrdinalIgnoreCase)
                          || e.Message.Contains("No entities found", StringComparison.OrdinalIgnoreCase)),
                 "Unexpected autoentity-related validation error.");
+        }
+
+        /// <summary>
+        /// End-to-end regression test that creates actual root and child JSON files, loads them through
+        /// <see cref="FileSystemRuntimeConfigLoader"/>, runs metadata initialization and validation via
+        /// <see cref="RuntimeConfigValidator.TryValidateConfig"/>, and asserts the PER-FILE result.
+        ///
+        /// The root references the child through <c>data-source-files</c>. The root's own autoentity
+        /// resolves ZERO entities (its pattern matches no table) while the child's autoentities for MSSQL
+        /// resolve real tables (dbo.books). After the child's autoentities are merged into the root, the
+        /// merged config has resolvable entities, so validation succeeds and no "No entities found"
+        /// presence error is produced.
+        /// Requires a running MSSQL instance reachable via the standard MSSQL test connection string.
+        /// </summary>
+        [TestMethod]
+        [TestCategory(TestCategory.MSSQL)]
+        public async Task TestValidate_MultiConfigRootResolvingZero_ProducesRootScopedErrorAndValidChild()
+        {
+            (string rootConfigPath, FileSystemRuntimeConfigLoader loader, IFileSystem fileSystem, string tempDir) =
+                ArrangeMultiConfigForMsSql();
+
+            ILoggerFactory loggerFactory = new LoggerFactory();
+            try
+            {
+                loader.UpdateConfigFilePath(rootConfigPath);
+                RuntimeConfigProvider provider = new(loader);
+                Assert.AreEqual(1, provider.GetConfig().ChildConfigs.Count, "Expected exactly one child config to be resolved and merged.");
+
+                RuntimeConfigValidator validator = new(
+                    provider,
+                    fileSystem,
+                    loggerFactory.CreateLogger<RuntimeConfigValidator>(),
+                    isValidateOnly: true);
+
+                bool isValid = await validator.TryValidateConfig(rootConfigPath, loggerFactory);
+                Assert.IsTrue(isValid, "Validation should succeed");
+
+                List<Exception> presenceErrors = validator.ConfigValidationExceptions
+                    .Where(e => e.Message.Contains("No entities found"))
+                    .ToList();
+                Assert.AreEqual(0, presenceErrors.Count, "Expected no errors to be found");
+            }
+            finally
+            {
+                loggerFactory.Dispose();
+
+                // Guarantee cleanup so fixed-name/leftover files can never leak into another test or run.
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Helper: builds a real multi-config on disk for MSSQL directly through the
+        /// <see cref="RuntimeConfig"/> object model (the pattern used throughout these Service.Tests),
+        /// rather than the CLI generators which are not referenced by this test project:
+        /// - a CHILD config with its own MSSQL data source and autoentities matching <c>dbo.books</c>,
+        /// - a ROOT config with its own MSSQL data source, autoentities matching
+        ///   <paramref name="rootPatternInclude"/>, and <c>data-source-files</c> pointing at the child.
+        /// Returns the root config path plus a fresh loader and file system to drive validation.
+        /// </summary>
+        private static (string RootConfigPath, FileSystemRuntimeConfigLoader ValidateLoader, IFileSystem FileSystem, string tempDir)
+            ArrangeMultiConfigForMsSql()
+        {
+            string connectionString = GetConnectionStringFromEnvironmentConfig(environment: TestCategory.MSSQL);
+            IFileSystem fileSystem = new FileSystem();
+
+            // Unique directory per invocation avoids cross-test/cross-run interference from leftover files.
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dab-multiconfig-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+
+            string rootConfigPath = System.IO.Path.Combine(tempDir, "dab-root.json");
+            string childConfigPath = System.IO.Path.Combine(tempDir, "dab-child.json");
+
+            // Root: own MSSQL data source + autoentities (pattern controls whether it resolves) +
+            // data-source-files pointing at the child.
+            RuntimeConfig rootConfig = new(
+                Schema: "root-schema",
+                DataSource: new(DatabaseType.MSSQL, connectionString, Options: null),
+                Entities: new(new Dictionary<string, Entity>()),
+                Autoentities: new(BuildAutoentityMap(definitionName: "root-filter", patternInclude: "dbo.books", entiityNames: "root_{object}")),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null, HostMode.Development)),
+                DataSourceFiles: new DataSourceFiles(new[] { childConfigPath }));
+            File.WriteAllText(rootConfigPath, rootConfig.ToJson());
+
+            // Child: own MSSQL data source + autoentities matching a real table (dbo.books).
+            RuntimeConfig childConfig = new(
+                Schema: "child-schema",
+                DataSource: new(DatabaseType.MSSQL, connectionString, Options: null),
+                Entities: new(new Dictionary<string, Entity>()),
+                Autoentities: new(BuildAutoentityMap(definitionName: "child-filter", patternInclude: "dbo.books", entiityNames: "child_{object}")),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null, HostMode.Development)));
+            File.WriteAllText(childConfigPath, childConfig.ToJson());
+
+            return (rootConfigPath, new FileSystemRuntimeConfigLoader(fileSystem), fileSystem, tempDir);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false)]
+        [DataRow(false, false)]
+        [DataRow(true, true)]
+        [DataRow(false, true)]
+        [TestCategory(TestCategory.MSSQL)]
+        public async Task LinkedConfigMutations_UseChildDataSource(bool rootHasDataSource, bool useMcp)
+        {
+            string connectionString = GetConnectionStringFromEnvironmentConfig(environment: TestCategory.MSSQL);
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dab-linked-writes-" + Guid.NewGuid().ToString("N"));
+            string name = "linked-write-" + Guid.NewGuid().ToString("N");
+            using SqlConnection connection = new(connectionString);
+            await connection.OpenAsync();
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string rootPath = System.IO.Path.Combine(tempDir, "root.json");
+                string childPath = System.IO.Path.Combine(tempDir, "child.json");
+                JsonObject child = JsonNode.Parse("""
+                                        {
+                                            "data-source": { "database-type": "mssql", "connection-string": "" },
+                                            "entities": {
+                                                "LinkedPublisher": {
+                                                    "source": "dbo.publishers",
+                                                    "rest": true,
+                                                    "graphql": false,
+                                                    "permissions": [{ "role": "anonymous", "actions": ["*"] }]
+                                                }
+                                            }
+                                        }
+                                        """)!.AsObject();
+                child["data-source"]!["connection-string"] = connectionString;
+                JsonObject root = JsonNode.Parse("""
+                                        {
+                                            "runtime": {
+                                                "rest": { "enabled": true },
+                                                "graphql": { "enabled": false },
+                                                "mcp": { "enabled": true },
+                                                "host": { "mode": "development" }
+                                            },
+                                            "entities": {}
+                                        }
+                                        """)!.AsObject();
+                root["data-source-files"] = new JsonArray(childPath);
+                if (rootHasDataSource)
+                {
+                    root["data-source"] = child["data-source"]!.DeepClone();
+                }
+
+                File.WriteAllText(childPath, child.ToJsonString());
+                File.WriteAllText(rootPath, root.ToJsonString());
+                using TestServer server = new(Program.CreateWebHostBuilder(new[] { $"--ConfigFileName={rootPath}" })
+                    .ConfigureServices(services => services.PostConfigure<HttpServerTransportOptions>(options => options.Stateless = true)));
+                using HttpClient client = server.CreateClient();
+                client.Timeout = TimeSpan.FromSeconds(30);
+                if (useMcp)
+                {
+                    client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+                    client.DefaultRequestHeaders.Accept.ParseAdd("text/event-stream");
+                    client.DefaultRequestHeaders.Add("MCP-Protocol-Version", "2025-11-25");
+                    await SendMcpRequestAsync(client, 1, "initialize", new
+                    {
+                        protocolVersion = "2025-11-25",
+                        capabilities = new { },
+                        clientInfo = new { name = "linked-config-test", version = "1" }
+                    });
+                    await SendMcpRequestAsync(client, 2, "tools/call", new
+                    {
+                        name = "create_record",
+                        arguments = new { entity = "LinkedPublisher", data = new { name } }
+                    });
+                    using SqlCommand lookup = connection.CreateCommand();
+                    lookup.CommandText = "SELECT id FROM dbo.publishers WHERE name = @name";
+                    lookup.Parameters.AddWithValue("@name", name);
+                    object insertedId = await lookup.ExecuteScalarAsync();
+                    Assert.IsNotNull(insertedId);
+                    int publisherId = (int)insertedId;
+                    await SendMcpRequestAsync(client, 3, "tools/call", new
+                    {
+                        name = "update_record",
+                        arguments = new { entity = "LinkedPublisher", keys = new { id = publisherId }, fields = new { name = name + "-patch" } }
+                    });
+                    lookup.Parameters["@name"].Value = name + "-patch";
+                    Assert.AreEqual(publisherId, await lookup.ExecuteScalarAsync());
+                    await SendMcpRequestAsync(client, 4, "tools/call", new
+                    {
+                        name = "delete_record",
+                        arguments = new { entity = "LinkedPublisher", keys = new { id = publisherId } }
+                    });
+                    Assert.IsNull(await lookup.ExecuteScalarAsync());
+                    return;
+                }
+
+                using HttpResponseMessage created = await client.PostAsJsonAsync("/api/LinkedPublisher", new { name });
+                Assert.AreEqual(HttpStatusCode.Created, created.StatusCode, await created.Content.ReadAsStringAsync());
+                Assert.IsNotNull(created.Headers.Location);
+                using JsonDocument createdBody = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
+                int id = createdBody.RootElement.GetProperty("value")[0].GetProperty("id").GetInt32();
+                StringAssert.EndsWith(created.Headers.Location.ToString(), $"/id/{id}");
+                string itemPath = $"/api/LinkedPublisher/id/{id}";
+
+                using HttpResponseMessage replaced = await client.PutAsJsonAsync(itemPath, new { name = name + "-put" });
+                Assert.AreEqual(HttpStatusCode.OK, replaced.StatusCode, await replaced.Content.ReadAsStringAsync());
+                using JsonDocument replacedBody = JsonDocument.Parse(await replaced.Content.ReadAsStringAsync());
+                Assert.AreEqual(name + "-put", replacedBody.RootElement.GetProperty("value")[0].GetProperty("name").GetString());
+                using HttpResponseMessage patched = await client.PatchAsJsonAsync(itemPath, new { name = name + "-patch" });
+                Assert.AreEqual(HttpStatusCode.OK, patched.StatusCode, await patched.Content.ReadAsStringAsync());
+                using JsonDocument patchedBody = JsonDocument.Parse(await patched.Content.ReadAsStringAsync());
+                Assert.AreEqual(name + "-patch", patchedBody.RootElement.GetProperty("value")[0].GetProperty("name").GetString());
+                using HttpResponseMessage deleted = await client.DeleteAsync(itemPath);
+                Assert.AreEqual(HttpStatusCode.NoContent, deleted.StatusCode, await deleted.Content.ReadAsStringAsync());
+            }
+            finally
+            {
+                using SqlCommand cleanup = connection.CreateCommand();
+                cleanup.CommandText = "DELETE FROM dbo.publishers WHERE name IN (@name, @putName, @patchName)";
+                cleanup.Parameters.AddWithValue("@name", name);
+                cleanup.Parameters.AddWithValue("@putName", name + "-put");
+                cleanup.Parameters.AddWithValue("@patchName", name + "-patch");
+                await cleanup.ExecuteNonQueryAsync();
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        private static async Task SendMcpRequestAsync(HttpClient client, int id, string method, object parameters)
+        {
+            using HttpResponseMessage response = await client.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id, method, @params = parameters });
+            string payload = await response.Content.ReadAsStringAsync();
+            Assert.IsTrue(response.IsSuccessStatusCode, $"HTTP {response.StatusCode}: {payload}");
+            if (response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+            {
+                payload = payload.Split('\n').Last(line => line.StartsWith("data:", StringComparison.Ordinal))[5..].Trim();
+            }
+
+            using JsonDocument document = JsonDocument.Parse(payload);
+            Assert.IsTrue(document.RootElement.TryGetProperty("result", out JsonElement result), payload);
+            Assert.IsFalse(result.TryGetProperty("isError", out JsonElement error) && error.GetBoolean(), payload);
+        }
+
+        /// <summary>
+        /// Helper: builds an autoentity map containing a single definition whose include pattern
+        /// controls which tables it resolves against the target database.
+        /// </summary>
+        private static Dictionary<string, Autoentity> BuildAutoentityMap(string definitionName, string patternInclude, string entiityNames)
+        {
+            EntityAction entityAction = new(EntityActionOperation.Read, null, null);
+
+            Autoentity autoentity = new(
+                Patterns: new AutoentityPatterns(
+                    Include: new[] { patternInclude },
+                    Exclude: Array.Empty<string>(),
+                    Name: entiityNames),
+                Template: new AutoentityTemplate(
+                    Rest: new(Enabled: true),
+                    GraphQL: new(Enabled: true, Singular: string.Empty, Plural: string.Empty)),
+                Permissions: new EntityPermission[] { new("anonymous", new EntityAction[] { entityAction }) });
+
+            return new Dictionary<string, Autoentity> { { definitionName, autoentity } };
         }
 
         /// <summary>

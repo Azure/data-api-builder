@@ -1428,6 +1428,14 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
+        /// Builds the query used to discover a stored procedure's result set.
+        /// </summary>
+        protected virtual string BuildStoredProcedureResultDetailsQuery(string schemaName, string storedProcedureName)
+        {
+            return SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery($"{schemaName}.{storedProcedureName}");
+        }
+
+        /// <summary>
         /// Queries DB to get the result fields name and type to
         /// populate the result set definition for entities specified as stored procedures
         /// </summary>
@@ -1441,8 +1449,7 @@ namespace Azure.DataApiBuilder.Core.Services
             string dbStoredProcedureName = $"{schemaName}.{storedProcedureName}";
             // Generate query to get result set details
             // of the stored procedure.
-            string queryForResultSetDetails = SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery(
-                dbStoredProcedureName);
+            string queryForResultSetDetails = BuildStoredProcedureResultDetailsQuery(schemaName, storedProcedureName);
 
             // Execute the query to get columns' details.
             JsonArray? resultArray = await QueryExecutor.ExecuteQueryAsync(

@@ -59,6 +59,15 @@ namespace Azure.DataApiBuilder.Core.Services
             RegisteredApplication = RegisteredApplication.DataApiBuilder
         };
 
+        /// <inheritdoc/>
+        protected override string BuildStoredProcedureResultDetailsQuery(string schemaName, string storedProcedureName)
+        {
+            // DWSQL executes the name as a batch, so each identifier must be quoted separately.
+            return GetDatabaseType() == DatabaseType.DWSQL
+                ? SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery(GetTableNameWithSchemaPrefix(schemaName, storedProcedureName))
+                : base.BuildStoredProcedureResultDetailsQuery(schemaName, storedProcedureName);
+        }
+
         /// <summary>
         /// Takes a string version of an SQL Server data type (also applies to Azure SQL DB)
         /// and returns its .NET common language runtime (CLR) counterpart

@@ -493,7 +493,7 @@ namespace Azure.DataApiBuilder.Core.Services
             StoredProcedureDefinition storedProcedureDefinition,
             CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
             DataTable procedureMetadata;
             string[] procedureRestrictions = new string[NUMBER_OF_RESTRICTIONS];
@@ -1428,6 +1428,14 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
+        /// Builds the query used to discover a stored procedure's result set.
+        /// </summary>
+        protected virtual string BuildStoredProcedureResultDetailsQuery(string schemaName, string storedProcedureName)
+        {
+            return SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery($"{schemaName}.{storedProcedureName}");
+        }
+
+        /// <summary>
         /// Queries DB to get the result fields name and type to
         /// populate the result set definition for entities specified as stored procedures
         /// </summary>
@@ -1441,8 +1449,7 @@ namespace Azure.DataApiBuilder.Core.Services
             string dbStoredProcedureName = $"{schemaName}.{storedProcedureName}";
             // Generate query to get result set details
             // of the stored procedure.
-            string queryForResultSetDetails = SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery(
-                dbStoredProcedureName);
+            string queryForResultSetDetails = BuildStoredProcedureResultDetailsQuery(schemaName, storedProcedureName);
 
             // Execute the query to get columns' details.
             JsonArray? resultArray = await QueryExecutor.ExecuteQueryAsync(
@@ -1877,6 +1884,12 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
+        /// Creates an unopened connection for metadata discovery and connection validation.
+        /// </summary>
+        /// <returns>A new database connection.</returns>
+        protected virtual ConnectionT CreateConnection() => new();
+
+        /// <summary>
         /// This method attempts to open a database connection using the provided connection string.
         /// If the connection fails to open, it catches the exception and throws a DataApiBuilderException.
         /// It is specifically used to validate the connection string provided in the runtime configuration
@@ -1885,7 +1898,7 @@ namespace Azure.DataApiBuilder.Core.Services
         private async Task ValidateDatabaseConnection(
             CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
             await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
                 conn,
@@ -1921,7 +1934,7 @@ namespace Azure.DataApiBuilder.Core.Services
             string tableName,
             CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             // If connection string is set to empty string
             // we throw here to avoid having to sort out
             // complicated db specific exception messages.
@@ -2407,7 +2420,7 @@ namespace Azure.DataApiBuilder.Core.Services
             string tableName,
             CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
             await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
                 conn,

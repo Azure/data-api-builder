@@ -32,8 +32,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             properties["api"] = "mcp";
             EngineTelemetryEvent copy = record with { Sequence = record.Sequence + 1 };
 
-            Assert.IsTrue(record.IsSynthetic);
-            Assert.IsTrue(copy.IsSynthetic);
+            Assert.IsFalse(record.IsSynthetic);
+            Assert.IsFalse(copy.IsSynthetic);
             Assert.AreEqual("rest", record.Properties["api"]);
             Assert.AreSame(record.Properties, copy.Properties);
             Assert.AreEqual(record.EventId, copy.EventId);
@@ -339,7 +339,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             await delivery.StopAsync().WaitAsync(_testTimeout);
             Assert.AreEqual(3, exporter.Attempts.Count);
             Assert.IsTrue(exporter.Attempts.All(attempt => ReferenceEquals(record, attempt)));
-            Assert.IsTrue(exporter.Attempts.All(attempt => attempt.EventId == record.EventId && attempt.IsSynthetic));
+            Assert.IsTrue(exporter.Attempts.All(attempt => attempt.EventId == record.EventId && !attempt.IsSynthetic));
             Assert.AreEqual(1L, delivery.DroppedEvents, "Successful retries must not increment loss per attempt.");
             Assert.IsFalse(exporter.HadOverlappingExports);
         }

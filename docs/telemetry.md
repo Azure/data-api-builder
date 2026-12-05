@@ -12,7 +12,7 @@ Set `DAB_TELEMETRY_OPT_OUT` to `1` or `true` before the CLI or engine starts. Va
 
 ## Rollout label
 
-Every event currently carries `dab_is_synthetic=true` while the initial release rollout is validated. Exclude this marker from real-usage reporting until a later release removes it; Azure does not filter it automatically.
+Events carry `dab_is_synthetic=false`. Events sent while the initial release rollout was validated carry `true`; exclude those from real-usage reporting. Azure does not filter them automatically.
 
 ## Delivery
 
@@ -63,7 +63,7 @@ Microsoft Privacy Statement: https://go.microsoft.com/fwlink/?LinkId=521839
 
 All custom property keys **as sent** start with `dab_`. The shared exporter adds the prefix once; already-prefixed keys are unchanged. Dots remain part of the name, for example `dab_runtime.rest.effective`. Only the top-level key changes: property values, including JSON strings and their nested keys, are not rewritten. The shared mapping also turns a CLI `option_<name>` key into `dab_option_<name>`; this does not add CLI fields to engine events. Names must remain unique after prefixing and fit the 150-character ingestion limit, or the event is rejected rather than truncated.
 
-All events include `dab_schema_version` (`"1"`), `dab_event_id` (random UUID), `dab_process_session_id` (random UUID per CLI invocation or engine run), `dab_sequence` (positive within-session integer), `dab_occurred_at` (full UTC round-trip timestamp, not a coarse time bucket), and `dab_is_synthetic` (`"true"`). Engine events additionally include `dab_config_epoch` (accepted configuration epoch, or `0` before acceptance); CLI events omit it. Available API identity includes `dab_api_id` and `dab_api_id_stability` (`newly_saved`, `reused`, `ephemeral`). `dab_sender_dropped_events` is the sender loss count observed when the event is created. Retries preserve immutable event metadata. Application Insights stores custom property values as strings; receipt time belongs to the backend, not client occurrence time.
+All events include `dab_schema_version` (`"1"`), `dab_event_id` (random UUID), `dab_process_session_id` (random UUID per CLI invocation or engine run), `dab_sequence` (positive within-session integer), `dab_occurred_at` (full UTC round-trip timestamp, not a coarse time bucket), and `dab_is_synthetic` (`"false"`; `"true"` only on events from the rollout validation). Engine events additionally include `dab_config_epoch` (accepted configuration epoch, or `0` before acceptance); CLI events omit it. Available API identity includes `dab_api_id` and `dab_api_id_stability` (`newly_saved`, `reused`, `ephemeral`). `dab_sender_dropped_events` is the sender loss count observed when the event is created. Retries preserve immutable event metadata. Application Insights stores custom property values as strings; receipt time belongs to the backend, not client occurrence time.
 
 Explicit CLI launches also carry `dab_parent_cli_session_id`, available `dab_installation_id`, `dab_installation_id_stability`, and `dab_launch_source` on engine events, beginning with `dab/engine.process_started` and including startup failure. Direct engine runs omit these fields. An accepted root different from the explicitly handed-off root cannot inherit its API identity.
 

@@ -78,7 +78,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                     CollectionAssert.AreEqual(new[] { "dab/engine.process_started", "dab/engine.startup_failed", "dab/engine.stopped" },
                         exporter.Records.Select(record => record.Name).ToArray());
                     Assert.AreEqual("configuration", exporter.Records.Single(record => record.Name == "dab/engine.startup_failed").Properties["failure_stage"]);
-                    Assert.IsTrue(exporter.Records.All(record => record.IsSynthetic && record.ConfigurationEpoch == 0));
+                    Assert.IsTrue(exporter.Records.All(record => !record.IsSynthetic && record.ConfigurationEpoch == 0));
                 }
                 else
                 {
@@ -320,7 +320,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 Assert.AreEqual(value, actual.GetString(), key);
             }
 
-            Assert.AreEqual("true", properties.GetProperty("dab_is_synthetic").GetString());
+            Assert.AreEqual("false", properties.GetProperty("dab_is_synthetic").GetString());
             Assert.AreEqual("1", properties.GetProperty("dab_config_epoch").GetString());
             Assert.IsTrue(properties.TryGetProperty("dab_event_id", out _));
             Assert.IsTrue(properties.TryGetProperty("dab_startup_ms", out _));
@@ -775,7 +775,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.IsTrue(keys.All(key => key.StartsWith("dab_", StringComparison.Ordinal)), "Every custom property is product-prefixed on the wire.");
             Assert.AreEqual(keys.Length, keys.Distinct(StringComparer.Ordinal).Count(), "The serialized JSON must not contain duplicate property names.");
             Assert.IsTrue(keys.All(key => key.Length <= 150), "The prefix counts toward the ingestion limit.");
-            Assert.AreEqual("true", properties.GetProperty("dab_is_synthetic").GetString());
+            Assert.AreEqual("false", properties.GetProperty("dab_is_synthetic").GetString());
             Assert.IsTrue(EngineTelemetrySdkTransportHandler.HasOnlyApprovedEnvelopeTags(envelope.GetRawText()));
         }
 

@@ -132,26 +132,37 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         [DataRow("false")]
         [DataRow("1")]
         [DataRow(" true ")]
-        public void MissingStatisticsPrerequisiteRejectsBeforeSdkInitialization(string? value)
+        public async Task ProductSenderDisablesSdkStatisticsWithoutCustomerSettings(string? value)
         {
-            foreach (string variable in new[]
-            {
+            string[] variables =
+            [
                 EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE,
                 EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE
-            })
+            ];
+            Dictionary<string, string?> original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+            RecordingHandler handler = new();
+            try
             {
-                string? original = Environment.GetEnvironmentVariable(variable);
-                using RecordingHandler handler = new();
-                try
+                foreach (string variable in variables)
                 {
                     Environment.SetEnvironmentVariable(variable, value);
-                    Assert.ThrowsException<InvalidOperationException>(() => CreateExporter(handler));
-                    Assert.AreEqual(0, handler.Requests.Count);
-                    Assert.AreEqual(value, Environment.GetEnvironmentVariable(variable));
                 }
-                finally
+
+                using EngineTelemetryApplicationInsightsExporter exporter = CreateExporter(handler);
+                foreach (string variable in variables)
                 {
-                    Environment.SetEnvironmentVariable(variable, original);
+                    Assert.AreEqual("true", Environment.GetEnvironmentVariable(variable),
+                        "The product sender must turn SDK self-reporting off before the SDK initializes.");
+                }
+
+                Assert.IsTrue(await exporter.ExportAsync(CreateEvent(), CancellationToken.None));
+                Assert.AreEqual(1, handler.Requests.Count);
+            }
+            finally
+            {
+                foreach ((string name, string? previous) in original)
+                {
+                    Environment.SetEnvironmentVariable(name, previous);
                 }
             }
         }
@@ -401,27 +412,22 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         }
 
         [DataTestMethod]
-        [DataRow(null, CONNECTION_STRING, null, "true", "true")]
-        [DataRow("false", CONNECTION_STRING, null, "true", "true")]
-        [DataRow("1", null, null, "true", "true")]
-        [DataRow("1", "invalid-routing", null, "true", "true")]
-        [DataRow("1", CONNECTION_STRING, "1", "true", "true")]
-        [DataRow("1", CONNECTION_STRING, " true ", "true", "true")]
-        [DataRow("1", CONNECTION_STRING, null, null, "true")]
-        [DataRow("1", CONNECTION_STRING, null, "false", "true")]
-        [DataRow("1", CONNECTION_STRING, null, "true", null)]
-        [DataRow("1", CONNECTION_STRING, null, "true", "false")]
+        [DataRow(null, CONNECTION_STRING, null)]
+        [DataRow("false", CONNECTION_STRING, null)]
+        [DataRow("1", null, null)]
+        [DataRow("1", "invalid-routing", null)]
+        [DataRow("1", CONNECTION_STRING, "1")]
+        [DataRow("1", CONNECTION_STRING, " true ")]
         public void MissingOrVetoedPrerequisitesLeaveStandaloneCollectionDisabled(
-            string? testMode, string? connectionString, string? optOut, string? statsbeat, string? sdkStats)
+            string? testMode, string? connectionString, string? optOut)
         {
+            // Source-built engines embed no release destination, so only test mode could enable them.
             string[] variables =
             [
                 EngineTelemetryHosting.TEST_MODE_VARIABLE, EngineTelemetryHosting.CONNECTION_STRING_VARIABLE,
-                ProductTelemetryPolicy.OPT_OUT_ENV_VAR,
-                EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE,
-                EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE
+                ProductTelemetryPolicy.OPT_OUT_ENV_VAR
             ];
-            string?[] values = [testMode, connectionString, optOut, statsbeat, sdkStats];
+            string?[] values = [testMode, connectionString, optOut];
             Dictionary<string, string?> original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
             try
             {

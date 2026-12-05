@@ -2,7 +2,7 @@
 
 See the [public telemetry overview](../telemetry.md) for collection, privacy, opt-out and identity guidance. This guide contains the full field contract, SDK restrictions and validation prerequisites.
 
-Engine product telemetry is **off by default in every build**. Phase 1 is limited to explicitly enabled, environment-variable-selected synthetic validation in a dedicated process. DataX integration and live-batch validation are deferred until phase 2; neither is a phase-1 acceptance requirement. The existing live-cloud harness is documented below for reference, not as a step to run during phase 1. Customer-configured logs, traces, metrics and telemetry destinations are separate.
+Microsoft release builds collect engine product telemetry by default; builds from source embed no destination and send nothing. Customer-configured logs, traces, metrics and telemetry destinations are separate.
 
 ## What "synthetic" means
 
@@ -11,37 +11,33 @@ Synthetic means **deliberately generated test activity**, not real customer usag
 | Use of the term | Meaning |
 | --- | --- |
 | Test fixtures | Made-up configuration, rows, queries and errors. Recognizable sentinel values help detect accidental collection. |
-| Product test-mode switch | `DAB_PRODUCT_TELEMETRY_TEST_MODE` permits the current validation-only path. It does not generate test data or change application requests. |
+| Product test-mode switch | `DAB_PRODUCT_TELEMETRY_TEST_MODE` routes a process to an explicit validation destination instead of the release destination. It does not generate test data or change application requests. |
 | Internal controls | `EnableSyntheticCollection` / `enableSyntheticCollection` enable internal collectors and sessions for validation; their defaults are off. |
 | Event marker | Current event/window objects have `IsSynthetic=true`. The exporter writes `dab_is_synthetic=true` and rejects nonsynthetic events. Queries must explicitly exclude this custom marker from real-usage reporting; Azure does not do that automatically. |
 | Local exporter tests | Fake HTTP/exporters and names such as `synthetic.invalid` exercise serialization without contacting Azure. They are distinct from live-cloud tests. |
-| Live test-runner opt-in | `DAB_TELEMETRY_CLOUD_TEST=1` allows the `EngineTelemetryCloud` test to send to an explicitly supplied destination. This is a test-harness safeguard, not another customer-facing product setting. Live-batch execution is deferred to phase 2. |
+| Live test-runner opt-in | `DAB_TELEMETRY_CLOUD_TEST=1` allows the `EngineTelemetryCloud` test to send to an explicitly supplied destination. This is a test-harness safeguard, not another customer-facing product setting. |
 
-**The switch and marker do not anonymize or sanitize data, enforce a test-only database, or grant privacy approval.** Enabling test mode against real customer traffic would mislabel it as test traffic. Use an isolated fixture and destination; all field restrictions still apply. The marker is not a Microsoft-internal classification or an Azure availability-test marker. Likewise, a resource's synthetic-data-only tag is an administrative label, not an ingestion filter.
-
-This temporary validation opt-in is not the intended production enablement policy. Production requires reviewed enablement and event classification, not asking customers to set a test-mode variable.
+**The switch and marker do not anonymize or sanitize data, enforce a test-only database, or grant privacy approval.** During the initial release rollout, release builds also mark every event `dab_is_synthetic=true`, so the marker alone does not separate test activity from customer usage; use an isolated validation destination. The marker is not a Microsoft-internal classification or an Azure availability-test marker. Likewise, a resource's synthetic-data-only tag is an administrative label, not an ingestion filter.
 
 ## Selecting a validation destination
 
-The current destination and enablement contract uses only environment variables in a dedicated synthetic test process. These prerequisites describe the supported configuration; they do not authorize a phase-1 live batch.
+Release builds send to the destination embedded at build time. Test mode routes a process to an explicit validation destination instead:
 
 | Variable | Value / purpose |
 | --- | --- |
-| `DAB_PRODUCT_TELEMETRY_TEST_MODE` | `1` or `true` explicitly enables synthetic validation. A destination alone never enables collection. |
-| `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` | The complete connection string copied from the chosen Application Insights resource. This is independent of `APPLICATIONINSIGHTS_CONNECTION_STRING` and the customer's runtime telemetry configuration. |
-| `APPLICATIONINSIGHTS_STATSBEAT_DISABLED` | Exactly `true` (case-insensitive, no surrounding whitespace), set before the dedicated validation process starts. Suppresses Microsoft's SDK-health/usage stream for this validation phase. |
-| `APPLICATIONINSIGHTS_SDKSTATS_DISABLED` | Exactly `true` (case-insensitive, no surrounding whitespace), set before process startup. Separately suppresses the SDK's customer-facing delivery counters and their metadata detection. |
+| `DAB_PRODUCT_TELEMETRY_TEST_MODE` | `1` or `true` selects `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` instead of the release destination. |
+| `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` | The complete connection string copied from the chosen Application Insights resource. In test mode, a missing or invalid value sends nothing: there is no fallback to the release destination or to `APPLICATIONINSIGHTS_CONNECTION_STRING`. |
 | `DAB_TELEMETRY_OPT_OUT` | `1` or `true` overrides enablement. Values are trimmed and `true` is case-insensitive. |
 
-Changing only `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` and restarting the process selects another instance. There is no compiled-in test or production destination and no automatic fallback to customer configuration. The resource must permit connection-string/key-based ingestion; the current adapter does not obtain Entra tokens.
+Changing only `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` and restarting a test-mode process selects another instance. There is no automatic fallback to customer configuration. The resource must permit connection-string/key-based ingestion; the current adapter does not obtain Entra tokens.
 
 The connection string needs a nonempty GUID instrumentation key and an explicit HTTPS ingestion endpoint (or a supported Azure endpoint suffix). Credential-bearing extensions, malformed endpoints and redirects are rejected. Do not commit connection strings or paste credentials into diagnostics. Azure management access is needed to create/manage/query the destination, not for every engine installation to send telemetry.
 
 The product adapter uses **OpenTelemetry .NET with `Azure.Monitor.OpenTelemetry.Exporter` 1.9.0**. A private logger factory emits explicit custom events to `AzureMonitorLogExporter`; the SDK owns Application Insights serialization and response interpretation. No automatic request/dependency collectors, host logging providers, SDK batch processor or event disk spool are registered. The existing DAB delivery worker calls the synchronous SDK exporter; no task is created per event.
 
-**The two SDK statistics opt-outs are temporary validation prerequisites, not requirements for sending custom events to Application Insights.** Statsbeat normally reports SDK health/usage to Microsoft; customer-facing SDK stats report delivery counters to the configured resource. Both can perform metadata detection outside DAB's current allowlist. DAB checks that both are disabled before initializing the product SDK and otherwise leaves product collection off. It never sets environment variables or `AppContext` switches. Do not apply these opt-outs to an unrelated customer host: SDKs in the same process can observe them too.
+The SDK's own statistics (Statsbeat and SDK stats) stay off without user settings. SDK 1.9.0 has no public per-exporter switch and reads `APPLICATIONINSIGHTS_STATSBEAT_DISABLED` and `APPLICATIONINSIGHTS_SDKSTATS_DISABLED` once when it first initializes, so the product sender sets both to `true` for its process before creating the SDK exporter. Any other Azure Monitor exporter in the same process observes them too.
 
-SDK 1.9.0 shares transmitters by connection string and caches some process configuration. Separate adapter objects do not guarantee independent transport, settings or lifetime when another exporter uses the same routing. This phase supports a dedicated synthetic standalone process, not arbitrary embedded coexistence. Public embedded collection and production collection remain off pending their explicit policy and SDK-isolation review. Switching the Application Insights connection string changes the destination, not the event contract or identities; no OneCollector/Aria migration is implied.
+SDK 1.9.0 shares transmitters by connection string and caches some process configuration. Separate adapter objects do not guarantee independent transport, settings or lifetime when another exporter uses the same routing. Switching the Application Insights connection string changes the destination, not the event contract or identities; no OneCollector/Aria migration is implied.
 
 ## Enablement, notice and reset
 
@@ -55,7 +51,7 @@ SDK 1.9.0 shares transmitters by connection string and caches some process confi
 - The umbrella opt-out also prevents the DAB-added database Application Name segment, including its version marker. Recognizable existing DAB segments are removed at configuration load while customer prefixes are retained. Ambiguous/truncated customer text is not destructively guessed. The legacy `DAB_TELEMETRY_APPNAME_OPT_OUT` used alone retains its previous version-only behavior.
 - Cosmos DB clients also omit DAB's additional Application Name/user-agent suffix under the umbrella opt-out; the Cosmos SDK's own identification is unchanged.
 
-The shared engine/CLI [notice text](../telemetry.md#notice) is unchanged. Its full Learn more URL currently targets [the public page on the main branch](https://github.com/Azure/data-api-builder/blob/main/docs/telemetry.md), so these documentation changes appear at that target after merge to main. It is not a link to the current PR branch or an `aka.ms` redirect. The Microsoft Privacy Statement URL is also unchanged. The notice does not change the synthetic-only gate or per-enabled-run timing.
+The shared engine/CLI [notice text](../telemetry.md#enablement-notice-and-reset) is CELA-approved. Its full Learn more URL currently targets [the public page on the main branch](https://github.com/Azure/data-api-builder/blob/main/docs/telemetry.md), so these documentation changes appear at that target after merge to main. It is not a link to the current PR branch or an `aka.ms` redirect. The Microsoft Privacy Statement URL is also unchanged.
 
 ## Collected fields
 
@@ -205,7 +201,7 @@ Delivery is bounded and memory-only: no event spool or restart replay. Export ha
 
 Identity resolution runs outside the session lock; an in-flight filesystem operation cannot hold up disable/shutdown or re-enable collection when it finishes. An older configuration acceptance finishing late cannot overwrite a newer acceptance. An already-cancelled stop discards without constructing final events, and cancellation from a later stop caller also cancels the shared pending drain. Filesystem calls themselves are best-effort and are not forcibly interrupted.
 
-Each attempt sends one event through the SDK. Attribute lengths/counts are bounded before SDK conversion; the transport rejects payloads above 64 KiB and response bodies above 16 KiB. SDK offline storage and pipeline retries are disabled, so the DAB worker owns the finite retry budget. The temporary endpoint guard refuses redirects. SDK success is not a guarantee of later storage or exactly-once delivery. It does not mean data was merely queued: this path has no SDK batch queue or offline backlog. Supported production handling of throttling/redirects and independent SDK lifetime remains part of the integration review.
+Each attempt sends one event through the SDK. Attribute lengths/counts are bounded before SDK conversion; the transport rejects payloads above 64 KiB and response bodies above 16 KiB. SDK offline storage and pipeline retries are disabled, so the DAB worker owns the finite retry budget. The temporary endpoint guard refuses redirects. SDK success is not a guarantee of later storage or exactly-once delivery. It does not mean data was merely queued: this path has no SDK batch queue or offline backlog.
 
 ## Local validation
 
@@ -230,11 +226,11 @@ The [test project](../../src/Service.Tests/Azure.DataApiBuilder.Service.Tests.cs
 
 Values are case-insensitive but must otherwise be exactly `true`: `1` and surrounding whitespace are not accepted. Setting them in a test method or after SDK initialization is too late because SDK settings can be cached. Keep them scoped to the dedicated test process, not user/machine settings or an unrelated customer host.
 
-If either prerequisite is missing, [the exporter test setup](../../src/Service.Tests/Telemetry/EngineTelemetryExporterTests.cs) fails explicitly in `RequireOfflineSdkTestEnvironment`, directing the runner to use the run settings and set both SDK statistics opt-outs before testhost startup. Correct the replacement settings and start a new testhost; do not remove the assertion or weaken the SDK gates. The product also leaves collection off when these prerequisites are absent and does not set the variables itself.
+If either prerequisite is missing, [the exporter test setup](../../src/Service.Tests/Telemetry/EngineTelemetryExporterTests.cs) fails explicitly in `RequireOfflineSdkTestEnvironment`, directing the runner to use the run settings and set both SDK statistics opt-outs before testhost startup. Correct the replacement settings and start a new testhost; do not remove the assertion or weaken the SDK gates. The product sender also sets both variables itself before creating an SDK exporter; tests set them earlier so every SDK instance in the shared testhost starts with statistics off.
 
 ### Deferred live-cloud harness (phase 2 reference)
 
-**Do not enable or run the live-cloud harness as part of phase-1 checks.** DataX integration and live-batch execution require separate phase-2 authorization. The following describes the existing harness and future receipt checks, not measured results or an instruction to send a batch now.
+The harness sends only to an explicitly supplied validation destination. The following describes the existing harness and its receipt checks, not measured results.
 
 The separately gated `EngineTelemetryCloud` test launches the exact standalone engine selected by `DAB_TELEMETRY_CLOUD_TEST_ENGINE`, using the approved `DAB_PRODUCT_TELEMETRY_CONNECTION_STRING` supplied privately in the test environment. It sets both SDK statistics opt-outs only in that child process. Without `DAB_TELEMETRY_CLOUD_TEST=1`, it skips before database/cloud activity. It creates and removes its own LocalDB fixture, performs two successful reads (including an empty result) and one rejected read, exercises excluded discovery/control calls, then closes stdin for graceful shutdown. Its receipt contains the engine hash, time window, random API identity and expected counts, not the connection string or fixture contents.
 

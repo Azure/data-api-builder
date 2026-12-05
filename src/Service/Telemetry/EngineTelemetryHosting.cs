@@ -49,9 +49,8 @@ namespace Azure.DataApiBuilder.Service.Telemetry
         private static EngineTelemetrySession CreateStandaloneCore(bool stdio, ProductTelemetryLaunchContext? launchContext,
             string? configPath)
         {
-            // Setting the destination alone never enables collection. These switches are only
-            // for deliberately synthetic validation before the production privacy gate opens.
-            if (!ProductTelemetryBootstrap.TryGetDestination(out ApplicationInsightsTelemetryDestination? destination))
+            if (!ProductTelemetryBootstrap.TryGetDestination(typeof(EngineTelemetryHosting).Assembly,
+                out ApplicationInsightsTelemetryDestination? destination))
             {
                 return EngineTelemetrySession.Create();
             }

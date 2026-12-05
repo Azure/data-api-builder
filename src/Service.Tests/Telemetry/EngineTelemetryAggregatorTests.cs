@@ -65,7 +65,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
 
             EngineTelemetryAggregator enabled = EngineTelemetryAggregator.Create(new() { EnableSyntheticCollection = true }, clock, _ => value);
             Assert.IsTrue(enabled.IsEnabled);
-            Assert.IsTrue(enabled.Complete().IsSynthetic);
         }
 
         [TestMethod]

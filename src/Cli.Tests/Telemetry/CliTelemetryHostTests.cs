@@ -810,7 +810,7 @@ namespace Cli.Tests.Telemetry
 
             IProductTelemetryEvent[] events = fixture.Events.Records.ToArray();
             Assert.AreEqual(3, events.OfType<CliTelemetryEvent>().Count(record => record.Name == COMMAND), "One init, one add, one top-level start/export.");
-            Assert.IsTrue(events.All(record => record.IsSynthetic && record.Properties["dab_api_id"] == fixture.ApiId.ToString("D")
+            Assert.IsTrue(events.All(record => !record.IsSynthetic && record.Properties["dab_api_id"] == fixture.ApiId.ToString("D")
                 && record.Properties["dab_installation_id"] == fixture.InstallationId.ToString("D")));
             Assert.AreEqual(events.Length, events.Select(record => record.EventId).Distinct().Count());
             CollectionAssert.AreEqual(fixture.SidecarBytes, File.ReadAllBytes(fixture.ConfigPath + ".dab-telemetry.json"),

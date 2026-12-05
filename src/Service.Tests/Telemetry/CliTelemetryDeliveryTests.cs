@@ -31,8 +31,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             properties["command"] = "start";
             CliTelemetryEvent copy = record with { Sequence = record.Sequence + 1 };
 
-            Assert.IsTrue(envelope.IsSynthetic);
-            Assert.IsTrue(copy.IsSynthetic);
+            Assert.IsFalse(envelope.IsSynthetic);
+            Assert.IsFalse(copy.IsSynthetic);
             Assert.AreEqual("init", envelope.Properties["command"]);
             Assert.AreSame(record.Properties, copy.Properties);
             Assert.AreEqual(envelope.EventId, copy.EventId);

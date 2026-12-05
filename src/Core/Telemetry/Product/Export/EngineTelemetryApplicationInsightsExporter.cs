@@ -101,7 +101,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
         private bool Export(IProductTelemetryEvent record, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(record);
-            if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested || !record.IsSynthetic)
+            if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
             {
                 return false;
             }

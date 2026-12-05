@@ -4,7 +4,7 @@ This is a **maintainer-oriented implementation note**, not a public/stable API s
 
 ## Boundaries
 
-This implementation adds CLI collection to the existing engine telemetry foundation, preserving the supported Azure Monitor exporter dependency, destination gate, privacy guard, API identity format and finite delivery behavior. Production collection remains off. The public [field and validation guide](../../../telemetry.md) describes the current emitted contract and the required linkability review.
+This implementation adds CLI collection to the existing engine telemetry foundation, preserving the supported Azure Monitor exporter dependency, destination gate, privacy guard, API identity format and finite delivery behavior. Microsoft release builds collect by default; builds from source embed no destination. The public [field and validation guide](../../../telemetry.md) describes the current emitted contract.
 
 | Boundary | Responsibility |
 | --- | --- |
@@ -26,7 +26,7 @@ MCP's packed Core dependency is exact, including prerelease versions. The pack t
 
 Sent event families are `dab/cli.*` and `dab/engine.*`. The shared exporter adds `dab_` exactly once to top-level custom property keys. Command fields are therefore `dab_command`, `dab_subcommand`, `dab_control`, `dab_outcome`, `dab_failure_category`, `dab_duration_ms`, `dab_database_type`, `dab_option_*` and `dab_configuration_context`; the launch source is `dab_launch_source`. Context follows the same mapping, including `dab_os_family`, `dab_os_version`, `dab_architecture` and `dab_dotnet_version`. Existing `dab_` IDs and `dab_version` remain unchanged. Dots are preserved. Keys must be unique after prefixing and fit the 150-character ingestion limit; a collision or overlong key rejects the event rather than truncating it. Values and nested JSON keys are not rewritten. The public guide inventories all 82 top-level engine snapshot properties and the engine event-specific sent keys separately from CLI context.
 
-The unchanged shared notice text is reproduced verbatim in [Enablement, notice and reset](../../../telemetry.md#enablement-notice-and-reset) as a **draft pending CELA review**, together with its per-invocation/direct-engine timing and linked-handoff deduplication rule. The [privacy-inventory rename ledger](../../../telemetry.md#privacy-inventory-rename-ledger) records the naming scope: no added telemetry fields, IDs or values, no bucket or duration changes, and no change to enablement, environment-selected routing, SDK prerequisites or the umbrella opt-out. No production/privacy approval or new live batch is implied.
+The CELA-approved shared notice text is reproduced verbatim in [Enablement, notice and reset](../../../telemetry.md#enablement-notice-and-reset), together with its per-invocation/direct-engine timing and linked-handoff deduplication rule.
 
 ## Ordering and lifecycle
 
@@ -78,7 +78,7 @@ The public service host-builder signature remains unchanged; its telemetry-aware
 | Bounded reliability | Main queue 256, three attempts, one-second SDK attempt; 250 ms ordinary CLI drain, two-second engine drain and independent two-second helper drains not joined by the parent. At most 16 launch reservations, eight retained destinations, no event spool. |
 | Current main compatibility | Retains ordered MCP metadata/authorization/registry publication, reload serialization, notifications and shutdown. Swallowed registry failures do not claim accepted telemetry epochs. |
 
-The phase-1 refinements are deliberate: synthetic validation rather than production activation, per-profile rather than hardware identity, and creation-time API identity after successful `init`. Public documentation and tests describe those semantics without treating random IDs as anonymous or copied state as evidence of distinct installations.
+The refinements are deliberate: per-profile rather than hardware identity, and creation-time API identity after successful `init`. Public documentation and tests describe those semantics without treating random IDs as anonymous or copied state as evidence of distinct installations.
 
 ## Validation limits
 

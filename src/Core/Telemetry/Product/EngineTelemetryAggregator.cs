@@ -34,8 +34,8 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product
         }
 
         /// <summary>
-        /// Default-off even in Release builds. The only enabling path is explicit internal
-        /// synthetic validation. Read the umbrella veto before clocks, counters, or identity work.
+        /// Default-off; only an enabled engine session creates a collecting aggregator.
+        /// Read the umbrella veto before clocks, counters, or identity work.
         /// Environment changes do not change an already-created instance; use Disable instead.
         /// </summary>
         public static EngineTelemetryAggregator Create(

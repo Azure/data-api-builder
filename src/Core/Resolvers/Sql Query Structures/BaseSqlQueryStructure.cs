@@ -671,6 +671,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
+        /// Converts a typed parameter to the wire format before parsing it as the target system type.
+        /// </summary>
+        protected object GetParamAsSystemType(object fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(GetScalarParameterString(fieldValue), fieldName, systemType);
+
+        /// <summary>
         /// Gets the value of the parameter cast as the system type
         /// </summary>
         /// <param name="fieldValue">Field value as a string</param>
@@ -739,6 +745,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return value switch
             {
                 IEnumerable<IValueNode> valueNodes => JsonSerializer.Serialize(valueNodes.Select(TypeHelper.GetValue)),
+                _ => GetScalarParameterString(value)
+            };
+        }
+
+        private static string GetScalarParameterString(object value)
+        {
+            // Match the invariant parser, without changing how non-numeric values are formatted.
+            return value switch
+            {
+                float single => single.ToString(CultureInfo.InvariantCulture),
+                double doubleValue => doubleValue.ToString(CultureInfo.InvariantCulture),
+                decimal decimalValue => decimalValue.ToString(CultureInfo.InvariantCulture),
                 _ => value.ToString()!
             };
         }

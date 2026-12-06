@@ -83,6 +83,29 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsInstanceOfType<FormatException>(exception.InnerException);
         }
 
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        public void StringifiedNumericParametersRoundTripRegardlessOfHostCulture(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                var (structure, _) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                foreach (object number in new object[] { 1.25f, -1234.5d, 1234.5m })
+                {
+                    string formatted = TestSqlQueryStructure.Stringify(number);
+                    Assert.AreEqual(number, InvokeParse(formatted, number.GetType()));
+                    Assert.AreEqual(number, structure.ParseTypedWithContext(number, "amount", number.GetType()));
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
         [TestMethod]
         public void ParseParamAsSystemType_ParsesDatesAndArrays()
         {
@@ -260,7 +283,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
             }
 
+            public static string Stringify(object value) => GetStringifiedValue(value);
+
             public object ParseWithContext(string value, string fieldName, Type type) =>
+                GetParamAsSystemType(value, fieldName, type);
+
+            public object ParseTypedWithContext(object value, string fieldName, Type type) =>
                 GetParamAsSystemType(value, fieldName, type);
         }
     }

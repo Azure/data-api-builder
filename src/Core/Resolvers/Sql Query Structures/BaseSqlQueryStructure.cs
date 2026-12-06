@@ -462,9 +462,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 "Int16" => short.Parse(param),
                 "Int32" => int.Parse(param),
                 "Int64" => long.Parse(param),
-                "Single" => float.Parse(param),
-                "Double" => double.Parse(param),
-                "Decimal" => decimal.Parse(param),
+                // Wire values use a decimal point and do not contain digit-group separators.
+                "Single" => float.Parse(param, NumberStyles.Float, CultureInfo.InvariantCulture),
+                "Double" => double.Parse(param, NumberStyles.Float, CultureInfo.InvariantCulture),
+                "Decimal" => decimal.Parse(param, NumberStyles.Number & ~NumberStyles.AllowThousands, CultureInfo.InvariantCulture),
                 "Boolean" => bool.Parse(param),
                 // When GraphQL input specifies a TZ offset "12-31-2024T12:00:00+03:00"
                 // and DAB has resolved the ColumnDefinition.SystemType to DateTime,

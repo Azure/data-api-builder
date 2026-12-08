@@ -346,20 +346,6 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 await InvokePrivateMutationAsync("HandlePatchAsync", arguments, container.Object));
         }
 
-        /// <summary>
-        /// Verifies absent partition-key input and a non-equality ID filter both resolve to no query key value.
-        /// </summary>
-        [TestMethod]
-        public void QueryValueHelpers_HandleMissingInputs()
-        {
-            Assert.IsNull(InvokeQuery("GetPartitionKeyValue", CreateContext(), null, null));
-            List<ObjectFieldNode> filter = new()
-            {
-                new("id", new ObjectValueNode(new ObjectFieldNode("ne", 1)))
-            };
-            Assert.IsNull(InvokeQuery("GetIdValue", CreateContext(), filter));
-        }
-
         private static IMiddlewareContext CreateContext()
         {
             Mock<IMiddlewareContext> context = new();

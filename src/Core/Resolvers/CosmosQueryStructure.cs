@@ -41,6 +41,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         public uint? MaxItemCount { get; internal set; }
         public string? PartitionKeyValue { get; internal set; }
         public List<OrderByColumn> OrderByColumns { get; internal set; }
+        internal bool HasReadPolicy => !string.IsNullOrEmpty(DbPolicyPredicatesForOperations.GetValueOrDefault(EntityActionOperation.Read));
 
         public RuntimeConfigProvider RuntimeConfigProvider { get; internal set; }
 
@@ -99,7 +100,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         tableSchema: string.Empty,
                         tableName: tableName,
                         columnName: string.Empty,
-                        label: selectionNode.GetNodes().First().ToString());
+                        label: ((FieldNode)selectionNode).Name.Value);
                 }
             }
         }

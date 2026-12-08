@@ -12,8 +12,6 @@ using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.Cache;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
-using Azure.DataApiBuilder.Service.Services;
-using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.Cosmos;
@@ -78,7 +76,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             CosmosClient client = _clientProvider.Clients[dataSourceName];
             Container container = client.GetDatabase(structure.Database).GetContainer(structure.Container);
-            (string idValue, string partitionKeyValue) = await GetIdAndPartitionKey(context, parameters, container, structure, metadataStoreProvider);
+            bool hasFilter = parameters.ContainsKey(QueryBuilder.FILTER_FIELD_NAME);
+            string partitionKeyPath = hasFilter ? await GetPartitionKeyPath(container, metadataStoreProvider) : null;
+            (string pointReadId, string partitionKeyValue) = GetReadKeys(structure, partitionKeyPath);
 
             foreach (KeyValuePair<string, DbConnectionParam> parameterEntry in structure.Parameters)
             {
@@ -90,23 +90,24 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 queryRequestOptions.PartitionKey = new PartitionKey(partitionKeyValue);
             }
 
-            JObject executeQueryResult = null;
+            Task<JObject> ReadAsync() => ExecuteQueryAsync(structure, querySpec, queryRequestOptions, container, pointReadId, partitionKeyValue);
+            JObject executeQueryResult;
 
-            if (runtimeConfig.CanUseCache(dataSourceName) && runtimeConfig.IsEntityCachingEnabled(structure.EntityName))
+            // Like SQL reads, evaluate database policies against the current document rather than a cached response.
+            if (!structure.HasReadPolicy && runtimeConfig.CanUseCache(dataSourceName) && runtimeConfig.IsEntityCachingEnabled(structure.EntityName))
             {
-                StringBuilder dataSourceKey = new(dataSourceName);
+                // Isolate filtered results from older entries that may have been populated by an unfiltered point read.
+                string dataSourceKey = hasFilter
+                    ? JsonSerializer.Serialize(new { dataSourceName, structure.Database, structure.Container, partitionKeyValue, structure.Continuation, structure.MaxItemCount })
+                    : $"{dataSourceName}:{structure.Continuation}";
+                DatabaseQueryMetadata queryMetadata = new(queryText: queryString, dataSource: dataSourceKey, queryParameters: structure.Parameters);
 
-                // to support caching for paginated query adding continuation token in the datasource
-                dataSourceKey.Append(":");
-                dataSourceKey.Append(structure.Continuation);
-
-                DatabaseQueryMetadata queryMetadata = new(queryText: queryString, dataSource: dataSourceKey.ToString(), queryParameters: structure.Parameters);
-
-                executeQueryResult = await _cache.GetOrSetAsync<JObject>(async () => await ExecuteQueryAsync(structure, querySpec, queryRequestOptions, container, idValue, partitionKeyValue), queryMetadata, runtimeConfig.GetEntityCacheEntryTtl(entityName: structure.EntityName), runtimeConfig.GetEntityCacheEntryLevel(entityName: structure.EntityName));
+                executeQueryResult = await _cache.GetOrSetAsync(ReadAsync, queryMetadata,
+                    runtimeConfig.GetEntityCacheEntryTtl(structure.EntityName), runtimeConfig.GetEntityCacheEntryLevel(structure.EntityName));
             }
             else
             {
-                executeQueryResult = await ExecuteQueryAsync(structure, querySpec, queryRequestOptions, container, idValue, partitionKeyValue);
+                executeQueryResult = await ReadAsync();
             }
 
             JsonDocument response = executeQueryResult != null ? JsonDocument.Parse(executeQueryResult.ToString()) : null;
@@ -121,7 +122,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <param name="querySpec">QueryDefinition defining a Cosmos SQL Query</param>
         /// <param name="queryRequestOptions">The Cosmos query request options</param>
         /// <param name="container">CosmosDB Container</param>
-        /// <param name="idValue">Id param</param>
+        /// <param name="idValue">Item ID when the query can be satisfied by a point read in the requested partition</param>
         /// <param name="partitionKeyValue">PartitionKey Value</param>
         /// <returns>JObject</returns>
         private static async Task<JObject> ExecuteQueryAsync(
@@ -139,22 +140,33 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 requestContinuation = Base64Decode(structure.Continuation);
             }
 
-            // If both partition key value and id value are provided, will execute single partition query
-            if (!string.IsNullOrEmpty(partitionKeyValue) && !string.IsNullOrEmpty(idValue))
+            bool usePointRead = !string.IsNullOrEmpty(partitionKeyValue) && !string.IsNullOrEmpty(idValue);
+            if (usePointRead)
             {
-                return await QueryByIdAndPartitionKey(container, idValue, partitionKeyValue, structure.IsPaginated);
+                JObject pointResult = await QueryByIdAndPartitionKey(container, idValue, partitionKeyValue, structure.IsPaginated);
+                if (pointResult is not null || !structure.IsPaginated)
+                {
+                    return pointResult;
+                }
+
+                // A point-read 404 can also mean the container is missing. The scoped query
+                // returns an empty connection for a missing item but propagates a container error.
             }
 
-            // If partition key value or id values are not provided, will execute cross partition query
             using (FeedIterator<JObject> query = container.GetItemQueryIterator<JObject>(querySpec, requestContinuation, queryRequestOptions))
             {
                 do
                 {
                     FeedResponse<JObject> page = await query.ReadNextAsync();
 
-                    // For connection type, return first page result directly
                     if (structure.IsPaginated)
                     {
+                        // For a point-read miss, confirm absence rather than returning an empty intermediate page with a cursor.
+                        while (usePointRead && page.Count == 0 && query.HasMoreResults)
+                        {
+                            page = await query.ReadNextAsync();
+                        }
+
                         JArray jarray = new();
                         IEnumerator<JObject> enumerator = page.GetEnumerator();
                         while (enumerator.MoveNext())
@@ -301,7 +313,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                 return item;
             }
-            catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound &&
+                (!IsPaginated || ex.SubStatusCode == 0))
             {
                 return null;
             }
@@ -325,122 +338,60 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 #nullable enable
 
         /// <summary>
-        /// Resolve partition key and id value from input parameters.
+        /// A conjunctive equality can restrict the query to a partition. Return a point-read ID
+        /// only if the ID and partition key equalities account for the entire query.
         /// </summary>
-        /// <param name="context">Provide the information about variables and filters</param>
-        /// <param name="parameters">Contains argument information such as id, filter</param>
-        /// <param name="container">Container instance to get the container properties such as partition path</param>
-        /// <param name="structure">Fallback to get partition path information</param>
-        /// <param name="metadataStoreProvider">Set partition key path, fetched from container properties</param>
-        /// <returns></returns>
-        private static async Task<(string? idValue, string? partitionKeyValue)> GetIdAndPartitionKey(
-            IMiddlewareContext context,
-            IDictionary<string, object?> parameters,
-            Container container,
-            CosmosQueryStructure structure,
-            ISqlMetadataProvider metadataStoreProvider)
+        private static (string? PointReadId, string? PartitionKey) GetReadKeys(CosmosQueryStructure structure, string? partitionKeyPath)
         {
-            string? partitionKeyValue = null, idValue = null;
-            string partitionKeyPath = await GetPartitionKeyPath(container, metadataStoreProvider);
-
-            foreach (KeyValuePair<string, object?> parameterEntry in parameters)
+            string? id = null;
+            string? partitionKey = structure.PartitionKeyValue;
+            bool keysOnly = true;
+            foreach (Predicate predicate in structure.Predicates)
             {
-                // id and filter args can't exist at the same time
-                if (parameterEntry.Key == QueryBuilder.ID_FIELD_NAME)
-                {
-                    // Set id value if id is passed in as an argument
-                    idValue = parameterEntry.Value?.ToString();
-                }
-                else if (parameterEntry.Key == QueryBuilder.FILTER_FIELD_NAME)
-                {
-                    // Mapping partitionKey and id value from filter object if filter keyword exists in args
-                    partitionKeyValue = GetPartitionKeyValue(context, partitionKeyPath, parameterEntry.Value);
-                    idValue = GetIdValue(context, parameterEntry.Value);
-                }
+                Visit(predicate);
             }
 
-            // If partition key was not found in the filter, then check if it's being passed in arguments
-            // Partition key is set in the structure object if the _partitionKeyValue keyword exists in args
-            if (string.IsNullOrEmpty(partitionKeyValue))
+            bool canPointRead = keysOnly && !structure.HasReadPolicy && structure.Continuation is null && structure.OrderByColumns.Count == 0;
+            return (canPointRead ? id : null, partitionKey);
+
+            void Visit(Predicate predicate)
             {
-                partitionKeyValue = structure.PartitionKeyValue;
-            }
-
-            return new(idValue, partitionKeyValue);
-        }
-
-        /// <summary>
-        /// This method is using `PartitionKeyPath` to find the partition key value from query input parameters, using recursion.
-        /// Example of `PartitionKeyPath` is `/character/id`.
-        /// </summary>
-        /// <param name="partitionKeyPath"></param>
-        /// <param name="parameter"></param>
-        /// <returns></returns>
-#nullable enable
-        private static string? GetPartitionKeyValue(IMiddlewareContext context, string? partitionKeyPath, object? parameter)
-        {
-            if (parameter is null || partitionKeyPath is null)
-            {
-                return null;
-            }
-
-            string currentEntity = (partitionKeyPath.Split("/").Length > 1) ? partitionKeyPath.Split("/")[1] : string.Empty;
-
-            foreach (ObjectFieldNode item in (IList<ObjectFieldNode>)parameter)
-            {
-                if (partitionKeyPath == string.Empty
-                    && string.Equals(item.Name.Value, "eq", StringComparison.OrdinalIgnoreCase))
+                if (predicate.Op == PredicateOperation.AND &&
+                    predicate.Left?.AsPredicate() is Predicate left && predicate.Right.AsPredicate() is Predicate right)
                 {
-                    return ExecutionHelper.ExtractValueFromIValueNode(
-                        item.Value,
-                        context.Selection.Field.Arguments[QueryBuilder.FILTER_FIELD_NAME],
-                        context.Variables)?.ToString();
+                    Visit(left);
+                    Visit(right);
+                    return;
                 }
 
-                if (partitionKeyPath != string.Empty
-                    && string.Equals(item.Name.Value, currentEntity, StringComparison.OrdinalIgnoreCase))
+                // Never infer a key from one branch of an OR, a subquery, or a non-string value.
+                if (predicate.Op != PredicateOperation.Equal || predicate.Left?.AsColumn() is not Column column ||
+                    predicate.Right.AsString() is not string parameterName ||
+                    !structure.Parameters.TryGetValue(parameterName, out DbConnectionParam? parameter) || parameter.Value is not string value)
                 {
-                    // Recursion to mapping next inner object
-                    int index = partitionKeyPath.IndexOf(currentEntity);
-                    string newPartitionKeyPath = partitionKeyPath[(index + currentEntity.Length)..partitionKeyPath.Length];
-                    return GetPartitionKeyValue(context, newPartitionKeyPath, item.Value.Value);
+                    keysOnly = false;
+                    return;
                 }
-            }
 
-            return null;
-        }
-
-        /// <summary>
-        /// Parsing id field value from input parameter
-        /// </summary>
-        /// <param name="parameter"></param>
-        /// <returns></returns>
-        private static string? GetIdValue(IMiddlewareContext context, object? parameter)
-        {
-            if (parameter != null)
-            {
-                foreach (ObjectFieldNode item in (IList<ObjectFieldNode>)parameter)
+                const string root = CosmosQueryStructure.COSMOSDB_CONTAINER_DEFAULT_ALIAS;
+                string qualifiedName = $"{column.TableAlias ?? root}.{column.ColumnName}";
+                bool isId = qualifiedName == root + "." + QueryBuilder.ID_FIELD_NAME;
+                bool isPartitionKey = qualifiedName.StartsWith(root + ".", StringComparison.Ordinal) &&
+                    qualifiedName[root.Length..].Replace('.', '/') == partitionKeyPath;
+                if (isId)
                 {
-                    if (string.Equals(item.Name.Value, "id", StringComparison.OrdinalIgnoreCase))
-                    {
-                        IList<ObjectFieldNode>? idValueObj = (IList<ObjectFieldNode>?)item.Value.Value;
-
-                        ObjectFieldNode? itemToResolve = idValueObj?.FirstOrDefault(x => x.Name.Value == "eq");
-                        if (itemToResolve is null)
-                        {
-                            return null;
-                        }
-
-                        return ExecutionHelper.ExtractValueFromIValueNode(
-                            itemToResolve.Value,
-                            context.Selection.Field.Arguments[QueryBuilder.FILTER_FIELD_NAME],
-                            context.Variables)?
-                            .ToString();
-                    }
+                    keysOnly &= id is null || id == value;
+                    id = value;
                 }
-            }
 
-            return null;
+                if (isPartitionKey)
+                {
+                    keysOnly &= partitionKey is null || partitionKey == value;
+                    partitionKey ??= value;
+                }
+
+                keysOnly &= isId || isPartitionKey;
+            }
         }
 
         private static string? Base64Encode(string plainText)

@@ -150,6 +150,93 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         [TestMethod]
+        public async Task ExecuteAsync_MissingItemForNestedExactKeysReturnsEmptyConnection()
+        {
+            // Cosmos can return an empty intermediate page even when the item does not exist.
+            int pagesRead = 0;
+            Mock<FeedResponse<JObject>> page = new();
+            page.SetupGet(x => x.Count).Returns(0);
+            page.Setup(x => x.GetEnumerator()).Returns(() => Enumerable.Empty<JObject>().GetEnumerator());
+            page.SetupGet(x => x.ContinuationToken).Returns(() => pagesRead == 1 ? "next" : null);
+            Mock<FeedIterator<JObject>> iterator = new();
+            iterator.SetupGet(x => x.HasMoreResults).Returns(() => pagesRead < 2);
+            iterator.Setup(x => x.ReadNextAsync(It.IsAny<CancellationToken>())).Callback(() => pagesRead++).ReturnsAsync(page.Object);
+            Mock<Container> container = CreateQueryContainer(iterator.Object);
+            container.Setup(x => x.ReadItemAsync<JObject>("missing", new PartitionKey("A"), null, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new CosmosException("missing", HttpStatusCode.NotFound, 0, string.Empty, 0));
+
+            JsonElement data = await ExecuteReadAsync(CreateReadExecutor(container), """
+                { books(filter: {and: [{shelf: {eq: "A"}}, {id: {eq: "missing"}}]}) {
+                    items { id } hasNextPage endCursor
+                } }
+                """);
+
+            JsonElement connection = data.GetProperty("books");
+            Assert.AreEqual(0, connection.GetProperty("items").GetArrayLength());
+            Assert.IsFalse(connection.GetProperty("hasNextPage").GetBoolean());
+            Assert.AreEqual(JsonValueKind.Null, connection.GetProperty("endCursor").ValueKind);
+            container.Verify(x => x.ReadItemAsync<JObject>("missing", new PartitionKey("A"), null, It.IsAny<CancellationToken>()), Times.Once);
+            container.Verify(x => x.GetItemQueryIterator<JObject>(
+                It.Is<QueryDefinition>(q => q.QueryText.Contains("c.id = @") && q.QueryText.Contains("c.shelf = @")),
+                null, It.Is<QueryRequestOptions>(o => new PartitionKey("A").Equals(o.PartitionKey))), Times.Once);
+        }
+
+        [DataTestMethod]
+        [DataRow(HttpStatusCode.NotFound, 0, true)]
+        [DataRow(HttpStatusCode.NotFound, 1002, false, DisplayName = "Session-not-available is not an item miss")]
+        [DataRow(HttpStatusCode.TooManyRequests, 0, false)]
+        public async Task ExecuteQueryAsync_PaginatedPointReadDoesNotHideBackendErrors(HttpStatusCode status, int subStatus, bool expectQuery)
+        {
+            CosmosException pointError = new("point read failed", status, subStatus, string.Empty, 0);
+            CosmosException queryError = new("container not found", HttpStatusCode.NotFound, 0, string.Empty, 0);
+            Mock<FeedIterator<JObject>> iterator = new();
+            iterator.Setup(x => x.ReadNextAsync(It.IsAny<CancellationToken>())).ThrowsAsync(queryError);
+            Mock<Container> container = CreateQueryContainer(iterator.Object);
+            container.Setup(x => x.ReadItemAsync<JObject>("1", new PartitionKey("A"), null, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(pointError);
+
+            CosmosException error = await Assert.ThrowsExceptionAsync<CosmosException>(() => InvokeExecuteQueryAsync(
+                CreateStructure(isPaginated: true), new QueryRequestOptions { PartitionKey = new PartitionKey("A") }, container.Object, "1", "A"));
+
+            Assert.AreSame(expectQuery ? queryError : pointError, error);
+            container.Verify(x => x.GetItemQueryIterator<JObject>(It.IsAny<QueryDefinition>(), null, It.IsAny<QueryRequestOptions>()),
+                expectQuery ? Times.Once() : Times.Never());
+        }
+
+        [DataTestMethod]
+        [DataRow("and")]
+        [DataRow("or")]
+        public async Task ExecuteAsync_SingletonFilterObjectPreservesAllFields(string logicalOperator)
+        {
+            JObject book = new() { ["id"] = "1", ["shelf"] = "A", ["tenant"] = "north" };
+            List<string> queries = new();
+            Mock<Container> container = CreateQueryContainer((query, options) =>
+            {
+                Assert.AreEqual(new PartitionKey("A"), options.PartitionKey);
+                IReadOnlyList<(string Name, object Value)> parameters = query.GetQueryParameters();
+                (string tenantParam, object tenant) = parameters.Single(p => Equals(p.Value, "south"));
+                StringAssert.Contains(query.QueryText, $"c.id = {parameters.Single(p => Equals(p.Value, "1")).Name}");
+                StringAssert.Contains(query.QueryText, $"c.tenant = {tenantParam}");
+                Assert.IsFalse(query.QueryText.Contains(" OR "), "The fields of one filter object must be conjoined.");
+                queries.Add(query.QueryText);
+                return Equals((string)book["tenant"]!, tenant) ? [book] : [];
+            });
+            container.Setup(x => x.ReadItemAsync<JObject>("1", new PartitionKey("A"), null, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Mock.Of<ItemResponse<JObject>>(r => r.Resource == book));
+            IRequestExecutor executor = CreateReadExecutor(container);
+            const string filterObject = """{id: {eq: "1"}, tenant: {eq: "south"}}""";
+            foreach (string operand in new[] { $"[{filterObject}]", filterObject })
+            {
+                string filter = $$"""{shelf: {eq: "A"}, {{logicalOperator}}: {{operand}} }""";
+                Assert.AreEqual(0, (await ReadFilteredBookIdsAsync(executor, filter)).Length);
+            }
+
+            Assert.AreEqual(2, queries.Count);
+            Assert.AreEqual(queries[0], queries[1], "All fields of the singleton object must remain in the same list element.");
+            container.Verify(x => x.ReadItemAsync<JObject>(It.IsAny<string>(), It.IsAny<PartitionKey>(), null, It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        [TestMethod]
         public async Task ExecuteAsync_KeyEqualitiesWithAdditionalFilterUseTheFullQuery()
         {
             const string match = """{id: {eq: "1"}, shelf: {eq: "A"}, tenant: {eq: "north"}}""";
@@ -376,9 +463,9 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     book_by_pk(id: ID, _partitionKeyValue: String): Book
                     books(filter: BookFilterInput): BookConnection!
                 }
-                type BookConnection { items: [Book!]!, hasNextPage: Boolean! }
+                type BookConnection { items: [Book!]!, hasNextPage: Boolean!, endCursor: String }
                 type Book { id: ID! }
-                input BookFilterInput { id: IdFilterInput, shelf: StringFilterInput, tenant: StringFilterInput, or: [BookFilterInput!] }
+                input BookFilterInput { id: IdFilterInput, shelf: StringFilterInput, tenant: StringFilterInput, and: [BookFilterInput!], or: [BookFilterInput!] }
                 input IdFilterInput { eq: ID, neq: ID }
                 input StringFilterInput { eq: String }
                 """)

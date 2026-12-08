@@ -143,11 +143,10 @@ public class GQLFilterParser
                 {
                     otherPredicates = (List<IValueNode>)fieldValue;
                 }
-                else if (fieldValue is IEnumerable<ObjectFieldNode>)
+                else if (fieldValue is IReadOnlyList<ObjectFieldNode> objectFields)
                 {
-                    ObjectFieldNode fieldObject = ((List<ObjectFieldNode>)fieldValue).First();
-                    ObjectValueNode value = new(fieldObject);
-                    otherPredicates = new List<IValueNode> { value };
+                    // GraphQL coerces a single input object to a list containing that whole object.
+                    otherPredicates = [new ObjectValueNode(objectFields)];
                 }
                 else
                 {

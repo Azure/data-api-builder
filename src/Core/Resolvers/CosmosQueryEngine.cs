@@ -140,9 +140,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 requestContinuation = Base64Decode(structure.Continuation);
             }
 
-            if (!string.IsNullOrEmpty(partitionKeyValue) && !string.IsNullOrEmpty(idValue))
+            bool usePointRead = !string.IsNullOrEmpty(partitionKeyValue) && !string.IsNullOrEmpty(idValue);
+            if (usePointRead)
             {
-                return await QueryByIdAndPartitionKey(container, idValue, partitionKeyValue, structure.IsPaginated);
+                JObject pointResult = await QueryByIdAndPartitionKey(container, idValue, partitionKeyValue, structure.IsPaginated);
+                if (pointResult is not null || !structure.IsPaginated)
+                {
+                    return pointResult;
+                }
+
+                // A point-read 404 can also mean the container is missing. The scoped query
+                // returns an empty connection for a missing item but propagates a container error.
             }
 
             using (FeedIterator<JObject> query = container.GetItemQueryIterator<JObject>(querySpec, requestContinuation, queryRequestOptions))
@@ -151,9 +159,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 {
                     FeedResponse<JObject> page = await query.ReadNextAsync();
 
-                    // For connection type, return first page result directly
                     if (structure.IsPaginated)
                     {
+                        // For a point-read miss, confirm absence rather than returning an empty intermediate page with a cursor.
+                        while (usePointRead && page.Count == 0 && query.HasMoreResults)
+                        {
+                            page = await query.ReadNextAsync();
+                        }
+
                         JArray jarray = new();
                         IEnumerator<JObject> enumerator = page.GetEnumerator();
                         while (enumerator.MoveNext())
@@ -300,7 +313,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                 return item;
             }
-            catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound &&
+                (!IsPaginated || ex.SubStatusCode == 0))
             {
                 return null;
             }

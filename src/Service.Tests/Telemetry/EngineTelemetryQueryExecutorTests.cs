@@ -197,6 +197,55 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             }
         }
 
+        [TestMethod]
+        public async Task TokenAwareExecutionConvertsCanceledDbExceptionToOperationCanceled()
+        {
+            CapturingExporter exporter = new();
+            using EngineTelemetrySession session = EngineTelemetrySession.Create(() => exporter, enableSyntheticCollection: true,
+                readEnvironmentVariable: _ => null, showNotice: () => { },
+                resolveIdentity: _ => new(Guid.NewGuid(), "ephemeral"), startTimer: false);
+            RuntimeConfig config = CreateConfig(DatabaseType.MSSQL);
+            using FileSystemRuntimeConfigLoader loader = new(new MockFileSystem()) { RuntimeConfig = config };
+            using RuntimeConfigProvider provider = new(loader) { ProductTelemetry = session };
+            using CancellationTokenSource callerCancellation = new();
+            Mock<DbCommand> command = new();
+            command.Protected().Setup<Task<DbDataReader>>("ExecuteDbDataReaderAsync",
+                ItExpr.IsAny<CommandBehavior>(), ItExpr.IsAny<CancellationToken>())
+                .Returns((CommandBehavior _, CancellationToken _) =>
+                {
+                    callerCancellation.Cancel();
+                    return Task.FromException<DbDataReader>(new SyntheticDbException("Operation cancelled by user."));
+                });
+            using ControlledConnection connection = new() { Command = command.Object };
+            Mock<QueryExecutor<ControlledConnection>> executor = new(new MsSqlDbExceptionParser(provider),
+                NullLogger<IQueryExecutor>.Instance, provider, new HttpContextAccessor(), null)
+            { CallBase = true };
+            executor.Setup(value => value.CreateConnection(config.DefaultDataSourceName)).Returns(connection);
+            session.AcceptConfiguration(config);
+            session.MarkHostReady();
+            using EngineTelemetryRequestScope request = session.BeginRequest(
+                EngineTelemetryApi.Rest, EngineTelemetryTransport.Http, EngineTelemetryRole.Anonymous);
+
+            await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
+                executor.Object.ExecuteQueryAsync("SELECT 42", new Dictionary<string, DbConnectionParam>(),
+                    (_, _) => Task.FromResult(42), config.DefaultDataSourceName, callerCancellation.Token, httpContext: null));
+
+            request.Complete(EngineTelemetryOutcome.Canceled);
+            await session.StopAsync();
+            EngineTelemetryEvent[] attempts = exporter.Records.Where(record => record.Name == "dab/engine.usage_summary" &&
+                record.Properties["family"] == "database_attempt").ToArray();
+            Assert.AreEqual(1, attempts.Length);
+            Assert.AreEqual("1", attempts[0].Properties["canceled"]);
+            Assert.AreEqual("1", attempts[0].Properties["count"]);
+        }
+
+        private sealed class SyntheticDbException : DbException
+        {
+            public SyntheticDbException() { }
+            public SyntheticDbException(string message) : base(message) { }
+            public SyntheticDbException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
         private static RuntimeConfig CreateConfig(DatabaseType databaseType) => new(
             Schema: null, DataSource: new(databaseType, string.Empty),
             Entities: new(new Dictionary<string, Entity>()));

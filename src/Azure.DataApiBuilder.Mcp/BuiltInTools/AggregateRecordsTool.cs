@@ -281,7 +281,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 timeoutCts.Token.ThrowIfCancellationRequested();
                 JsonDocument? queryResult = await queryExecutor.ExecuteQueryAsync(
                     sql, structure.Parameters, queryExecutor.GetJsonResultAsync<JsonDocument>,
-                    dataSourceName, authCtx.HttpContext);
+                    dataSourceName, timeoutCts.Token, authCtx.HttpContext);
 
                 JsonArray? resultArray = queryResult != null
                     ? JsonSerializer.Deserialize<JsonArray>(queryResult.RootElement.GetRawText())

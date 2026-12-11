@@ -298,6 +298,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                     return result;
                 }
+                catch (DbException e) when (retryCancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(e.Message, e, retryCancellationToken);
+                }
                 catch (DbException e)
                 {
                     if (DbExceptionParser.IsTransientException((DbException)e) && retryAttempt < _maxRetryCount + 1)
@@ -440,6 +444,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 {
                     databaseAttempt?.Complete(EngineTelemetryOutcome.Canceled);
                     throw;
+                }
+                catch (DbException e) when (cancellationToken.IsCancellationRequested)
+                {
+                    databaseAttempt?.Complete(EngineTelemetryOutcome.Canceled);
+                    throw new OperationCanceledException(e.Message, e, cancellationToken);
                 }
                 catch (DbException e)
                 {

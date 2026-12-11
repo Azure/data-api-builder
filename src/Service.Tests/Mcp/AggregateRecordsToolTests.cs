@@ -1002,31 +1002,12 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         public async Task AggregateRecords_QueryTimeout_CancelsInFlightQueryAndReturnsTimeoutError()
         {
             CancellationToken observedToken = default;
-            bool tokenOverloadCalled = false;
-            Mock<IQueryExecutor> mockQueryExecutor = new();
-            mockQueryExecutor
-                .Setup(x => x.ExecuteQueryAsync<JsonDocument>(
-                    It.IsAny<string>(),
-                    It.IsAny<IDictionary<string, DbConnectionParam>>(),
-                    It.IsAny<Func<DbDataReader, List<string>?, Task<JsonDocument>>?>(),
-                    It.IsAny<string>(),
-                    It.IsAny<CancellationToken>(),
-                    It.IsAny<HttpContext?>(),
-                    It.IsAny<List<string>?>()))
-                .Returns(async (
-                    string _,
-                    IDictionary<string, DbConnectionParam> _,
-                    Func<DbDataReader, List<string>?, Task<JsonDocument>>? _,
-                    string _,
-                    CancellationToken token,
-                    HttpContext? _,
-                    List<string>? _) =>
-                {
-                    tokenOverloadCalled = true;
-                    observedToken = token;
-                    await Task.Delay(TimeSpan.FromSeconds(10), token);
-                    return JsonDocument.Parse("[{\"count\": 1}]");
-                });
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(async token =>
+            {
+                observedToken = token;
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                return JsonDocument.Parse("[{\"count\": 1}]");
+            });
 
             IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 1, mockQueryExecutor);
             AggregateRecordsTool tool = new();
@@ -1034,8 +1015,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
             CallToolResult result = await tool.ExecuteAsync(args, sp, CancellationToken.None);
 
-            Assert.IsTrue(tokenOverloadCalled, "AggregateRecordsTool must invoke the CancellationToken-aware ExecuteQueryAsync overload.");
-            Assert.IsTrue(observedToken.CanBeCanceled, "The token passed to ExecuteQueryAsync must be cancellable.");
             Assert.IsTrue(observedToken.IsCancellationRequested, "The timeout token should have canceled the in-flight query.");
             string message = AssertErrorResult(result, "TimeoutError");
             AssertContainsAll(message,
@@ -1047,35 +1026,37 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         public async Task AggregateRecords_CallerCancellationInFlight_ReturnsOperationCanceled()
         {
             using CancellationTokenSource callerCts = new();
-            Mock<IQueryExecutor> mockQueryExecutor = new();
-            mockQueryExecutor
-                .Setup(x => x.ExecuteQueryAsync<JsonDocument>(
-                    It.IsAny<string>(),
-                    It.IsAny<IDictionary<string, DbConnectionParam>>(),
-                    It.IsAny<Func<DbDataReader, List<string>?, Task<JsonDocument>>?>(),
-                    It.IsAny<string>(),
-                    It.IsAny<CancellationToken>(),
-                    It.IsAny<HttpContext?>(),
-                    It.IsAny<List<string>?>()))
-                .Returns(async (
-                    string _,
-                    IDictionary<string, DbConnectionParam> _,
-                    Func<DbDataReader, List<string>?, Task<JsonDocument>>? _,
-                    string _,
-                    CancellationToken token,
-                    HttpContext? _,
-                    List<string>? _) =>
-                {
-                    callerCts.Cancel();
-                    await Task.Delay(TimeSpan.FromSeconds(10), token);
-                    return JsonDocument.Parse("[{\"count\": 1}]");
-                });
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(async token =>
+            {
+                callerCts.Cancel();
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                return JsonDocument.Parse("[{\"count\": 1}]");
+            });
 
             IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 30, mockQueryExecutor);
             AggregateRecordsTool tool = new();
 
             using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
             CallToolResult result = await tool.ExecuteAsync(args, sp, callerCts.Token);
+
+            AssertErrorResult(result, "OperationCanceled");
+        }
+
+        [TestMethod]
+        public async Task AggregateRecords_HttpContextRequestAborted_ReturnsOperationCanceled()
+        {
+            using CancellationTokenSource requestAbortedCts = new();
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(_ =>
+            {
+                requestAbortedCts.Cancel();
+                throw new OperationCanceledException(requestAbortedCts.Token);
+            });
+
+            IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 30, mockQueryExecutor);
+            AggregateRecordsTool tool = new();
+
+            using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
+            CallToolResult result = await tool.ExecuteAsync(args, sp, CancellationToken.None);
 
             AssertErrorResult(result, "OperationCanceled");
         }
@@ -1495,6 +1476,29 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             services.AddLogging();
 
             return services.BuildServiceProvider();
+        }
+
+        private static Mock<IQueryExecutor> SetupTokenAwareExecute(Func<CancellationToken, Task<JsonDocument>> handler)
+        {
+            Mock<IQueryExecutor> mockQueryExecutor = new();
+            mockQueryExecutor
+                .Setup(x => x.ExecuteQueryAsync<JsonDocument>(
+                    It.IsAny<string>(),
+                    It.IsAny<IDictionary<string, DbConnectionParam>>(),
+                    It.IsAny<Func<DbDataReader, List<string>?, Task<JsonDocument>>?>(),
+                    It.IsAny<string>(),
+                    It.IsAny<CancellationToken>(),
+                    It.IsAny<HttpContext?>(),
+                    It.IsAny<List<string>?>()))
+                .Returns((
+                    string _,
+                    IDictionary<string, DbConnectionParam> _,
+                    Func<DbDataReader, List<string>?, Task<JsonDocument>>? _,
+                    string _,
+                    CancellationToken token,
+                    HttpContext? _,
+                    List<string>? _) => handler(token));
+            return mockQueryExecutor;
         }
 
         private static IServiceProvider CreateQueryExecutionServiceProvider(int queryTimeoutSeconds, Mock<IQueryExecutor> mockQueryExecutor)

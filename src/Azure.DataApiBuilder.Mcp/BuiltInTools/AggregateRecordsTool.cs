@@ -184,6 +184,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 return McpErrorHelpers.ToolDisabled(toolName, logger);
             }
 
+            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -198,8 +200,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     timeoutSeconds = DmlToolsConfig.DEFAULT_QUERY_TIMEOUT_SECONDS;
                 }
 
-                // Wrap tool execution with the configured timeout using a linked CancellationTokenSource.
-                using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                // Arm the linked CancellationTokenSource with the configured query timeout.
                 timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
 
                 // 1. Parse and validate all input arguments
@@ -295,9 +296,9 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
             {
                 return McpResponseBuilder.BuildErrorResult(toolName, "TimeoutError", BuildTimeoutErrorMessage(entityName), logger);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
-                // The timeout CTS fired, not the caller's token. Treat as timeout error.
+                // Treat cancellation as a timeout only when timeoutCts fired (not caller cancellation or HttpContext.RequestAborted).
                 return McpResponseBuilder.BuildErrorResult(toolName, "TimeoutError", BuildTimeoutErrorMessage(entityName), logger);
             }
             catch (OperationCanceledException)

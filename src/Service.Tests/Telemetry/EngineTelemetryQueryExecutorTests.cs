@@ -19,6 +19,8 @@ using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Telemetry.Product;
+using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.Tests.Mcp;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -197,8 +199,11 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             }
         }
 
-        [TestMethod]
-        public async Task TokenAwareExecutionConvertsCanceledDbExceptionToOperationCanceled()
+        [DataTestMethod]
+        [DataRow("connection")]
+        [DataRow("command")]
+        [DataRow("reader")]
+        public async Task TokenAwareExecutionConvertsCanceledDbExceptionToOperationCanceled(string boundary)
         {
             CapturingExporter exporter = new();
             using EngineTelemetrySession session = EngineTelemetrySession.Create(() => exporter, enableSyntheticCollection: true,
@@ -208,15 +213,38 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             using FileSystemRuntimeConfigLoader loader = new(new MockFileSystem()) { RuntimeConfig = config };
             using RuntimeConfigProvider provider = new(loader) { ProductTelemetry = session };
             using CancellationTokenSource callerCancellation = new();
+            Mock<DbDataReader> reader = new();
+            reader.Setup(r => r.ReadAsync(It.IsAny<CancellationToken>()))
+                .Returns((CancellationToken token) =>
+                {
+                    Assert.IsTrue(token.CanBeCanceled);
+                    callerCancellation.Cancel();
+                    return Task.FromException<bool>(new FakeDbException("A severe error occurred on the current command."));
+                });
             Mock<DbCommand> command = new();
             command.Protected().Setup<Task<DbDataReader>>("ExecuteDbDataReaderAsync",
                 ItExpr.IsAny<CommandBehavior>(), ItExpr.IsAny<CancellationToken>())
                 .Returns((CommandBehavior _, CancellationToken _) =>
                 {
+                    if (boundary == "reader")
+                    {
+                        return Task.FromResult(reader.Object);
+                    }
+
                     callerCancellation.Cancel();
-                    return Task.FromException<DbDataReader>(new SyntheticDbException("Operation cancelled by user."));
+                    return Task.FromException<DbDataReader>(new FakeDbException("Operation cancelled by user."));
                 });
-            using ControlledConnection connection = new() { Command = command.Object };
+            using ControlledConnection connection = new()
+            {
+                Command = command.Object,
+                OnOpenAsync = boundary == "connection"
+                    ? _ =>
+                    {
+                        callerCancellation.Cancel();
+                        throw new FakeDbException("Connection open canceled by user.");
+                    }
+                : null
+            };
             Mock<QueryExecutor<ControlledConnection>> executor = new(new MsSqlDbExceptionParser(provider),
                 NullLogger<IQueryExecutor>.Instance, provider, new HttpContextAccessor(), null)
             { CallBase = true };
@@ -228,22 +256,53 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
 
             await Assert.ThrowsExceptionAsync<OperationCanceledException>(() =>
                 executor.Object.ExecuteQueryAsync("SELECT 42", new Dictionary<string, DbConnectionParam>(),
-                    (_, _) => Task.FromResult(42), config.DefaultDataSourceName, callerCancellation.Token, httpContext: null));
+                    async (dbReader, _) =>
+                    {
+                        await executor.Object.ReadAsync(dbReader);
+                        return 42;
+                    }, config.DefaultDataSourceName, callerCancellation.Token, httpContext: null));
 
             request.Complete(EngineTelemetryOutcome.Canceled);
             await session.StopAsync();
             EngineTelemetryEvent[] attempts = exporter.Records.Where(record => record.Name == "dab/engine.usage_summary" &&
                 record.Properties["family"] == "database_attempt").ToArray();
-            Assert.AreEqual(1, attempts.Length);
-            Assert.AreEqual("1", attempts[0].Properties["canceled"]);
-            Assert.AreEqual("1", attempts[0].Properties["count"]);
+            if (boundary == "connection")
+            {
+                Assert.AreEqual(0, attempts.Length);
+            }
+            else
+            {
+                Assert.AreEqual(1, attempts.Length);
+                Assert.AreEqual("1", attempts[0].Properties["canceled"]);
+                Assert.AreEqual("1", attempts[0].Properties["count"]);
+            }
         }
 
-        private sealed class SyntheticDbException : DbException
+        [TestMethod]
+        public async Task TokenAwareExecutionPreservesUncanceledDbException()
         {
-            public SyntheticDbException() { }
-            public SyntheticDbException(string message) : base(message) { }
-            public SyntheticDbException(string message, Exception innerException) : base(message, innerException) { }
+            RuntimeConfig config = CreateConfig(DatabaseType.MSSQL);
+            using FileSystemRuntimeConfigLoader loader = new(new MockFileSystem()) { RuntimeConfig = config };
+            using RuntimeConfigProvider provider = new(loader);
+            using CancellationTokenSource callerCancellation = new();
+            Mock<DbCommand> command = new();
+            command.Protected().Setup<Task<DbDataReader>>("ExecuteDbDataReaderAsync",
+                ItExpr.IsAny<CommandBehavior>(), ItExpr.IsAny<CancellationToken>())
+                .Returns(Task.FromException<DbDataReader>(new FakeDbException("Deadlock victim.")));
+            using ControlledConnection connection = new() { Command = command.Object };
+            Mock<DbExceptionParser> parser = new(provider);
+            parser.Setup(p => p.IsTransientException(It.IsAny<DbException>())).Returns(false);
+            parser.Setup(p => p.GetHttpStatusCodeForException(It.IsAny<DbException>())).Returns(System.Net.HttpStatusCode.InternalServerError);
+            parser.Setup(p => p.GetResultSubStatusCodeForException(It.IsAny<DbException>())).Returns(DataApiBuilderException.SubStatusCodes.DatabaseOperationFailed);
+            parser.Setup(p => p.GetMessage(It.IsAny<DbException>())).Returns("Parsed DB error");
+            Mock<QueryExecutor<ControlledConnection>> executor = new(parser.Object,
+                NullLogger<IQueryExecutor>.Instance, provider, new HttpContextAccessor(), null)
+            { CallBase = true };
+            executor.Setup(value => value.CreateConnection(config.DefaultDataSourceName)).Returns(connection);
+
+            await Assert.ThrowsExceptionAsync<DataApiBuilderException>(() =>
+                executor.Object.ExecuteQueryAsync("SELECT 42", new Dictionary<string, DbConnectionParam>(),
+                    (_, _) => Task.FromResult(42), config.DefaultDataSourceName, callerCancellation.Token, httpContext: null));
         }
 
         private static RuntimeConfig CreateConfig(DatabaseType databaseType) => new(

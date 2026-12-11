@@ -46,6 +46,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         private int _maxResponseSizeMB;
         private long _maxResponseSizeBytes;
+        private static readonly AsyncLocal<CancellationToken> _currentExecutionCancellationToken = new();
 
         /// <summary>
         /// Dictionary that stores dataSourceName to its corresponding connection string builder.
@@ -298,9 +299,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                     return result;
                 }
+                // Covers provider DbExceptions thrown before databaseAttempt starts (e.g. conn.OpenAsync).
                 catch (DbException e) when (retryCancellationToken.IsCancellationRequested)
                 {
-                    throw new OperationCanceledException(e.Message, e, retryCancellationToken);
+                    throw CreateCancellationException(e, httpContext, retryCancellationToken);
                 }
                 catch (DbException e)
                 {
@@ -425,12 +427,35 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 using EngineTelemetryMeasurementScope? databaseAttempt = BeginDatabaseAttempt(dataSourceName);
                 try
                 {
-                    // Preserve the caller's linked cancellation through actual provider execution.
+                    // Preserve the caller's linked cancellation through actual provider execution and row reading.
                     using (DbDataReader dbDataReader = await cmd.ExecuteReaderAsync(commandBehavior, cancellationToken))
                     {
                         if (dataReaderHandler is not null && dbDataReader is not null)
                         {
-                            result = await dataReaderHandler(dbDataReader, args);
+                            using CancellationTokenRegistration readerCancelRegistration = cancellationToken.CanBeCanceled
+                                ? cancellationToken.Register(static state =>
+                                {
+                                    try
+                                    {
+                                        ((DbCommand)state!).Cancel();
+                                    }
+                                    catch
+                                    {
+                                        // Ignore errors if the command is already completed or disposed.
+                                    }
+                                }, cmd)
+                                : default;
+
+                            CancellationToken previousToken = _currentExecutionCancellationToken.Value;
+                            _currentExecutionCancellationToken.Value = cancellationToken;
+                            try
+                            {
+                                result = await dataReaderHandler(dbDataReader, args);
+                            }
+                            finally
+                            {
+                                _currentExecutionCancellationToken.Value = previousToken;
+                            }
                         }
                         else
                         {
@@ -448,7 +473,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 catch (DbException e) when (cancellationToken.IsCancellationRequested)
                 {
                     databaseAttempt?.Complete(EngineTelemetryOutcome.Canceled);
-                    throw new OperationCanceledException(e.Message, e, cancellationToken);
+                    throw CreateCancellationException(e, httpContext, cancellationToken);
                 }
                 catch (DbException e)
                 {
@@ -468,6 +493,19 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 queryExecutionTimer.Stop();
                 AddDbExecutionTimeToMiddlewareContext(queryExecutionTimer.ElapsedMilliseconds);
             }
+        }
+
+        private OperationCanceledException CreateCancellationException(
+            DbException e,
+            HttpContext? httpContext,
+            CancellationToken cancellationToken)
+        {
+            QueryExecutorLogger.LogDebug(
+                exception: e,
+                message: "{correlationId} Database operation failed after cancellation was requested: {errorMessage}",
+                HttpContextExtensions.GetLoggerCorrelationId(httpContext),
+                e.Message);
+            return new OperationCanceledException(e.Message, e, cancellationToken);
         }
 
         /// <summary>
@@ -650,9 +688,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <inheritdoc />
         public async Task<bool> ReadAsync(DbDataReader reader)
         {
+            CancellationToken cancellationToken = _currentExecutionCancellationToken.Value;
             try
             {
-                return await reader.ReadAsync();
+                return await reader.ReadAsync(cancellationToken);
+            }
+            catch (DbException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (DbException e)
             {

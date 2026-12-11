@@ -3,9 +3,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -18,11 +20,14 @@ using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
+using Azure.DataApiBuilder.Core.Resolvers.Factories;
 using Azure.DataApiBuilder.Core.Services;
+using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Mcp.BuiltInTools;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Utils;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -993,6 +998,69 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 ("No results were returned", "Must state no results."));
         }
 
+        [TestMethod]
+        public async Task AggregateRecords_QueryTimeout_CancelsInFlightQueryAndReturnsTimeoutError()
+        {
+            CancellationToken observedToken = default;
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(async token =>
+            {
+                observedToken = token;
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                return JsonDocument.Parse("[{\"count\": 1}]");
+            });
+
+            IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 1, mockQueryExecutor);
+            AggregateRecordsTool tool = new();
+
+            using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
+            CallToolResult result = await tool.ExecuteAsync(args, sp, CancellationToken.None);
+
+            Assert.IsTrue(observedToken.IsCancellationRequested, "The timeout token should have canceled the in-flight query.");
+            string message = AssertErrorResult(result, "TimeoutError");
+            AssertContainsAll(message,
+                ("Book", "Timeout error must name the entity."),
+                ("database did not respond", "Timeout error must explain that the database did not respond."));
+        }
+
+        [TestMethod]
+        public async Task AggregateRecords_CallerCancellationInFlight_ReturnsOperationCanceled()
+        {
+            using CancellationTokenSource callerCts = new();
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(async token =>
+            {
+                callerCts.Cancel();
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                return JsonDocument.Parse("[{\"count\": 1}]");
+            });
+
+            IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 30, mockQueryExecutor);
+            AggregateRecordsTool tool = new();
+
+            using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
+            CallToolResult result = await tool.ExecuteAsync(args, sp, callerCts.Token);
+
+            AssertErrorResult(result, "OperationCanceled");
+        }
+
+        [TestMethod]
+        public async Task AggregateRecords_HttpContextRequestAborted_ReturnsOperationCanceled()
+        {
+            using CancellationTokenSource requestAbortedCts = new();
+            Mock<IQueryExecutor> mockQueryExecutor = SetupTokenAwareExecute(_ =>
+            {
+                requestAbortedCts.Cancel();
+                throw new OperationCanceledException(requestAbortedCts.Token);
+            });
+
+            IServiceProvider sp = CreateQueryExecutionServiceProvider(queryTimeoutSeconds: 30, mockQueryExecutor);
+            AggregateRecordsTool tool = new();
+
+            using JsonDocument args = JsonDocument.Parse("{\"entity\": \"Book\", \"function\": \"count\", \"field\": \"*\"}");
+            CallToolResult result = await tool.ExecuteAsync(args, sp, CancellationToken.None);
+
+            AssertErrorResult(result, "OperationCanceled");
+        }
+
         #endregion
 
         #region Spec Example Tests - Alias Validation
@@ -1298,7 +1366,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
 
         #region Test Infrastructure
 
-        private static RuntimeConfig CreateConfig(bool aggregateRecordsEnabled = true)
+        private static RuntimeConfig CreateConfig(bool aggregateRecordsEnabled = true, int? aggregateRecordsQueryTimeout = null)
         {
             Dictionary<string, Entity> entities = new()
             {
@@ -1332,7 +1400,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                             updateRecord: true,
                             deleteRecord: true,
                             executeEntity: true,
-                            aggregateRecords: aggregateRecordsEnabled
+                            aggregateRecords: aggregateRecordsEnabled,
+                            aggregateRecordsQueryTimeout: aggregateRecordsQueryTimeout
                         )
                     ),
                     Host: new(Cors: null, Authentication: null, Mode: HostMode.Development)
@@ -1403,6 +1472,100 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             Mock<IHttpContextAccessor> mockHttpContextAccessor = new();
             mockHttpContextAccessor.Setup(x => x.HttpContext).Returns(mockHttpContext.Object);
             services.AddSingleton(mockHttpContextAccessor.Object);
+
+            services.AddLogging();
+
+            return services.BuildServiceProvider();
+        }
+
+        private static Mock<IQueryExecutor> SetupTokenAwareExecute(Func<CancellationToken, Task<JsonDocument>> handler)
+        {
+            Mock<IQueryExecutor> mockQueryExecutor = new();
+            mockQueryExecutor
+                .Setup(x => x.ExecuteQueryAsync<JsonDocument>(
+                    It.IsAny<string>(),
+                    It.IsAny<IDictionary<string, DbConnectionParam>>(),
+                    It.IsAny<Func<DbDataReader, List<string>?, Task<JsonDocument>>?>(),
+                    It.IsAny<string>(),
+                    It.IsAny<CancellationToken>(),
+                    It.IsAny<HttpContext?>(),
+                    It.IsAny<List<string>?>()))
+                .Returns((
+                    string _,
+                    IDictionary<string, DbConnectionParam> _,
+                    Func<DbDataReader, List<string>?, Task<JsonDocument>>? _,
+                    string _,
+                    CancellationToken token,
+                    HttpContext? _,
+                    List<string>? _) => handler(token));
+            return mockQueryExecutor;
+        }
+
+        private static IServiceProvider CreateQueryExecutionServiceProvider(int queryTimeoutSeconds, Mock<IQueryExecutor> mockQueryExecutor)
+        {
+            RuntimeConfig config = CreateConfig(aggregateRecordsEnabled: true, aggregateRecordsQueryTimeout: queryTimeoutSeconds);
+            ServiceCollection services = new();
+
+            RuntimeConfigProvider configProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(config);
+            services.AddSingleton(configProvider);
+
+            SourceDefinition sourceDefinition = new();
+            sourceDefinition.PrimaryKey.Add("id");
+            sourceDefinition.Columns.Add("id", new ColumnDefinition { SystemType = typeof(int) });
+            sourceDefinition.Columns.Add("price", new ColumnDefinition { SystemType = typeof(decimal) });
+            DatabaseTable dbTable = new("dbo", "books") { TableDefinition = sourceDefinition };
+
+            Mock<ISqlMetadataProvider> mockMetadataProvider = new();
+            mockMetadataProvider.Setup(x => x.EntityToDatabaseObject).Returns(new Dictionary<string, DatabaseObject> { ["Book"] = dbTable });
+            mockMetadataProvider.Setup(x => x.GetSourceDefinition("Book")).Returns(sourceDefinition);
+            mockMetadataProvider.Setup(x => x.GetLinkingEntities()).Returns(new Dictionary<string, Entity>());
+            mockMetadataProvider.Setup(x => x.GetDatabaseType()).Returns(DatabaseType.MSSQL);
+            mockMetadataProvider.Setup(x => x.GetEntityName("books")).Returns("Book");
+            mockMetadataProvider.Setup(x => x.GetSchemaName("Book")).Returns("dbo");
+            mockMetadataProvider.Setup(x => x.GetDatabaseObjectName("Book")).Returns("books");
+            mockMetadataProvider.Setup(x => x.TryGetBackingColumn("Book", "id", out It.Ref<string?>.IsAny))
+                .Returns((string _, string _, out string? backing) => { backing = "id"; return true; });
+            mockMetadataProvider.Setup(x => x.TryGetBackingColumn("Book", "price", out It.Ref<string?>.IsAny))
+                .Returns((string _, string _, out string? backing) => { backing = "price"; return true; });
+            mockMetadataProvider.Setup(x => x.TryGetExposedColumnName("Book", "id", out It.Ref<string?>.IsAny))
+                .Returns((string _, string _, out string? exposed) => { exposed = "id"; return true; });
+            mockMetadataProvider.Setup(x => x.TryGetExposedColumnName("Book", "price", out It.Ref<string?>.IsAny))
+                .Returns((string _, string _, out string? exposed) => { exposed = "price"; return true; });
+
+            Mock<IMetadataProviderFactory> mockMetadataFactory = new();
+            mockMetadataFactory.Setup(x => x.GetMetadataProvider(It.IsAny<string>())).Returns(mockMetadataProvider.Object);
+            services.AddSingleton(mockMetadataFactory.Object);
+
+            IAuthorizationResolver authResolver = new AuthorizationResolver(configProvider, mockMetadataFactory.Object);
+            services.AddSingleton(authResolver);
+
+            Mock<IAuthorizationService> mockAuthorizationService = new();
+            mockAuthorizationService
+                .Setup(x => x.AuthorizeAsync(It.IsAny<ClaimsPrincipal>(), It.IsAny<object?>(), It.IsAny<IEnumerable<IAuthorizationRequirement>>()))
+                .ReturnsAsync(AuthorizationResult.Success());
+            services.AddSingleton(mockAuthorizationService.Object);
+
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = AuthorizationResolver.ROLE_ANONYMOUS;
+            ClaimsIdentity identity = new(
+                authenticationType: "TestAuth",
+                nameType: null,
+                roleType: AuthenticationOptions.ROLE_CLAIM_TYPE);
+            identity.AddClaim(new Claim(AuthenticationOptions.ROLE_CLAIM_TYPE, AuthorizationResolver.ROLE_ANONYMOUS));
+            httpContext.User = new ClaimsPrincipal(identity);
+            Mock<IHttpContextAccessor> mockHttpContextAccessor = new();
+            mockHttpContextAccessor.Setup(x => x.HttpContext).Returns(httpContext);
+            services.AddSingleton(mockHttpContextAccessor.Object);
+
+            services.AddSingleton(new GQLFilterParser(configProvider, mockMetadataFactory.Object));
+
+            Mock<IQueryBuilder> mockQueryBuilder = new();
+            mockQueryBuilder.Setup(x => x.Build(It.IsAny<SqlQueryStructure>())).Returns("SELECT COUNT([id]) AS [count] FROM [dbo].[books]");
+
+            Mock<IAbstractQueryManagerFactory> mockQueryManagerFactory = new();
+            mockQueryManagerFactory.Setup(x => x.GetQueryBuilder(DatabaseType.MSSQL)).Returns(mockQueryBuilder.Object);
+            mockQueryManagerFactory.Setup(x => x.GetQueryExecutor(DatabaseType.MSSQL)).Returns(mockQueryExecutor.Object);
+            services.AddSingleton(mockQueryManagerFactory.Object);
 
             services.AddLogging();
 

@@ -6,9 +6,11 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Service.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using static Azure.DataApiBuilder.Service.Tests.Configuration.ConfigurationEndpoints;
 using static Azure.DataApiBuilder.Service.Tests.Configuration.TestConfigFileReader;
@@ -17,7 +19,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Configuration;
 
 /// <summary>
 /// Tests for the security mitigation on the POST /configuration endpoint (CWE-306).
-/// Verifies that the endpoint is restricted to loopback addresses and optionally
+/// Verifies that the endpoint is restricted to 127.0.0.1 and optionally
 /// gated behind a bootstrap token (DAB_CONFIG_AUTH_TOKEN / X-DAB-CONFIG-AUTH header).
 /// </summary>
 [TestClass]
@@ -73,16 +75,25 @@ public class ConfigurationEndpointAuthorizationTests
     /// <param name="expected">Expected authorization result.</param>
     [DataTestMethod]
     // --- No bootstrap token configured ---
-    [DataRow("127.0.0.1", null, null, true, DisplayName = "Loopback IPv4, no token => allow")]
-    [DataRow("::1", null, null, true, DisplayName = "Loopback IPv6, no token => allow")]
-    [DataRow("::ffff:127.0.0.1", null, null, true, DisplayName = "IPv4-mapped IPv6 loopback (dual-stack Kestrel), no token => allow")]
+    [DataRow("127.0.0.1", null, null, true, DisplayName = "127.0.0.1, no token => allow")]
+    [DataRow("::ffff:127.0.0.1", null, null, true, DisplayName = "IPv4-mapped 127.0.0.1, no token => allow")]
     [DataRow(null, null, null, true, DisplayName = "In-process (null IP), no token => allow")]
+    [DataRow("127.0.0.1", "", null, true, DisplayName = "Empty configured token => treated as unset")]
+    [DataRow("::1", null, null, false, DisplayName = "IPv6 loopback, no token => deny")]
+    [DataRow("127.0.0.6", null, null, false, DisplayName = "Istio sidecar, no token => deny")]
+    [DataRow("::ffff:127.0.0.6", null, null, false, DisplayName = "IPv4-mapped Istio sidecar, no token => deny")]
+    [DataRow("127.0.0.2", null, null, false, DisplayName = "Other IPv4 loopback, no token => deny")]
     [DataRow("192.168.1.100", null, null, false, DisplayName = "Private IPv4, no token => deny")]
     [DataRow("10.0.0.1", null, null, false, DisplayName = "Private IPv4 (10/8), no token => deny")]
     [DataRow("172.17.0.1", null, null, false, DisplayName = "Docker bridge IP, no token => deny")]
     [DataRow("203.0.113.50", null, null, false, DisplayName = "Public IPv4, no token => deny")]
     // --- Bootstrap token configured ---
     [DataRow("127.0.0.1", "secret", "secret", true, DisplayName = "Loopback + correct token => allow")]
+    [DataRow("::1", "secret", "secret", false, DisplayName = "IPv6 loopback + correct token => deny")]
+    [DataRow("::ffff:127.0.0.1", "secret", "secret", true, DisplayName = "IPv4-mapped localhost + correct token => allow")]
+    [DataRow("127.0.0.6", "secret", "secret", false, DisplayName = "Istio sidecar + correct token => deny")]
+    [DataRow("::ffff:127.0.0.6", "secret", "secret", false, DisplayName = "IPv4-mapped Istio sidecar + correct token => deny")]
+    [DataRow("127.0.0.2", "secret", "secret", false, DisplayName = "Other IPv4 loopback + correct token => deny")]
     [DataRow("127.0.0.1", "secret", "wrong", false, DisplayName = "Loopback + wrong token => deny")]
     [DataRow("127.0.0.1", "secret", null, false, DisplayName = "Loopback + missing header => deny")]
     [DataRow("192.168.1.50", "secret", "secret", false, DisplayName = "Private IPv4 + correct token => still deny (non-loopback)")]
@@ -125,7 +136,7 @@ public class ConfigurationEndpointAuthorizationTests
     /// <param name="providedHeader">Value of the X-DAB-CONFIG-AUTH header, or null to omit.</param>
     /// <param name="expectedStatus">Expected HTTP status code from the POST.</param>
     [DataTestMethod, TestCategory(TestCategory.COSMOSDBNOSQL)]
-    // No token configured -- backward-compatible loopback success
+    // No token configured -- tokenless in-process/127.0.0.1 success
     [DataRow(CONFIGURATION_ENDPOINT, null, null, HttpStatusCode.OK)]
     [DataRow(CONFIGURATION_ENDPOINT_V2, null, null, HttpStatusCode.OK)]
     // Token configured and correct -- allowed
@@ -166,6 +177,51 @@ public class ConfigurationEndpointAuthorizationTests
 
         // Assert
         Assert.AreEqual(expectedStatus, postResult.StatusCode);
+    }
+
+    [DataTestMethod, TestCategory(TestCategory.COSMOSDBNOSQL)]
+    [DataRow(CONFIGURATION_ENDPOINT, "127.0.0.6", null, null)]
+    [DataRow(CONFIGURATION_ENDPOINT_V2, "127.0.0.6", null, null)]
+    [DataRow(CONFIGURATION_ENDPOINT, "::ffff:127.0.0.6", null, null)]
+    [DataRow(CONFIGURATION_ENDPOINT_V2, "::ffff:127.0.0.6", null, null)]
+    [DataRow(CONFIGURATION_ENDPOINT, "::1", null, null)]
+    [DataRow(CONFIGURATION_ENDPOINT, "127.0.0.6", "integration-token", "integration-token")]
+    [DataRow(CONFIGURATION_ENDPOINT, "127.0.0.1", "integration-token", "wrong-token")]
+    [DataRow(CONFIGURATION_ENDPOINT_V2, "127.0.0.1", "integration-token", "wrong-token")]
+    public async Task RejectedRequestDoesNotPreventLegitimateConfiguration(
+        string configurationEndpoint,
+        string remoteIp,
+        string configuredToken,
+        string providedToken)
+    {
+        Environment.SetEnvironmentVariable(Startup.CONFIG_AUTH_TOKEN_ENV_VAR, configuredToken);
+
+        using TestServer server = new(Program.CreateWebHostFromInMemoryUpdatableConfBuilder(Array.Empty<string>()));
+        HttpContext rejectedContext = await server.SendAsync(context =>
+        {
+            context.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
+            context.Request.Method = HttpMethods.Post;
+            context.Request.Path = configurationEndpoint;
+            if (providedToken is not null)
+            {
+                context.Request.Headers[Startup.CONFIG_AUTH_HEADER] = providedToken;
+            }
+        });
+
+        Assert.AreEqual(StatusCodes.Status403Forbidden, rejectedContext.Response.StatusCode);
+        Assert.IsFalse(server.Services.GetRequiredService<RuntimeConfigProvider>().TryGetConfig(out _));
+
+        using HttpClient client = server.CreateClient();
+        if (configuredToken is not null)
+        {
+            client.DefaultRequestHeaders.Add(Startup.CONFIG_AUTH_HEADER, configuredToken);
+        }
+
+        using HttpResponseMessage accepted = await client.PostAsync(configurationEndpoint, BuildPostContent(configurationEndpoint));
+        Assert.AreEqual(HttpStatusCode.OK, accepted.StatusCode);
+
+        using HttpResponseMessage conflict = await client.PostAsync(configurationEndpoint, BuildPostContent(configurationEndpoint));
+        Assert.AreEqual(HttpStatusCode.Conflict, conflict.StatusCode);
     }
 
     /// <summary>

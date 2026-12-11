@@ -1594,16 +1594,15 @@ namespace Azure.DataApiBuilder.Service
 
         /// <summary>
         /// Determines whether a POST /configuration request is authorized by enforcing:
-        /// 1. The request must originate from a loopback address (localhost / 127.0.0.1 / ::1
-        ///    or its IPv4-mapped IPv6 form such as ::ffff:127.0.0.1).
+        /// 1. The request must originate from 127.0.0.1 (or its IPv4-mapped IPv6 form ::ffff:127.0.0.1).
+        ///    Other loopback addresses are rejected because service mesh sidecars (e.g. Istio's 127.0.0.6)
+        ///    forward remote traffic from them.
         /// 2. If the DAB_CONFIG_AUTH_TOKEN environment variable is set, the request must include
         ///    an X-DAB-CONFIG-AUTH header whose value matches the token (constant-time comparison).
-        /// This prevents unauthenticated network-remote callers from supplying the runtime
-        /// configuration during the late-configured bootstrap window.
         /// </summary>
         internal static bool IsConfigurationRequestAuthorized(HttpContext context)
         {
-            // Defense 1: Restrict to loopback addresses only.
+            // Defense 1: Restrict to 127.0.0.1 only.
             // A null RemoteIpAddress indicates an in-process call (e.g. TestServer)
             // where there is no underlying TCP connection — by definition this cannot
             // be a remote attacker, so we treat it as loopback-equivalent. A real
@@ -1612,10 +1611,9 @@ namespace Azure.DataApiBuilder.Service
             if (remoteIp is not null)
             {
                 // Kestrel often listens on dual-stack IPv6, so an IPv4 loopback caller can
-                // arrive as the IPv4-mapped IPv6 form (e.g. ::ffff:127.0.0.1). IPAddress.IsLoopback
-                // does not treat those as loopback, so normalize to IPv4 first.
+                // arrive as the IPv4-mapped IPv6 form (e.g. ::ffff:127.0.0.1), so normalize to IPv4 first.
                 IPAddress effectiveIp = remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-                if (!IPAddress.IsLoopback(effectiveIp))
+                if (!IPAddress.Loopback.Equals(effectiveIp))
                 {
                     return false;
                 }
@@ -1623,24 +1621,20 @@ namespace Azure.DataApiBuilder.Service
 
             // Defense 2: If a bootstrap token is configured, require it in the request header.
             string? expectedToken = Environment.GetEnvironmentVariable(CONFIG_AUTH_TOKEN_ENV_VAR);
-            if (!string.IsNullOrEmpty(expectedToken))
+            if (string.IsNullOrWhiteSpace(expectedToken))
             {
-                string? providedToken = context.Request.Headers[CONFIG_AUTH_HEADER].FirstOrDefault();
-                if (string.IsNullOrEmpty(providedToken))
-                {
-                    return false;
-                }
-
-                // Use fixed-time comparison to prevent timing attacks.
-                if (!CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(expectedToken),
-                    Encoding.UTF8.GetBytes(providedToken)))
-                {
-                    return false;
-                }
+                return true;
             }
 
-            return true;
+            string? providedToken = context.Request.Headers[CONFIG_AUTH_HEADER].FirstOrDefault();
+            if (string.IsNullOrEmpty(providedToken))
+            {
+                return false;
+            }
+
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(expectedToken),
+                Encoding.UTF8.GetBytes(providedToken));
         }
 
         /// <summary>

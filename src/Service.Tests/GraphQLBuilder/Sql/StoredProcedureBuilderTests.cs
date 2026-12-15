@@ -313,11 +313,15 @@ namespace Azure.DataApiBuilder.Service.Tests.GraphQLBuilder.Sql
         }
 
         /// <summary>
-        /// Validates that a required parameter with a config-supplied default value still emits a
-        /// NON_NULL input argument and preserves the default value on the GraphQL schema.
+        /// Validates that a parameter with a config-supplied default value is emitted as an optional
+        /// (nullable) argument without a GraphQL default value, so the resolved default (which may be a
+        /// secret from @env/@akv) is never exposed through the schema or introspection.
         /// </summary>
-        [TestMethod]
-        public void StoredProcedure_RequiredWithDefault_KeepsDefaultValue()
+        [DataTestMethod]
+        [DataRow(true, DisplayName = "required=true with default -> nullable, no defaultValue")]
+        [DataRow(null, DisplayName = "required unset with default -> nullable, no defaultValue")]
+        [DataRow(false, DisplayName = "required=false with default -> nullable, no defaultValue")]
+        public void StoredProcedure_ConfigDefault_IsNotPublished(bool? required)
         {
             const string parameterName = "title";
 
@@ -336,8 +340,8 @@ namespace Azure.DataApiBuilder.Service.Tests.GraphQLBuilder.Sql
                 new ParameterMetadata
                 {
                     Name = parameterName,
-                    Required = true,
-                    Default = "Demo Title"
+                    Required = required,
+                    Default = "pk_live_secret"
                 }
             };
 
@@ -349,10 +353,9 @@ namespace Azure.DataApiBuilder.Service.Tests.GraphQLBuilder.Sql
 
             InputValueDefinitionNode arg = field.Arguments.First(a => a.Name.Value == parameterName);
 
-            Assert.IsInstanceOfType(arg.Type, typeof(NonNullTypeNode), "Required parameter should be NonNullTypeNode.");
-            Assert.IsNotNull(arg.DefaultValue, "Default value should be preserved on NON_NULL input argument.");
-            Assert.IsInstanceOfType(arg.DefaultValue, typeof(StringValueNode));
-            Assert.AreEqual("Demo Title", ((StringValueNode)arg.DefaultValue!).Value);
+            Assert.IsInstanceOfType(arg.Type, typeof(NamedTypeNode), "Parameter with a config default should be optional.");
+            Assert.IsNull(arg.DefaultValue, "Config default must not be published as a GraphQL default value.");
+            Assert.IsFalse(field.ToString().Contains("pk_live_secret"), "Config default must not appear in the SDL.");
         }
 
         [TestMethod]

@@ -18,7 +18,6 @@ using Azure.DataApiBuilder.Core.Services.OpenAPI;
 using Azure.DataApiBuilder.Product;
 using Azure.DataApiBuilder.Service.Exceptions;
 using Microsoft.Extensions.Logging;
-using Microsoft.OpenApi.Any;
 using Microsoft.OpenApi.Models;
 using Microsoft.OpenApi.Writers;
 using static Azure.DataApiBuilder.Config.DabConfigEvents;
@@ -1420,8 +1419,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 properties.Add(parameter, new OpenApiSchema()
                 {
                     Type = typeMetadata,
-                    Description = def.Description,
-                    Default = def.Default is not null ? new OpenApiString(def.Default) : null
+                    Description = def.Description
                 });
 
                 // A parameter is required when it is explicitly marked required in the runtime config,

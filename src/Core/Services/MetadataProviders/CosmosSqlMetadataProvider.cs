@@ -27,6 +27,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         private CosmosDbNoSQLDataSourceOptions _cosmosDb;
         private readonly RuntimeEntities _runtimeConfigEntities;
         private readonly bool _isDevelopmentMode;
+        private readonly IReadOnlyDictionary<string, ILookup<string, EntityDbPolicyCosmosModel>> _readPathsByRoot;
         private ConcurrentDictionary<string, string> _partitionKeyPaths = new();
 
         /// <summary>
@@ -35,7 +36,8 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         public EdmModel EdmModel { get; set; } = new();
 
         /// <summary>
-        /// This dictionary contains entity name as key (or its alias) and its path(s) in the graphQL schema as value which will be used in the generated conditions for the entity
+        /// Paths for each configured entity across all GraphQL roots, retained for compatibility.
+        /// Read policies use only the paths reachable from the requested root.
         /// </summary>
         public Dictionary<string, List<EntityDbPolicyCosmosModel>> EntityWithJoins { get; set; } = new();
 
@@ -89,7 +91,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
             }
 
             ParseSchemaGraphQLFieldsForGraphQLType();
-            ParseSchemaGraphQLFieldsForJoins();
+            _readPathsByRoot = ParseSchemaGraphQLFieldsForJoins();
 
             InitODataParser();
         }
@@ -144,12 +146,13 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         /// VALUE:
         /// a) Path = c, ColumnName = character , EntityName = Character
         ///
-        /// EntityWithJoins dictionary indicates the paths for each entity. There "Planet" has one path i.e. "c" on the other hand Star has 3 paths.with one join statement.
-        /// This information is getting used to resolve DB Policy and generate cosmos DB sql query conditions for them.
+        /// The returned index keeps these paths separate for each root when building read predicates.
+        /// <see cref="EntityWithJoins"/> aggregates them by entity regardless of root.
         /// </summary>
-        private void ParseSchemaGraphQLFieldsForJoins()
+        private IReadOnlyDictionary<string, ILookup<string, EntityDbPolicyCosmosModel>> ParseSchemaGraphQLFieldsForJoins()
         {
             IncrementingInteger tableCounter = new();
+            Dictionary<string, ILookup<string, EntityDbPolicyCosmosModel>> byRoot = new();
 
             Dictionary<string, ObjectTypeDefinitionNode> schemaDefinitions = new();
 
@@ -170,35 +173,40 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
 
                     AssertIfEntityIsAvailableInConfig(modelName);
 
-                    if (EntityWithJoins.TryGetValue(modelName, out List<EntityDbPolicyCosmosModel>? entityWithJoins))
-                    {
-                        entityWithJoins.Add(new(Path: CosmosQueryStructure.COSMOSDB_CONTAINER_DEFAULT_ALIAS, EntityName: modelName));
-                    }
-                    else
-                    {
-                        EntityWithJoins.Add(
-                           modelName,
-                           new List<EntityDbPolicyCosmosModel>
-                           {
-                                new (Path: CosmosQueryStructure.COSMOSDB_CONTAINER_DEFAULT_ALIAS, EntityName: modelName)
-                           });
-                    }
+                    string rootTypeName = node.Name.Value;
+                    List<EntityDbPolicyCosmosModel> paths = [new(CosmosQueryStructure.COSMOSDB_CONTAINER_DEFAULT_ALIAS, modelName)];
 
                     ProcessSchema(
                         fields: node.Fields,
                         schemaDocument: schemaDefinitions,
                         currentPath: CosmosQueryStructure.COSMOSDB_CONTAINER_DEFAULT_ALIAS,
-                        tableCounter: tableCounter);
+                        tableCounter: tableCounter,
+                        paths: paths,
+                        visitedEntities: new() { rootTypeName });
+
+                    var grouped = paths.ToLookup(path => path.EntityName!);
+                    byRoot.Add(rootTypeName, grouped);
+                    foreach (var group in grouped)
+                    {
+                        if (!EntityWithJoins.TryGetValue(group.Key, out var allPaths))
+                        {
+                            EntityWithJoins.Add(group.Key, allPaths = new());
+                        }
+
+                        allPaths.AddRange(group);
+                    }
                 }
             }
+
+            return byRoot;
         }
 
         /// <summary>
         /// Once container is found, it will traverse the fields and inner fields to get the paths for each entity.
         /// Following steps are implemented here:
-        /// 1. If the entity is not in the runtime config, skip it.
+        /// 1. Verify that each nested entity is in the runtime config.
         /// 2. If the field is an array type, we need to create a table alias which will be used when creating JOINs to that table.
-        /// 3. Create a new EntityDbPolicyCosmosModel object with all the entity related information and add it to the EntityWithJoins dictionary.
+        /// 3. Add the nested entity's path to the list for the current root.
         /// 4. Check if we get previous entity with join information, if yes append it to the current entity also
         /// 5. Recursively call this function, to process the schema
         /// </summary>
@@ -206,6 +214,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         /// <param name="schemaDocument">Schema Documents, useful to get fields information of an entity</param>
         /// <param name="currentPath">Generated path of an entity</param>
         /// <param name="tableCounter">Counter used to generate table alias</param>
+        /// <param name="paths">Policy paths reachable from this GraphQL root only.</param>
         /// <param name="parentEntity">indicates the parent entity for which we are processing the schema.
         /// It is useful to get the JOIN statement information and create further new statements</param>
         /// <param name="visitedEntities"> Keeps a track of the path in an entity, to detect circular reference</param>
@@ -215,19 +224,13 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
             Dictionary<string, ObjectTypeDefinitionNode> schemaDocument,
             string currentPath,
             IncrementingInteger tableCounter,
-            EntityDbPolicyCosmosModel? parentEntity = null,
-            HashSet<string>? visitedEntities = null)
+            List<EntityDbPolicyCosmosModel> paths,
+            HashSet<string> visitedEntities,
+            EntityDbPolicyCosmosModel? parentEntity = null)
         {
             // Traverse the fields and add them to the path
             foreach (FieldDefinitionNode field in fields)
             {
-                // Create a tracker to keep track of visited entities to detect circular references
-                HashSet<string> trackerForFields = new();
-                if (visitedEntities is not null)
-                {
-                    trackerForFields = visitedEntities;
-                }
-
                 // If the entity is build-in type, do not go further to check circular reference
                 if (GraphQLUtils.IsBuiltInType(field.Type))
                 {
@@ -235,11 +238,17 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
                 }
 
                 string entityType = field.Type.NamedType().Name.Value;
+                if (!schemaDocument.TryGetValue(entityType, out ObjectTypeDefinitionNode? child))
+                {
+                    throw new DataApiBuilderException($"Unknown nested GraphQL type '{entityType}'.",
+                        System.Net.HttpStatusCode.ServiceUnavailable, DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+                }
 
-                AssertIfEntityIsAvailableInConfig(entityType);
+                string entityName = GraphQLNaming.ObjectTypeToEntityName(child);
+                AssertIfEntityIsAvailableInConfig(entityName);
 
                 // If the entity is already visited, then it is a circular reference
-                if (!trackerForFields.Add(entityType))
+                if (!visitedEntities.Add(entityType))
                 {
                     throw new DataApiBuilderException(
                         message: $"Circular reference detected in the provided GraphQL schema for entity '{entityType}'.",
@@ -248,7 +257,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
                 }
 
                 string? alias = null;
-                bool isArrayType = field.Type is ListTypeNode;
+                bool isArrayType = field.Type.IsListType();
                 if (isArrayType)
                 {
                     // Since we don't have query structure here,
@@ -258,23 +267,10 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
 
                 EntityDbPolicyCosmosModel currentEntity = new(
                                 Path: currentPath,
-                                EntityName: entityType,
+                                EntityName: entityName,
                                 ColumnName: field.Name.Value,
                                 Alias: alias);
-
-                // If entity is defined in the runtime config, only then generate Join for this entity
-                if (EntityWithJoins.ContainsKey(entityType))
-                {
-                    EntityWithJoins[entityType].Add(currentEntity);
-                }
-                else
-                {
-                    EntityWithJoins.Add(
-                        entityType,
-                        new List<EntityDbPolicyCosmosModel>() {
-                        currentEntity
-                        });
-                }
+                paths.Add(currentEntity);
 
                 if (parentEntity is not null)
                 {
@@ -290,13 +286,26 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
 
                 // If the field is an array type, we need to create a table alias which will be used when creating JOINs to that table.
                 ProcessSchema(
-                    fields: schemaDocument[entityType].Fields,
+                    fields: child.Fields,
                     schemaDocument: schemaDocument,
                     currentPath: isArrayType ? $"{alias}" : $"{currentPath}.{field.Name.Value}",
                     tableCounter: tableCounter,
-                    parentEntity: isArrayType ? currentEntity : null,
-                    visitedEntities: trackerForFields);
+                    paths: paths,
+                    parentEntity: currentEntity.JoinStatement is null ? null : currentEntity,
+                    visitedEntities: visitedEntities);
+                visitedEntities.Remove(entityType);
             }
+        }
+
+        internal ILookup<string, EntityDbPolicyCosmosModel> GetReadPolicyPaths(string rootTypeName, string entityName)
+        {
+            if (!_readPathsByRoot.TryGetValue(rootTypeName, out var paths) || !paths[entityName].Any(path => path.ColumnName is null))
+            {
+                throw new DataApiBuilderException("Could not resolve Cosmos read policy metadata for the requested model.",
+                    System.Net.HttpStatusCode.Forbidden, DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+            }
+
+            return paths;
         }
 
         private void AssertIfEntityIsAvailableInConfig(string entityName)

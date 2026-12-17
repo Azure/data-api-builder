@@ -8,6 +8,7 @@ using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Resolvers.Factories;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
@@ -254,7 +255,12 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <returns>The <c>ISchemaBuilder</c> for HotChocolate, with the generated GraphQL schema</returns>
         public ISchemaBuilder InitializeSchemaAndResolvers(ISchemaBuilder schemaBuilder)
         {
-            (DocumentNode root, Dictionary<string, InputObjectTypeDefinitionNode> inputTypes) = GenerateGraphQLObjects();
+            (DocumentNode root, Dictionary<string, InputObjectTypeDefinitionNode> inputTypes) = GenerateGraphQLObjects(out DocumentNode cosmosObjects);
+            if (cosmosObjects.Definitions.Count > 0)
+            {
+                schemaBuilder.TryAddTypeInterceptor(new CosmosReadFieldAuthorizationInterceptor(cosmosObjects, _authorizationResolver));
+            }
+
             return Parse(schemaBuilder, root, inputTypes);
         }
 
@@ -716,7 +722,9 @@ namespace Azure.DataApiBuilder.Core.Services
                 directives: new List<DirectiveNode>());
         }
 
-        public (DocumentNode, Dictionary<string, InputObjectTypeDefinitionNode>) GenerateGraphQLObjects()
+        public (DocumentNode, Dictionary<string, InputObjectTypeDefinitionNode>) GenerateGraphQLObjects() => GenerateGraphQLObjects(out _);
+
+        private (DocumentNode, Dictionary<string, InputObjectTypeDefinitionNode>) GenerateGraphQLObjects(out DocumentNode cosmosObjects)
         {
             RuntimeConfig runtimeConfig = _runtimeConfigProvider.GetConfig();
             HashSet<string> cosmosDataSourceNames = new();
@@ -742,10 +750,10 @@ namespace Azure.DataApiBuilder.Core.Services
 
             RuntimeEntities sql = new(new ReadOnlyDictionary<string, Entity>(sqlEntities));
 
-            DocumentNode cosmosResult = GenerateCosmosGraphQLObjects(cosmosDataSourceNames, inputObjects);
+            cosmosObjects = GenerateCosmosGraphQLObjects(cosmosDataSourceNames, inputObjects);
             DocumentNode sqlResult = GenerateSqlGraphQLObjects(sql, inputObjects);
             // Create Root node with definitions from both cosmos and sql.
-            DocumentNode root = cosmosResult.WithDefinitions(cosmosResult.Definitions.Concat(sqlResult.Definitions).ToImmutableList());
+            DocumentNode root = cosmosObjects.WithDefinitions(cosmosObjects.Definitions.Concat(sqlResult.Definitions).ToImmutableList());
 
             // Merge the inputobjectType definitions from cosmos and sql onto the root.
             return (root.WithDefinitions(root.Definitions.Concat(inputObjects.Values).ToImmutableList()), inputObjects);

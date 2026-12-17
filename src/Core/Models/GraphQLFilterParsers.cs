@@ -143,11 +143,10 @@ public class GQLFilterParser
                 {
                     otherPredicates = (List<IValueNode>)fieldValue;
                 }
-                else if (fieldValue is IEnumerable<ObjectFieldNode>)
+                else if (fieldValue is IReadOnlyList<ObjectFieldNode> objectFields)
                 {
-                    ObjectFieldNode fieldObject = ((List<ObjectFieldNode>)fieldValue).First();
-                    ObjectValueNode value = new(fieldObject);
-                    otherPredicates = new List<IValueNode> { value };
+                    // GraphQL coerces a single input object to a list containing that whole object.
+                    otherPredicates = [new ObjectValueNode(objectFields)];
                 }
                 else
                 {
@@ -201,7 +200,11 @@ public class GQLFilterParser
                 // Only perform field (column) authorization when the field is not a relationship field.
                 // Due to the recursive behavior of SqlExistsQueryStructure compilation, the column authorization
                 // check only occurs when access to the column's owner entity is confirmed.
-                if (!relationshipField)
+                if (queryStructure is CosmosQueryStructure cosmosRead)
+                {
+                    cosmosRead.AuthorizeReadField(name, DataApiBuilderException.GRAPHQL_FILTER_FIELD_AUTHZ_FAILURE);
+                }
+                else if (!relationshipField)
                 {
                     string graphQLTypeName = queryStructure.EntityName;
                     string originalEntityName = metadataProvider.GetEntityName(graphQLTypeName);
@@ -241,27 +244,18 @@ public class GQLFilterParser
                     }
                     else if (queryStructure is CosmosQueryStructure cosmosQueryStructure)
                     {
-                        // This path will never get called for sql since the primary key will always required
-                        // This path will only be exercised for CosmosDb_NoSql
-                        FieldDefinitionNode? fieldDefinitionNode = metadataProvider.GetSchemaGraphQLFieldFromFieldName(cosmosQueryStructure.EntityName, name);
-
-                        if (fieldDefinitionNode is null)
-                        {
-                            throw new DataApiBuilderException(
-                                message: "Invalid filter object used as a nested field input value type.",
-                                statusCode: HttpStatusCode.BadRequest,
-                                subStatusCode: DataApiBuilderException.SubStatusCodes.BadRequest);
-                        }
-
-                        string nestedFieldTypeName = fieldDefinitionNode.Type.NamedType().Name.Value;
-                        if (fieldDefinitionNode.Type.IsListType())
+                        ObjectType parentType = cosmosQueryStructure.ModelType;
+                        ObjectField fieldDefinition = parentType.Fields[name];
+                        ObjectType childType = fieldDefinition.Type.NamedType<ObjectType>();
+                        cosmosQueryStructure.AuthorizeReadEntity(childType);
+                        if (fieldDefinition.Type.IsListType())
                         {
                             HandleNestedFilterForCosmos(
                                 ctx,
                                 filterArgumentObject.Fields[name],
                                 subfields,
                                 backingColumnName,
-                                nestedFieldTypeName,
+                                childType,
                                 predicates,
                                 cosmosQueryStructure,
                                 metadataProvider,
@@ -271,7 +265,8 @@ public class GQLFilterParser
                         {
                             cosmosQueryStructure.DatabaseObject.Name = sourceName + "." + backingColumnName;
                             cosmosQueryStructure.SourceAlias = sourceName + "." + backingColumnName;
-                            cosmosQueryStructure.EntityName = metadataProvider.GetEntityName(nestedFieldTypeName);
+                            cosmosQueryStructure.ModelType = childType;
+                            cosmosQueryStructure.EntityName = cosmosQueryStructure.ConfiguredEntity(childType);
 
                             predicates.Push(new PredicateOperand(Parse(ctx,
                                 filterArgumentObject.Fields[name],
@@ -281,26 +276,14 @@ public class GQLFilterParser
 
                             cosmosQueryStructure.DatabaseObject.Name = sourceName;
                             cosmosQueryStructure.SourceAlias = sourceAlias;
+                            cosmosQueryStructure.ModelType = parentType;
                             cosmosQueryStructure.EntityName = entityName;
                         }
                     }
                 }
                 else
                 {
-                    bool isListType = false;
-                    if (queryStructure is CosmosQueryStructure)
-                    {
-                        FieldDefinitionNode? fieldDefinitionNode = metadataProvider.GetSchemaGraphQLFieldFromFieldName(queryStructure.EntityName, name);
-                        if (fieldDefinitionNode is null)
-                        {
-                            throw new DataApiBuilderException(
-                                message: "Invalid filter object used as a nested field input value type.",
-                                statusCode: HttpStatusCode.BadRequest,
-                                subStatusCode: DataApiBuilderException.SubStatusCodes.BadRequest);
-                        }
-
-                        isListType = fieldDefinitionNode.Type.IsListType();
-                    }
+                    bool isListType = queryStructure is CosmosQueryStructure cosmos && cosmos.ModelType.Fields[name].Type.IsListType();
 
                     predicates.Push(
                    new PredicateOperand(
@@ -343,26 +326,12 @@ public class GQLFilterParser
         IInputValueDefinition filterField,
         List<ObjectFieldNode> subfields,
         string columnName,
-        string entityType,
+        ObjectType entityType,
         List<PredicateOperand> predicates,
         CosmosQueryStructure queryStructure,
         ISqlMetadataProvider metadataProvider,
         int nestingLevel)
     {
-        // Validate that the field referenced in the nested input filter can be accessed.
-        bool entityAccessPermitted = queryStructure.AuthorizationResolver.AreRoleAndOperationDefinedForEntity(
-            entityIdentifier: entityType,
-            roleName: GetHttpContextFromMiddlewareContext(ctx).Request.Headers[CLIENT_ROLE_HEADER].ToString(),
-            operation: EntityActionOperation.Read);
-
-        if (!entityAccessPermitted)
-        {
-            throw new DataApiBuilderException(
-                message: DataApiBuilderException.GRAPHQL_FILTER_ENTITY_AUTHZ_FAILURE,
-                statusCode: HttpStatusCode.Forbidden,
-                subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
-        }
-
         List<Predicate> predicatesForExistsQuery = new();
         CosmosExistsQueryStructure existsQuery = new(
             ctx,
@@ -376,7 +345,8 @@ public class GQLFilterParser
 
         existsQuery.DatabaseObject.SchemaName = $"{queryStructure.SourceAlias}.{columnName}";
         existsQuery.DatabaseObject.Name = existsQuery.SourceAlias;
-        existsQuery.EntityName = metadataProvider.GetEntityName(entityType);
+        existsQuery.ModelType = entityType;
+        existsQuery.EntityName = queryStructure.ConfiguredEntity(entityType);
 
         // Recursively parse and obtain the predicates for the Exists clause subquery
         Predicate existsQueryFilterPredicate = Parse(ctx,

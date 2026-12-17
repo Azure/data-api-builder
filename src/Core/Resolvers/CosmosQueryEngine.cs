@@ -96,10 +96,16 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Like SQL reads, evaluate database policies against the current document rather than a cached response.
             if (!structure.HasReadPolicy && runtimeConfig.CanUseCache(dataSourceName) && runtimeConfig.IsEntityCachingEnabled(structure.EntityName))
             {
-                // Isolate filtered results from older entries that may have been populated by an unfiltered point read.
-                string dataSourceKey = hasFilter
-                    ? JsonSerializer.Serialize(new { dataSourceName, structure.Database, structure.Container, partitionKeyValue, structure.Continuation, structure.MaxItemCount })
-                    : $"{dataSourceName}:{structure.Continuation}";
+                // The SQL uses a container alias; the item ID is already in its bound parameters.
+                string dataSourceKey = JsonSerializer.Serialize(new
+                {
+                    dataSourceName,
+                    structure.Database,
+                    structure.Container,
+                    partitionKeyValue,
+                    structure.Continuation,
+                    MaxItemCount = structure.IsPaginated ? structure.MaxItemCount : null
+                });
                 DatabaseQueryMetadata queryMetadata = new(queryText: queryString, dataSource: dataSourceKey, queryParameters: structure.Parameters);
 
                 executeQueryResult = await _cache.GetOrSetAsync(ReadAsync, queryMetadata,
@@ -223,7 +229,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 querySpec = querySpec.WithParameter(parameterEntry.Key, parameterEntry.Value.Value);
             }
 
-            FeedIterator<JObject> resultSetIterator = container.GetItemQueryIterator<JObject>(querySpec);
+            QueryRequestOptions options = new();
+            if (!string.IsNullOrEmpty(structure.PartitionKeyValue))
+            {
+                options.PartitionKey = new PartitionKey(structure.PartitionKeyValue);
+            }
+
+            using FeedIterator<JObject> resultSetIterator = container.GetItemQueryIterator<JObject>(querySpec, requestOptions: options);
 
             List<JsonDocument> resultsAsList = new();
             while (resultSetIterator.HasMoreResults)

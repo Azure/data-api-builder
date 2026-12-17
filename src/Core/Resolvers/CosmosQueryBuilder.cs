@@ -69,8 +69,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         private string WrappedColumns(CosmosQueryStructure structure)
         {
-            // A connection can request page information without selecting any document fields.
-            if (structure.IsPaginated && structure.Columns.Count == 0)
+            // Preserve row existence when directives skip all fields or only page information was requested.
+            if (structure.Columns.Count == 0)
             {
                 return "VALUE {}";
             }

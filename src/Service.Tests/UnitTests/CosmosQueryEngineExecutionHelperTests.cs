@@ -464,7 +464,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     books(filter: BookFilterInput): BookConnection!
                 }
                 type BookConnection { items: [Book!]!, hasNextPage: Boolean!, endCursor: String }
-                type Book { id: ID! }
+                type Book { id: ID!, shelf: String, tenant: String }
                 input BookFilterInput { id: IdFilterInput, shelf: StringFilterInput, tenant: StringFilterInput, and: [BookFilterInput!], or: [BookFilterInput!] }
                 input IdFilterInput { eq: ID, neq: ID }
                 input StringFilterInput { eq: String }

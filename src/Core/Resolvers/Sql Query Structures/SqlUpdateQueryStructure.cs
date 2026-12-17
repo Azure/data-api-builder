@@ -72,7 +72,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             if (!isIncrementalUpdate)
             {
-                AddNullifiedUnspecifiedFields(columns, UpdateOperations, sourceDefinition);
+                AddNullifiedUnspecifiedFields(columns, UpdateOperations, sourceDefinition, httpContext);
             }
 
             if (UpdateOperations.Count == 0)

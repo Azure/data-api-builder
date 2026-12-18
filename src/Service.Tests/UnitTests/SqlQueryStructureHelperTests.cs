@@ -15,6 +15,7 @@ using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
@@ -251,6 +252,54 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     resolver.VerifyNoOtherCalls();
                 }
             }
+        }
+
+        /// <summary>
+        /// Verifies a client-supplied cursor is rejected when the role cannot read a cursor field,
+        /// so a forged cursor cannot be used as a comparison oracle on a protected key.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(true, DisplayName = "Readable key cursor is accepted")]
+        [DataRow(false, DisplayName = "Forged cursor on protected key is forbidden")]
+        public void ParseAfterFromJsonString_AuthorizesCursorFields(bool keyAllowed)
+        {
+            SqlQueryStructure structure = CreateStructure();
+            SetAutoProperty(structure, "EntityName", "Account");
+            SetAutoProperty(structure, "OrderByColumns", new List<OrderByColumn> { new("dbo", "accounts", "owner_token", "a", OrderBy.ASC) });
+
+            Mock<ISqlMetadataProvider> metadata = new();
+            metadata.Setup(m => m.GetSourceDefinition("Account")).Returns(new SourceDefinition { PrimaryKey = new List<string> { "owner_token" } });
+            string name = "owner_token";
+            metadata.Setup(m => m.TryGetExposedColumnName("Account", "owner_token", out name)).Returns(true);
+            metadata.Setup(m => m.TryGetBackingColumn("Account", "owner_token", out name)).Returns(true);
+            SetAutoProperty(structure, "MetadataProvider", metadata.Object);
+
+            Mock<IAuthorizationResolver> resolver = new(MockBehavior.Strict);
+            resolver.Setup(r => r.AreColumnsAllowedForOperation(
+                "Account", "anonymous", EntityActionOperation.Read,
+                It.Is<IEnumerable<string>>(columns => columns.SequenceEqual(new[] { "owner_token" }))))
+                .Returns(keyAllowed);
+
+            string after = SqlPaginationUtil.Base64Encode(
+                "[{\"EntityName\":\"Account\",\"FieldName\":\"owner_token\",\"FieldValue\":\"80000000-0000-0000-0000-000000000000\",\"Direction\":0}]");
+
+            IEnumerable<PaginationColumn> Parse() => SqlPaginationUtil.ParseAfterFromJsonString(
+                after, structure.PaginationMetadata, metadata.Object, "Account",
+                runtimeConfigProvider: null!, resolver.Object, "anonymous");
+
+            if (keyAllowed)
+            {
+                Assert.AreEqual("owner_token", Parse().Single().ColumnName);
+            }
+            else
+            {
+                DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(() => Parse());
+                Assert.AreEqual(HttpStatusCode.Forbidden, exception.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed, exception.SubStatusCode);
+                Assert.AreEqual(DataApiBuilderException.PAGINATION_FIELD_AUTHZ_FAILURE, exception.Message);
+            }
+
+            resolver.VerifyAll();
         }
 
         private static SqlQueryStructure CreateStructure()

@@ -5,6 +5,7 @@ using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Directives;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using HotChocolate.Language;
+using HotChocolate.Resolvers;
 using HotChocolate.Types;
 using static Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLNaming;
 using static Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLUtils;
@@ -15,6 +16,14 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder.Mutations
     {
         public const string INPUT_ARGUMENT_NAME = "item";
         public const string UPDATE_MUTATION_PREFIX = "update";
+
+        /// <summary>
+        /// Gets the payload argument declared by an update mutation, independently of its key argument names.
+        /// </summary>
+        public static string GetInputArgumentName(IResolverContext context)
+        {
+            return context.Selection.Field.Arguments.Single(argument => argument.Type.NamedType() is InputObjectType).Name;
+        }
 
         /// <summary>
         /// This method is used to determine if a field is allowed to be sent from the client in a Update/Patch mutation (eg, id field is not settable during update).
@@ -263,9 +272,15 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder.Mutations
                         new List<DirectiveNode>()));
                 }
 
+                string inputArgumentName = INPUT_ARGUMENT_NAME;
+                for (int suffix = 1; inputValues.Any(argument => argument.Name.Value == inputArgumentName); suffix++)
+                {
+                    inputArgumentName = $"{INPUT_ARGUMENT_NAME}{suffix}";
+                }
+
                 inputValues.Add(new InputValueDefinitionNode(
                     location: null,
-                    new NameNode(INPUT_ARGUMENT_NAME),
+                    new NameNode(inputArgumentName),
                     new StringValueNode($"Input representing all the fields for updating {name}"),
                     new NonNullTypeNode(new NamedTypeNode(input.Name)),
                     defaultValue: null,

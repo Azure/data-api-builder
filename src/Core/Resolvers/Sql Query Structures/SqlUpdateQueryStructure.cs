@@ -108,6 +108,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             SourceDefinition sourceDefinition = GetUnderlyingSourceDefinition();
             List<string> columns = sourceDefinition.Columns.Keys.ToList();
             OutputColumns = GenerateOutputColumns();
+            string inputArgumentName = UpdateAndPatchMutationBuilder.GetInputArgumentName(context);
             foreach (KeyValuePair<string, object?> param in mutationParams)
             {
                 // primary keys used as predicates
@@ -117,15 +118,15 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     pkBackingColumn = name;
                 }
 
-                if (sourceDefinition.PrimaryKey.Contains(pkBackingColumn))
+                if (param.Key != inputArgumentName && sourceDefinition.PrimaryKey.Contains(pkBackingColumn))
                 {
                     Predicates.Add(CreatePredicateForParam(new KeyValuePair<string, object?>(pkBackingColumn, param.Value)));
                 }
                 else // Unpack the input argument type as columns to update
-                    if (param.Key == UpdateAndPatchMutationBuilder.INPUT_ARGUMENT_NAME)
+                    if (param.Key == inputArgumentName)
                     {
                         IDictionary<string, object?> updateFields =
-                            GQLMutArgumentToDictParams(context, UpdateAndPatchMutationBuilder.INPUT_ARGUMENT_NAME, mutationParams);
+                            GQLMutArgumentToDictParams(context, inputArgumentName, mutationParams);
 
                         foreach (KeyValuePair<string, object?> field in updateFields)
                         {

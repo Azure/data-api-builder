@@ -795,6 +795,37 @@ type Foo @model(name:""Foo"") {
             Assert.AreEqual(1, query.Fields.Count(f => f.Name.Value == $"updateFoo"));
         }
 
+        [DataTestMethod]
+        [DataRow("item", "item1")]
+        [DataRow("item,item1", "item2")]
+        [DataRow("item1,item", "item2")]
+        [DataRow("item,item2", "item1")]
+        [DataRow("id", "item")]
+        [DataRow("Item", "item")]
+        [DataRow("item1", "item")]
+        [TestCategory("Mutation Builder - Update")]
+        public void UpdateMutationPayloadDoesNotCollideWithExposedPrimaryKeys(string primaryKeys, string expectedArgument)
+        {
+            string[] keys = primaryKeys.Split(',');
+            string fields = string.Join(" ", keys.Select(key => $"{key}: Int! @primaryKey"));
+            string nonKeyField = keys.Contains("item") ? "value" : "item";
+            DocumentNode root = Utf8GraphQLParser.Parse(
+                $"type Foo @model(name: \"Foo\") {{ {fields} {nonKeyField}: String }}");
+            DocumentNode mutations = MutationBuilder.Build(
+                root,
+                new Dictionary<string, DatabaseType> { ["Foo"] = DatabaseType.MSSQL },
+                new(new Dictionary<string, Entity> { ["Foo"] = GenerateEmptyEntity() }),
+                entityPermissionsMap: _entityPermissions);
+
+            FieldDefinitionNode update = GetMutationNode(mutations).Fields.Single(field => field.Name.Value == "updateFoo");
+            CollectionAssert.AreEqual(keys, update.Arguments.Take(keys.Length).Select(argument => argument.Name.Value).ToArray());
+            Assert.AreEqual(expectedArgument, update.Arguments.Last().Name.Value);
+            Assert.AreEqual(update.Arguments.Count, update.Arguments.Select(argument => argument.Name.Value).Distinct().Count());
+            CreateSchemaBuilderForCreateInputs(mutations, "updateFoo")
+                .AddResolver("Query", "inspect", _ => true)
+                .Create();
+        }
+
         [TestMethod]
         [TestCategory("Mutation Builder - Update")]
         [TestCategory("Schema Builder - Simple Type")]

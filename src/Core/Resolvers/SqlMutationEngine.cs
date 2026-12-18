@@ -2139,7 +2139,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string entityName,
             EntityActionOperation mutationOperation)
         {
-            string inputArgumentName = MutationBuilder.ITEM_INPUT_ARGUMENT_NAME;
+            string inputArgumentName = mutationOperation is EntityActionOperation.UpdateGraphQL
+                ? UpdateAndPatchMutationBuilder.GetInputArgumentName(context)
+                : MutationBuilder.ITEM_INPUT_ARGUMENT_NAME;
             string clientRole = AuthorizationResolver.GetRoleOfGraphQLRequest(context);
             if (mutationOperation is EntityActionOperation.Create && _runtimeConfigProvider.GetConfig().IsMultipleCreateOperationEnabled())
             {

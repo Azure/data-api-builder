@@ -30,7 +30,6 @@ using HotChocolate;
 using HotChocolate.Execution;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
-using HotChocolate.Types;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
@@ -43,13 +42,13 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     public class SqlMutationEngineHelperTests
     {
         [DataTestMethod]
-        [DataRow("item", "item", "item1", true)]
-        [DataRow("item", "item1", "item1", true)]
-        [DataRow("id", "item", "item", true)]
-        [DataRow("item", "item", "item1", false)]
-        public async Task GraphQLUpdateUsesDeclaredPayloadForAuthorizationAndSql(
-            string exposedKey, string backingKey, string payloadName, bool authorized)
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task GraphQLUpdateUsesItemPayloadWithMappedPrimaryKey(bool authorized)
         {
+            const string exposedKey = "id";
+            const string backingKey = "item";
+            const string payloadName = "item";
             Mock<IAuthorizationResolver> authorization = new();
             authorization.Setup(resolver => resolver.AreColumnsAllowedForOperation(
                 "Book", "anonymous", EntityActionOperation.Update,

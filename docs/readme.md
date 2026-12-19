@@ -23,19 +23,35 @@ read access to a confidential key solely to enable pagination.
 ## GraphQL update arguments and primary keys
 
 SQL update mutations expose primary-key fields as arguments and accept update values
-through an input-object argument named `item`. If an exposed primary-key name is
-`item`, the payload instead uses the first available name `item1`, `item2`, and so on.
-Key names are unchanged, including configured field mappings. For example:
+through an input-object argument named `item`. An exposed primary-key field named
+exactly `item` conflicts with this argument and is rejected during schema generation.
+This also applies to any member of a composite primary key.
+
+Use field mappings to expose the key under another name, such as `itemId`. The
+database column does not need to be renamed. For a backing key column named `item`,
+configure the entity with:
+
+```json
+"mappings": {
+  "item": "itemId"
+}
+```
+
+The update payload remains `item`:
 
 ```graphql
 mutation {
-  updateBook(item: 7, item1: { title: "Updated" }) {
-    item
+  updateBook(itemId: 7, item: { title: "Updated" }) {
+    itemId
     title
   }
 }
 ```
 
-Only primary-key argument names cause this rename. An ordinary non-key field named
-`item` does not change the payload name. Use schema introspection to discover the
-generated arguments.
+The restriction applies only when a SQL update mutation is generated. Ordinary
+non-key fields named `item`, case-distinct names such as `Item`, and entities
+without update permissions are unaffected. Create and delete argument names are
+unchanged.
+
+Existing conflicting configurations require a mapping and schema regeneration;
+this validation does not rename fields or repair persisted schemas automatically.

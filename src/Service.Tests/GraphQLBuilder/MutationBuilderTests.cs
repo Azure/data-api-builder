@@ -796,21 +796,42 @@ type Foo @model(name:""Foo"") {
         }
 
         [DataTestMethod]
-        [DataRow("item", "item1")]
-        [DataRow("item,item1", "item2")]
-        [DataRow("item1,item", "item2")]
-        [DataRow("item,item2", "item1")]
-        [DataRow("id", "item")]
-        [DataRow("Item", "item")]
-        [DataRow("item1", "item")]
+        [DataRow("item", DatabaseType.MSSQL)]
+        [DataRow("id,item", DatabaseType.PostgreSQL)]
+        [DataRow("item,id", DatabaseType.MySQL)]
+        [DataRow("id,item,otherId", DatabaseType.DWSQL)]
         [TestCategory("Mutation Builder - Update")]
-        public void UpdateMutationPayloadDoesNotCollideWithExposedPrimaryKeys(string primaryKeys, string expectedArgument)
+        public void UpdateMutationRejectsReservedPrimaryKeyName(string primaryKeys, DatabaseType databaseType)
         {
             string[] keys = primaryKeys.Split(',');
             string fields = string.Join(" ", keys.Select(key => $"{key}: Int! @primaryKey"));
-            string nonKeyField = keys.Contains("item") ? "value" : "item";
             DocumentNode root = Utf8GraphQLParser.Parse(
-                $"type Foo @model(name: \"Foo\") {{ {fields} {nonKeyField}: String }}");
+                $"type Foo @model(name: \"Foo\") {{ {fields} value: String }}");
+
+            DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(() =>
+                MutationBuilder.Build(
+                    root,
+                    new Dictionary<string, DatabaseType> { ["Foo"] = databaseType },
+                    new(new Dictionary<string, Entity> { ["Foo"] = GenerateEmptyEntity() }),
+                    entityPermissionsMap: _entityPermissions));
+
+            Assert.AreEqual(HttpStatusCode.BadRequest, exception.StatusCode);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, exception.SubStatusCode);
+            StringAssert.Contains(exception.Message, "Foo");
+            StringAssert.Contains(exception.Message, "'item'");
+            StringAssert.Contains(exception.Message, "field mappings");
+            StringAssert.Contains(exception.Message, "'itemId'");
+        }
+
+        [DataTestMethod]
+        [DataRow("id")]
+        [DataRow("Item")]
+        [DataRow("item1")]
+        [TestCategory("Mutation Builder - Update")]
+        public void UpdateMutationPreservesItemPayloadForAllowedPrimaryKeys(string primaryKey)
+        {
+            DocumentNode root = Utf8GraphQLParser.Parse(
+                $"type Foo @model(name: \"Foo\") {{ {primaryKey}: Int! @primaryKey item: String }}");
             DocumentNode mutations = MutationBuilder.Build(
                 root,
                 new Dictionary<string, DatabaseType> { ["Foo"] = DatabaseType.MSSQL },
@@ -818,12 +839,41 @@ type Foo @model(name:""Foo"") {
                 entityPermissionsMap: _entityPermissions);
 
             FieldDefinitionNode update = GetMutationNode(mutations).Fields.Single(field => field.Name.Value == "updateFoo");
-            CollectionAssert.AreEqual(keys, update.Arguments.Take(keys.Length).Select(argument => argument.Name.Value).ToArray());
-            Assert.AreEqual(expectedArgument, update.Arguments.Last().Name.Value);
-            Assert.AreEqual(update.Arguments.Count, update.Arguments.Select(argument => argument.Name.Value).Distinct().Count());
+            CollectionAssert.AreEqual(
+                new[] { primaryKey, "item" }, update.Arguments.Select(argument => argument.Name.Value).ToArray());
             CreateSchemaBuilderForCreateInputs(mutations, "updateFoo")
                 .AddResolver("Query", "inspect", _ => true)
                 .Create();
+        }
+
+        [DataTestMethod]
+        [DataRow(EntityActionOperation.Read)]
+        [DataRow(EntityActionOperation.Create)]
+        [DataRow(EntityActionOperation.Delete)]
+        [TestCategory("Mutation Builder - Update")]
+        public void ReservedPrimaryKeyNameIsAllowedWithoutUpdateMutation(EntityActionOperation operation)
+        {
+            DocumentNode root = Utf8GraphQLParser.Parse(
+                "type Foo @model(name: \"Foo\") { item: Int! @primaryKey value: String }");
+            Dictionary<string, EntityMetadata> permissions = GraphQLTestHelpers.CreateStubEntityPermissionsMap(
+                new[] { "Foo" }, new[] { operation }, new[] { "anonymous" });
+
+            DocumentNode mutations = MutationBuilder.Build(
+                root,
+                new Dictionary<string, DatabaseType> { ["Foo"] = DatabaseType.MSSQL },
+                new(new Dictionary<string, Entity> { ["Foo"] = GenerateEmptyEntity() }),
+                entityPermissionsMap: permissions);
+
+            if (operation is EntityActionOperation.Read)
+            {
+                Assert.AreEqual(0, mutations.Definitions.Count);
+            }
+            else
+            {
+                FieldDefinitionNode mutation = GetMutationNode(mutations).Fields.Single();
+                Assert.AreEqual($"{operation.ToString().ToLowerInvariant()}Foo", mutation.Name.Value);
+                Assert.AreEqual("item", mutation.Arguments.Single().Name.Value);
+            }
         }
 
         [TestMethod]

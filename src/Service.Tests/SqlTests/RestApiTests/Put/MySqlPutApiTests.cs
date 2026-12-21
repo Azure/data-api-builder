@@ -65,6 +65,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 "
             },
             {
+                "PutOne_Update_PreservesExcludedRequiredField_Test",
+                @"
+                    SELECT JSON_OBJECT('categoryid', categoryid, 'pieceid', pieceid, 'categoryName', categoryName,
+                                        'piecesAvailable', piecesAvailable, 'piecesRequired', piecesRequired) AS data
+                    FROM (
+                        SELECT categoryid, pieceid, categoryName, piecesAvailable, piecesRequired
+                        FROM stocks
+                        WHERE categoryid = 1 AND pieceid = 1 AND categoryName = 'SciFi'
+                            AND piecesAvailable = 5 AND piecesRequired = 6
+                    ) AS subq
+                "
+            },
+            {
                 "PutOne_Update_IfMatchHeaders_Test",
                 @"
                   SELECT JSON_OBJECT('id', id, 'title', title, 'publisher_id', publisher_id) AS data
@@ -516,6 +529,27 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 "[]",
                 unchangedRow,
                 "The row (categoryid=0, pieceid=1) must remain unmodified after a PUT blocked by the update policy.");
+        }
+
+        [TestMethod]
+        public async Task PutOne_Update_PreservesExcludedRequiredField()
+        {
+            const string requestBody = """
+                {
+                    "piecesAvailable": 5,
+                    "piecesRequired": 6
+                }
+                """;
+
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "categoryid/1/pieceid/1",
+                queryString: null,
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: GetQuery("PutOne_Update_PreservesExcludedRequiredField_Test"),
+                operationType: EntityActionOperation.Upsert,
+                requestBody: requestBody,
+                expectedStatusCode: HttpStatusCode.OK,
+                clientRoleHeader: "test_role_with_excluded_update_field");
         }
     }
 }

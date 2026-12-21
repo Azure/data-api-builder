@@ -527,13 +527,7 @@ namespace Azure.DataApiBuilder.Mcp.Core
         /// </summary>
         private static string BuildParameterDescription(string paramName, ParameterDefinition paramDef)
         {
-            string description = paramDef.Description ?? $"Parameter {paramName}";
-            if (paramDef.HasConfigDefault)
-            {
-                description += $" (default: {paramDef.ConfigDefaultValue})";
-            }
-
-            return description;
+            return paramDef.Description ?? $"Parameter {paramName}";
         }
 
         /// <summary>

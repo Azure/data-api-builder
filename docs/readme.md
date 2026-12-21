@@ -7,9 +7,8 @@ The process for updating Data API builder documentation on Learn is available [h
 ## Late-configuration security
 
 POST `/configuration` and `/configuration/v2` accept requests only from `127.0.0.1`
-(or its IPv4-mapped form `::ffff:127.0.0.1`). Other loopback addresses, including
-`::1` and Istio's sidecar source address `127.0.0.6`, are rejected with HTTP 403.
-Injectors that connect to `localhost` must target `127.0.0.1` explicitly.
+(or its IPv4-mapped form `::ffff:127.0.0.1`) and `::1`. Other loopback addresses,
+including Istio's sidecar source address `127.0.0.6`, are rejected with HTTP 403.
 
 A peer address is not proof of caller identity. Local reverse proxies, port forwarding,
 and some service meshes can forward remote traffic from `127.0.0.1`. In those

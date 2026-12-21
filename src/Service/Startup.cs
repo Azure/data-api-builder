@@ -1594,7 +1594,7 @@ namespace Azure.DataApiBuilder.Service
 
         /// <summary>
         /// Determines whether a POST /configuration request is authorized by enforcing:
-        /// 1. The request must originate from 127.0.0.1 (or its IPv4-mapped IPv6 form ::ffff:127.0.0.1).
+        /// 1. The request must originate from 127.0.0.1 (or its IPv4-mapped IPv6 form ::ffff:127.0.0.1) or ::1.
         ///    Other loopback addresses are rejected because service mesh sidecars (e.g. Istio's 127.0.0.6)
         ///    forward remote traffic from them.
         /// 2. If the DAB_CONFIG_AUTH_TOKEN environment variable is set, the request must include
@@ -1602,7 +1602,7 @@ namespace Azure.DataApiBuilder.Service
         /// </summary>
         internal static bool IsConfigurationRequestAuthorized(HttpContext context)
         {
-            // Defense 1: Restrict to 127.0.0.1 only.
+            // Defense 1: Restrict to 127.0.0.1 and ::1 only.
             // A null RemoteIpAddress indicates an in-process call (e.g. TestServer)
             // where there is no underlying TCP connection — by definition this cannot
             // be a remote attacker, so we treat it as loopback-equivalent. A real
@@ -1613,7 +1613,7 @@ namespace Azure.DataApiBuilder.Service
                 // Kestrel often listens on dual-stack IPv6, so an IPv4 loopback caller can
                 // arrive as the IPv4-mapped IPv6 form (e.g. ::ffff:127.0.0.1), so normalize to IPv4 first.
                 IPAddress effectiveIp = remoteIp.IsIPv4MappedToIPv6 ? remoteIp.MapToIPv4() : remoteIp;
-                if (!IPAddress.Loopback.Equals(effectiveIp))
+                if (!IPAddress.Loopback.Equals(effectiveIp) && !IPAddress.IPv6Loopback.Equals(effectiveIp))
                 {
                     return false;
                 }

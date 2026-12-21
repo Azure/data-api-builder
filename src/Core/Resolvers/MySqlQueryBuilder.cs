@@ -132,7 +132,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 pkPredicates,
                 structure.GetDbPolicyForOperation(EntityActionOperation.Update));
 
-            string updateOperations = Build(structure.UpdateOperations, ", ");
+            string updateOperations = Build(structure.UpdateOperationsForQuery, ", ");
 
             if (structure.IsFallbackToUpdate)
             {

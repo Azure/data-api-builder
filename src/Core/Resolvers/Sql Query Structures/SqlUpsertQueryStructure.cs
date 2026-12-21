@@ -33,6 +33,32 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         public List<Predicate> UpdateOperations { get; }
 
         /// <summary>
+        /// Update operations for the query, with a primary-key self-assignment for insert-capable upserts
+        /// that have no authorized update fields.
+        /// </summary>
+        public List<Predicate> UpdateOperationsForQuery
+        {
+            get
+            {
+                if (UpdateOperations.Count > 0)
+                {
+                    return UpdateOperations;
+                }
+
+                string primaryKey = GetUnderlyingSourceDefinition().PrimaryKey[0];
+                Predicate primaryKeyPredicate = Predicates.First(
+                    predicate => predicate.Left?.AsColumn()?.ColumnName == primaryKey);
+                return new()
+                {
+                    new Predicate(
+                        new PredicateOperand(new Column(DatabaseObject.SchemaName, DatabaseObject.Name, primaryKey)),
+                        PredicateOperation.Equal,
+                        primaryKeyPredicate.Right)
+                };
+            }
+        }
+
+        /// <summary>
         /// The columns used for OUTPUT
         /// </summary>
         public List<LabelledColumn> OutputColumns { get; }
@@ -97,7 +123,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
             }
 
-            if (UpdateOperations.Count == 0)
+            if (UpdateOperations.Count == 0 && IsFallbackToUpdate)
             {
                 throw new DataApiBuilderException(
                     message: "Update mutation does not update any values",

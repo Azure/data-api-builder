@@ -47,6 +47,13 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
             },
             {
+                "PutOne_Update_PreservesExcludedRequiredField_Test",
+                $"SELECT [categoryid], [pieceid], [categoryName], [piecesAvailable], [piecesRequired] " +
+                $"FROM {_Composite_NonAutoGenPK_TableName} WHERE [categoryid] = 1 AND [pieceid] = 1 " +
+                $"AND [categoryName] = 'SciFi' AND [piecesAvailable] = 5 AND [piecesRequired] = 6 " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
                 "PutOne_Update_IfMatchHeaders_Test",
                 $"SELECT * FROM { _integrationTableName } " +
                 $"WHERE id = 1 AND title = 'The Return of the King' " +
@@ -557,6 +564,52 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         {
             return $"Cannot insert the value NULL into column 'piecesRequired', " +
                    $"table '{DatabaseName}.dbo.stocks'; column does not allow nulls. UPDATE fails.";
+        }
+
+        [TestMethod]
+        public async Task PutOne_Update_PreservesExcludedRequiredField()
+        {
+            const string requestBody = """
+                {
+                    "piecesAvailable": 5,
+                    "piecesRequired": 6
+                }
+                """;
+
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "categoryid/1/pieceid/1",
+                queryString: null,
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: GetQuery("PutOne_Update_PreservesExcludedRequiredField_Test"),
+                operationType: EntityActionOperation.Upsert,
+                requestBody: requestBody,
+                expectedStatusCode: HttpStatusCode.OK,
+                clientRoleHeader: "test_role_with_excluded_update_field");
+        }
+
+        [TestMethod]
+        public async Task PutOne_Insert_StillRequiresExcludedRequiredField()
+        {
+            const string requestBody = """
+                {
+                    "piecesAvailable": 4,
+                    "piecesRequired": 6
+                }
+                """;
+
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "categoryid/3/pieceid/9",
+                queryString: null,
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: string.Empty,
+                operationType: EntityActionOperation.Upsert,
+                requestBody: requestBody,
+                exceptionExpected: true,
+                expectedErrorMessage: "Cannot insert the value NULL into column 'categoryName'",
+                expectedStatusCode: HttpStatusCode.BadRequest,
+                expectedSubStatusCode: DataApiBuilderException.SubStatusCodes.DatabaseOperationFailed.ToString(),
+                isExpectedErrorMsgSubstr: true,
+                clientRoleHeader: "test_role_with_excluded_update_field");
         }
 
         /// <inheritdoc/>

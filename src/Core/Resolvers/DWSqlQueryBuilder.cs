@@ -462,7 +462,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Predicates by virtue of PK.
             string pkPredicates = JoinPredicateStrings(Build(structure.Predicates));
 
-            string updateOperations = Build(structure.UpdateOperations, ", ");
+            string updateOperations = Build(structure.UpdateOperationsForQuery, ", ");
             // Data Warehouse logical keys are not necessarily enforced by a unique constraint. For an
             // insert-capable upsert, take and hold an exclusive source-table lock before checking whether
             // the key exists so concurrent requests cannot both choose INSERT. Update-only fallback queries

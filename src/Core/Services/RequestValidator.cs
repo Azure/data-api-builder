@@ -3,6 +3,7 @@
 
 using System.Net;
 using System.Text.Json;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
@@ -348,12 +349,16 @@ namespace Azure.DataApiBuilder.Core.Services
         /// and vice versa.
         /// </summary>
         /// <param name="upsertRequestCtx">Upsert Request context containing the request body.</param>
-        /// <param name="primaryKeyInUrl">When true the primary key was provided in the URL route
+        /// <param name="isPrimaryKeyInUrl">When true the primary key was provided in the URL route
         /// and PK columns in the body are skipped (original behaviour). When false the primary key
         /// is expected in the request body, so non-auto-generated PK columns must be present and
         /// the full composite key (if applicable) must be supplied.</param>
         /// <exception cref="DataApiBuilderException"></exception>
-        public void ValidateUpsertRequestContext(UpsertRequestContext upsertRequestCtx, bool isPrimaryKeyInUrl = true)
+        public void ValidateUpsertRequestContext(
+            UpsertRequestContext upsertRequestCtx,
+            bool isPrimaryKeyInUrl = true,
+            IAuthorizationResolver? authorizationResolver = null,
+            string? clientRole = null)
         {
             ISqlMetadataProvider sqlMetadataProvider = GetSqlMetadataProvider(upsertRequestCtx.EntityName);
             IEnumerable<string> fieldsInRequestBody = upsertRequestCtx.FieldValuePairsInBody.Keys;
@@ -442,7 +447,18 @@ namespace Azure.DataApiBuilder.Core.Services
                     }
                 }
 
-                bool isReplacementUpdate = (upsertRequestCtx.OperationType == EntityActionOperation.Upsert) ? true : false;
+                bool isReplacementUpdate = upsertRequestCtx.OperationType == EntityActionOperation.Upsert;
+                if (isReplacementUpdate
+                    && !fieldsInRequestBody.Contains(exposedName)
+                    && authorizationResolver is not null
+                    && !string.IsNullOrWhiteSpace(clientRole))
+                {
+                    isReplacementUpdate = authorizationResolver.AreColumnsAllowedForOperation(
+                        upsertRequestCtx.EntityName,
+                        clientRole,
+                        EntityActionOperation.Update,
+                        new[] { exposedName! });
+                }
                 if (ValidateColumn(column.Value, exposedName!, fieldsInRequestBody, isReplacementUpdate, isRequestBodyStrict))
                 {
                     unValidatedFields.Remove(exposedName!);

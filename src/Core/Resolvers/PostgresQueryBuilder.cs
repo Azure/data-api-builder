@@ -178,7 +178,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
             string updateQuery = $"UPDATE {tableName} " +
-                $"SET {Build(structure.UpdateOperations, ", ")} " +
+                $"SET {Build(structure.UpdateOperationsForQuery, ", ")} " +
                 $"WHERE {updatePredicates} " +
                 $"RETURNING {Build(structure.OutputColumns)}, '{UPDATE_UPSERT}' AS {UPSERT_IDENTIFIER_COLUMN_NAME}";
 

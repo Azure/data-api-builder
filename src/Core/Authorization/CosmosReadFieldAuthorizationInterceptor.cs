@@ -35,10 +35,13 @@ internal sealed class CosmosReadFieldAuthorizationInterceptor(DocumentNode cosmo
             string[] columns = [field.Name];
             field.MiddlewareConfigurations.Add(new(next => context =>
             {
-                if (context.Operation.Kind == OperationType.Query &&
+                if (context.Operation.Kind is OperationType.Query or OperationType.Mutation &&
                     !permissions.AreColumnsAllowedForOperation(entity, AuthorizationResolver.GetRoleOfGraphQLRequest(context), EntityActionOperation.Read, columns))
                 {
-                    throw new DataApiBuilderException(DataApiBuilderException.AUTHORIZATION_FAILURE, HttpStatusCode.Forbidden,
+                    string message = context.Operation.Kind == OperationType.Mutation
+                        ? "The mutation operation was successful but the current user is unauthorized to view this field."
+                        : DataApiBuilderException.AUTHORIZATION_FAILURE;
+                    throw new DataApiBuilderException(message, HttpStatusCode.Forbidden,
                         DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
                 }
 

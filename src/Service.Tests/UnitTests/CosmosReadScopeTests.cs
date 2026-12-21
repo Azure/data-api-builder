@@ -38,6 +38,174 @@ public class CosmosReadScopeTests
 {
     private const string BY_KEY_QUERY = """{book_by_pk(id:"1",_partitionKeyValue:"A"){id title}}""";
     private const string COLLECTION_QUERY = "{books{items{id title}}}";
+    private const string CREATE = """createBook(item:{id:"1",title:"written",tags:[]})""";
+    private const string REPLACE = """updateBook(id:"1",_partitionKeyValue:"A",item:{id:"1",title:"written",tags:[]})""";
+    private const string PATCH = """patchBook(id:"1",_partitionKeyValue:"A",item:{title:"written",tags:[]})""";
+
+    [DataTestMethod]
+    [DataRow(CREATE, "book-1", "v1", true)]
+    [DataRow(REPLACE, "book-1", "v1", true)]
+    [DataRow(PATCH, "book-1", "v1", true)]
+    [DataRow(CREATE, "another-partition", "v1", false)]
+    [DataRow(REPLACE, "book-1", "v2", false)]
+    [DataRow(PATCH, "book-1", null, false)]
+    public async Task MutationReadPolicyRequiresTheExactWrittenVersion(string operation, string rid, string? etag, bool visible)
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq @claims.catalog", detailPolicy: "@item.kind eq 'facet'", cache: true);
+        f.Written["_rid"] = rid;
+        f.Written["_etag"] = etag;
+        string doc = "mutation { result:" + operation + "{label:title} }";
+        var (data, errors) = await f.Execute(doc, "anonymous", null, "A");
+        if (visible)
+        {
+            Assert.AreEqual(0, errors.Length, string.Join(" | ", errors.Select(e => e.Exception?.ToString() ?? e.Message)));
+            Assert.AreEqual("written", data.GetProperty("result").GetProperty("label").GetString());
+            f.HasItem = _ => false;
+            await f.Withheld(doc, "anonymous", "A");
+        }
+        else
+        {
+            Assert.AreEqual(JsonValueKind.Null, data.GetProperty("result").ValueKind);
+            StringAssert.Contains(errors.Single().Exception!.Message, "was successful");
+        }
+
+        Assert.AreEqual(visible ? 2 : 1, f.Writes);
+        Assert.AreEqual(etag is null ? 0 : f.Writes, f.Queries.Count);
+        foreach (Query query in f.Queries)
+        {
+            Assert.AreEqual(operation == CREATE ? null : new PartitionKey("A"), query.Partition);
+            CollectionAssert.AreEquivalent(new[] { "_rid", "_etag" }, query.Columns);
+            StringAssert.Contains(query.Sql, "c.id = @");
+            StringAssert.Contains(query.Sql, "c.shelf = @");
+            StringAssert.Contains(query.Sql, "c.detail.kind = @");
+            CollectionAssert.Contains(query.Values, "A");
+        }
+    }
+
+    [TestMethod]
+    public async Task FailedReadChecksWithholdTheResultWithoutRetryingTheWrite()
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq @claims.catalog");
+        const string doc = "mutation { result:" + PATCH + "{title} }";
+        await f.Withheld(doc, "write-only");
+        await f.Withheld(doc, "anonymous");
+        Assert.AreEqual(2, f.Writes);
+        Assert.AreEqual(0, f.Queries.Count);
+        f.HasItem = _ => throw new CosmosException("Unavailable", HttpStatusCode.ServiceUnavailable, 0, string.Empty, 0);
+        await f.Withheld(doc, "anonymous", "A");
+        Assert.AreEqual(3, f.Writes);
+    }
+
+    [DataTestMethod]
+    [DataRow("id", null)]
+    [DataRow("_rid", null)]
+    [DataRow("_rid", " ")]
+    [DataRow("_etag", " ")]
+    public async Task IncompleteWriteIdentityWithholdsPolicyResultWithoutAQuery(string key, string? value)
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq 'A'");
+        if (value is null)
+        {
+            f.Written.Remove(key);
+        }
+        else
+        {
+            f.Written[key] = value;
+        }
+
+        await f.Withheld("mutation { result:" + CREATE + "{title} }", "anonymous");
+        Assert.AreEqual(1, f.Writes);
+        Assert.AreEqual(0, f.Points + f.Queries.Count);
+    }
+
+    [DataTestMethod]
+    [DataRow("match")]
+    [DataRow("no-match")]
+    [DataRow("unavailable")]
+    public async Task PolicyCheckContinuesPastEmptyAndNonmatchingPagesWithoutRepeatingTheWrite(string lastPage)
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq 'A'");
+        var iterator = new Mock<FeedIterator<JObject>>();
+        iterator.SetupSequence(i => i.HasMoreResults).Returns(true).Returns(true).Returns(true).Returns(false);
+        var pages = iterator.SetupSequence(i => i.ReadNextAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Page("next"))
+            .ReturnsAsync(Page("last",
+                new JObject { ["_rid"] = "book-1", ["_etag"] = "v2" },
+                new JObject { ["_rid"] = "another-book", ["_etag"] = "v1" }));
+        if (lastPage == "unavailable")
+        {
+            pages.ThrowsAsync(new CosmosException("Unavailable", HttpStatusCode.ServiceUnavailable, 0, string.Empty, 0));
+        }
+        else
+        {
+            JObject row = new() { ["_rid"] = "book-1" };
+            if (lastPage == "match")
+            {
+                row["_etag"] = "v1";
+            }
+
+            pages.ReturnsAsync(Page(null, row));
+        }
+
+        f.Books.Setup(c => c.GetItemQueryIterator<JObject>(It.IsAny<QueryDefinition>(), null, It.IsAny<QueryRequestOptions>()))
+            .Returns(iterator.Object);
+        const string doc = "mutation { result:" + CREATE + "{title} }";
+        if (lastPage == "match")
+        {
+            JsonElement data = await f.Data(doc, "anonymous");
+            Assert.AreEqual("written", data.GetProperty("result").GetProperty("title").GetString());
+        }
+        else
+        {
+            await f.Withheld(doc, "anonymous");
+        }
+
+        Assert.AreEqual(1, f.Writes);
+        iterator.Verify(i => i.ReadNextAsync(It.IsAny<CancellationToken>()), Times.Exactly(3));
+        f.Books.Verify(c => c.GetItemQueryIterator<JObject>(It.IsAny<QueryDefinition>(), null, It.IsAny<QueryRequestOptions>()), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task FailedCreatePropagatesTheWriteErrorWithoutReadingOrRetrying()
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq 'A'");
+        CosmosException conflict = new("Already exists", HttpStatusCode.Conflict, 0, string.Empty, 0);
+        f.Books.Setup(c => c.CreateItemAsync(It.IsAny<JObject>(), null, null, It.IsAny<CancellationToken>())).ThrowsAsync(conflict);
+
+        var (data, errors) = await f.Execute("mutation { result:" + CREATE + "{title} }", "anonymous", null, null);
+
+        Assert.AreEqual(JsonValueKind.Null, data.GetProperty("result").ValueKind);
+        Assert.AreSame(conflict, errors.Single().Exception);
+        Assert.AreEqual(0, f.Points + f.Queries.Count);
+        f.Books.Verify(c => c.CreateItemAsync(It.IsAny<JObject>(), null, null, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task MutationResultHonorsRootAndNestedReadFieldPermissions()
+    {
+        using Fixture f = new();
+        var (data, errors) = await f.Execute("mutation { result:" + PATCH +
+            "{title hidden:omitted detail{kind hidden:title}} }", "anonymous", null, null);
+        JsonElement book = data.GetProperty("result");
+        Assert.AreEqual("written", book.GetProperty("title").GetString());
+        Assert.AreEqual("facet", book.GetProperty("detail").GetProperty("kind").GetString());
+        Assert.AreEqual(JsonValueKind.Null, book.GetProperty("hidden").ValueKind);
+        Assert.AreEqual(JsonValueKind.Null, book.GetProperty("detail").GetProperty("hidden").ValueKind);
+        Assert.AreEqual(2, errors.Length);
+        Assert.IsTrue(errors.All(e => e.Exception is DataApiBuilderException { StatusCode: HttpStatusCode.Forbidden }));
+        Assert.AreEqual(1, f.Writes);
+        Assert.AreEqual(0, f.Queries.Count);
+    }
+
+    [TestMethod]
+    public async Task DeleteDoesNotReadBackAnItemWithTheSameKeys()
+    {
+        using Fixture f = new(bookPolicy: "@item.shelf eq @claims.catalog");
+        JsonElement data = await f.Data("""mutation { deleteBook(id:"1",_partitionKeyValue:"A"){id} }""", "anonymous");
+        Assert.AreEqual(JsonValueKind.Null, data.GetProperty("deleteBook").ValueKind);
+        Assert.AreEqual(1, f.Writes);
+        Assert.AreEqual(0, f.Points + f.Queries.Count);
+    }
 
     [TestMethod]
     public async Task UnrelatedRootPolicyDoesNotChangeByKeyOrCollectionRead()
@@ -384,10 +552,22 @@ public class CosmosReadScopeTests
 
     private sealed record Query(string Container, PartitionKey? Partition, string Sql, string[] Columns, object[] Values, string? Continuation, int? PageSize);
 
+    private static FeedResponse<JObject> Page(string? continuation, params JObject[] rows)
+    {
+        var page = new Mock<FeedResponse<JObject>>();
+        page.SetupGet(x => x.Count).Returns(rows.Length);
+        page.SetupGet(x => x.ContinuationToken).Returns(continuation);
+        page.Setup(x => x.GetEnumerator()).Returns(() => rows.AsEnumerable().GetEnumerator());
+        return page.Object;
+    }
+
     // Generate the real schema and use DAB's resolver middleware. Only the Cosmos SDK is faked.
     private sealed class Fixture : IDisposable
     {
         internal Mock<CosmosClient> Client { get; } = new(MockBehavior.Strict);
+        internal Mock<Container> Books { get; } = new(MockBehavior.Strict);
+        internal JObject Written { get; } = BookDocument("1", "written");
+        internal int Writes { get; private set; }
         internal List<Query> Queries { get; } = [];
         internal int Points { get; private set; }
         internal string Subject { get; set; } = "reader-one";
@@ -405,10 +585,14 @@ public class CosmosReadScopeTests
             var factory = Mock.Of<IMetadataProviderFactory>(m => m.GetMetadataProvider(source) == metadata);
             var auth = new AuthorizationResolver(provider, factory);
             CosmosClientProvider clients = CreateClients(metadata, source, database, books);
-            CosmosQueryEngine engine = new(clients, factory, auth, new GQLFilterParser(provider, factory), provider,
+            clients.RuntimeConfigProvider = provider;
+            GQLFilterParser parser = new(provider, factory);
+            CosmosQueryEngine engine = new(clients, factory, auth, parser, provider,
                 new DabCacheService(cacheInstance, null, new HttpContextAccessor()));
+            CosmosMutationEngine mutations = new(clients, factory, auth, parser);
             _executor = new GraphQLSchemaCreator(provider, Mock.Of<IQueryEngineFactory>(m => m.GetQueryEngine(DatabaseType.CosmosDB_NoSQL) == engine),
-                Mock.Of<IMutationEngineFactory>(), factory, auth).InitializeSchemaAndResolvers(SchemaBuilder.New()).Create().MakeExecutable();
+                Mock.Of<IMutationEngineFactory>(m => m.GetMutationEngine(DatabaseType.CosmosDB_NoSQL) == mutations), factory, auth)
+                .InitializeSchemaAndResolvers(SchemaBuilder.New()).Create().MakeExecutable();
         }
 
         private static RuntimeConfigProvider CreateConfigProvider(string database, string books, string source, bool cache,
@@ -419,7 +603,9 @@ public class CosmosReadScopeTests
                 var read = new EntityAction(EntityActionOperation.Read, new(Exclude: name == "Detail" ? ["omitted", "title"] : ["omitted"], Include: ["*"]), new(Database: policy));
                 return new Entity(Source: new(source, EntitySourceType.Table, null, null), GraphQL: new(name, plural),
                     Rest: new(Enabled: false), Fields: null, Permissions: [
-                        new("anonymous", [read]), new("authenticated", [read]), new("reader", [read]),
+                        new("anonymous", [read, new(EntityActionOperation.Create, null, null), new(EntityActionOperation.Update, null, null),
+                            new(EntityActionOperation.Delete, null, null)]),
+                        new("authenticated", [read]), new("reader", [read]),
                         new("publisher", [read with { Fields = null }]),
                         new("write-only", [new(EntityActionOperation.Update, null, null)])],
                     Mappings: null, Relationships: null);
@@ -463,7 +649,7 @@ public class CosmosReadScopeTests
             foreach (string containerName in new[] { books, "albums" })
             {
                 metadata.SetPartitionKeyPath(database, containerName, "/shelf");
-                var container = new Mock<Container>(MockBehavior.Strict);
+                var container = containerName == books ? Books : new Mock<Container>(MockBehavior.Strict);
                 container.SetupGet(c => c.Id).Returns(containerName);
                 container.SetupGet(c => c.Database).Returns(db.Object);
                 db.Setup(c => c.GetContainer(containerName)).Returns(container.Object);
@@ -476,6 +662,19 @@ public class CosmosReadScopeTests
                     });
                 container.Setup(c => c.GetItemQueryIterator<JObject>(It.IsAny<QueryDefinition>(), It.IsAny<string>(), It.IsAny<QueryRequestOptions>()))
                     .Returns((QueryDefinition sql, string? after, QueryRequestOptions options) => CreateQueryIterator(database, containerName, sql, after, options));
+                if (containerName == books)
+                {
+                    ItemResponse<JObject> response = Mock.Of<ItemResponse<JObject>>(r => r.Resource == Written);
+                    PartitionKey key = new("A");
+                    container.Setup(c => c.CreateItemAsync(It.IsAny<JObject>(), null, null, It.IsAny<CancellationToken>()))
+                        .Callback(() => Writes++).ReturnsAsync(response);
+                    container.Setup(c => c.ReplaceItemAsync(It.IsAny<JObject>(), "1", key, It.IsAny<ItemRequestOptions>(), It.IsAny<CancellationToken>()))
+                        .Callback(() => Writes++).ReturnsAsync(response);
+                    container.Setup(c => c.PatchItemAsync<JObject>("1", key, It.IsAny<IReadOnlyList<PatchOperation>>(), null, It.IsAny<CancellationToken>()))
+                        .Callback(() => Writes++).ReturnsAsync(response);
+                    container.Setup(c => c.DeleteItemAsync<JObject>("1", key, null, It.IsAny<CancellationToken>()))
+                        .Callback(() => Writes++).ReturnsAsync(Mock.Of<ItemResponse<JObject>>());
+                }
             }
 
             RuntimeConfigProvider unloadedConfig = new(new FileSystemRuntimeConfigLoader(new MockFileSystem()));
@@ -492,19 +691,25 @@ public class CosmosReadScopeTests
             JObject item = new(BookDocument("1", $"{database}.{containerName}-A").Properties().Where(p => cols.Contains(p.Name)));
             JObject[] rows = HasItem(q) ? [item] : [];
 
-            var page = new Mock<FeedResponse<JObject>>();
-            page.SetupGet(x => x.Count).Returns(rows.Length);
-            page.SetupGet(x => x.ContinuationToken).Returns(Next(q));
-            page.Setup(x => x.GetEnumerator()).Returns(() => rows.AsEnumerable().GetEnumerator());
             var iterator = new Mock<FeedIterator<JObject>>();
-            iterator.Setup(x => x.ReadNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(page.Object);
+            iterator.SetupSequence(x => x.HasMoreResults).Returns(true).Returns(false);
+            iterator.Setup(x => x.ReadNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Page(Next(q), rows));
             return iterator.Object;
         }
 
         private static JObject BookDocument(string id, string title)
         {
             JObject detail = new() { ["kind"] = "facet", ["title"] = "nested sample" };
-            return new JObject { ["id"] = id, ["title"] = title, ["omitted"] = "sample", ["detail"] = detail, ["tags"] = new JArray(detail) };
+            return new JObject
+            {
+                ["id"] = id,
+                ["title"] = title,
+                ["omitted"] = "sample",
+                ["detail"] = detail,
+                ["tags"] = new JArray(detail),
+                ["_rid"] = "book-1",
+                ["_etag"] = "v1"
+            };
         }
 
         internal async Task<(JsonElement Data, IError[] Errors)> Execute(string doc, string role, Dictionary<string, object?>? variables, string? catalog)
@@ -544,6 +749,14 @@ public class CosmosReadScopeTests
             var (_, errors) = await Execute(doc, role, variables, catalog: null);
             Assert.IsTrue(errors.Any(e => e.Exception is DataApiBuilderException error && error.StatusCode == HttpStatusCode.Forbidden),
                 string.Join(" | ", errors.Select(e => e.Exception?.ToString() ?? e.Message)));
+        }
+
+        internal async Task Withheld(string doc, string role, string? catalog = null)
+        {
+            var (data, errors) = await Execute(doc, role, null, catalog);
+            Assert.AreEqual(JsonValueKind.Null, data.GetProperty("result").ValueKind);
+            Assert.IsTrue(errors.Single().Exception is DataApiBuilderException { StatusCode: HttpStatusCode.Forbidden } error
+                && error.Message.Contains("was successful"), string.Join(" | ", errors.Select(e => e.Exception?.ToString() ?? e.Message)));
         }
 
         public void Dispose() => _ownedCache?.Dispose();

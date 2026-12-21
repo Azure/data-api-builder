@@ -661,14 +661,10 @@ query {{
         }
 
         /// <summary>
-        /// For mutation operations, the respective mutation operation type(create/update/delete) + read permissions are needed to receive a valid response.
-        /// For graphQL requests, if read permission is configured for Anonymous role, then it is inherited by other roles.
-        /// In this test, Anonymous role has read permission configured. Authenticated role has only create permission configured.
-        /// A create mutation operation is executed in the context of Authenticated role and the response is expected to have no errors because
-        /// the read permission is inherited from Anonymous role.
+        /// An explicitly configured authenticated role cannot borrow the anonymous read grant for a mutation result.
         /// </summary>
         [TestMethod]
-        public async Task ValidateInheritanceOfReadPermissionFromAnonymous()
+        public async Task ExplicitCreateOnlyRoleCannotReadMutationResultAsAnonymous()
         {
             const string SCHEMA = @"
 type Planet @model(name:""Planet"") {
@@ -739,8 +735,6 @@ type Planet @model(name:""Planet"") {
                         name = "test_name",
                     };
 
-                    // A create mutation operation is executed in the context of Authenticated role and the response is expected to be a valid
-                    // response without any errors.
                     JsonElement mutationResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
                         client,
                         server.Services.GetRequiredService<RuntimeConfigProvider>(),
@@ -751,7 +745,16 @@ type Planet @model(name:""Planet"") {
                         clientRoleHeader: AuthorizationResolver.ROLE_AUTHENTICATED
                         );
 
-                    Assert.IsFalse(!mutationResponse.ToString().Contains(id), "The mutation response was not expected to have errors. The document did not create successfully.");
+                    StringAssert.Contains(mutationResponse.ToString(), "The mutation operation createPlanet was successful but the current user is unauthorized to view the response");
+                    Assert.IsFalse(mutationResponse.ToString().Contains(id));
+                    JsonElement created = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                        client,
+                        server.Services.GetRequiredService<RuntimeConfigProvider>(),
+                        query: $$"""{ planet_by_pk(id: "{{id}}", _partitionKeyValue: "{{id}}") { id } }""",
+                        queryName: "planet_by_pk",
+                        variables: null,
+                        clientRoleHeader: null);
+                    Assert.AreEqual(id, created.GetProperty("id").GetString());
                 }
                 finally
                 {

@@ -1440,7 +1440,7 @@ public class RuntimeConfigValidator : IConfigValidator
 
                         DataSource entityDataSource = runtimeConfig.GetDataSourceFromEntityName(entityName);
 
-                        ValidateCreatePolicy(entityDataSource.DatabaseType, entity.Source.Type, action, entityName, roleName);
+                        ValidateDatabasePolicy(entityDataSource.DatabaseType, entity.Source.Type, action, entityName, roleName);
 
                         operationsList.Add(actionOp);
                         totalSupportedOperationsFromAllRoles.Add(actionOp);
@@ -1482,15 +1482,60 @@ public class RuntimeConfigValidator : IConfigValidator
             || !AuthorizationResolver.GetAllOperationsForObjectType(permission.Action, sourceType).Contains(EntityActionOperation.Create);
     }
 
-    internal static void ValidateCreatePolicy(DatabaseType databaseType, EntitySourceType? sourceType, EntityAction permission, string entityName, string roleName)
+    internal static void ValidateDatabasePolicy(DatabaseType databaseType, EntitySourceType? sourceType, EntityAction permission, string entityName, string roleName)
     {
-        if (!_databaseTypesSupportingCreatePolicy.Contains(databaseType) && !IsValidDatabasePolicyForAction(permission, sourceType))
+        if (databaseType == DatabaseType.CosmosDB_NoSQL)
+        {
+            ValidateCosmosWritePolicy(entityName, roleName, permission.Action, permission.Policy?.Database);
+        }
+        else if (!_databaseTypesSupportingCreatePolicy.Contains(databaseType) && !IsValidDatabasePolicyForAction(permission, sourceType))
         {
             throw new DataApiBuilderException(
                 message: $"The Create action does not support defining a database policy." +
                     $" entity:{entityName}, role:{roleName}, action:{permission.Action}",
                 statusCode: HttpStatusCode.ServiceUnavailable,
                 subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+        }
+    }
+
+    internal static void ValidateCosmosWritePolicy(string entityName, string roleName, EntityActionOperation action, string? databasePolicy)
+    {
+        if (action is EntityActionOperation.Create or EntityActionOperation.Update or EntityActionOperation.Delete or EntityActionOperation.All
+            && !string.IsNullOrWhiteSpace(databasePolicy))
+        {
+            throw new DataApiBuilderException(
+                $"Cosmos DB for NoSQL supports policy.database only for read. entity:{entityName}, role:{roleName}, action:{(action == EntityActionOperation.All ? "*" : action)}",
+                HttpStatusCode.ServiceUnavailable, DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+        }
+    }
+
+    private static void ValidateCosmosWritePolicies(string entityName, IEnumerable<EntityPermission> permissions)
+    {
+        foreach (EntityPermission permission in permissions)
+        {
+            foreach (EntityAction action in permission.Actions)
+            {
+                if (action is null)
+                {
+                    throw GetInvalidActionException(entityName, permission.Role, actionName: "null");
+                }
+
+                ValidateCosmosWritePolicy(entityName, permission.Role, action.Action, action.Policy?.Database);
+            }
+        }
+    }
+
+    internal static void ValidateCosmosWritePolicies(RuntimeConfig config)
+    {
+        if (config.CosmosDataSourceUsed)
+        {
+            foreach ((string entityName, Entity entity) in config.Entities)
+            {
+                if (config.GetDataSourceFromEntityName(entityName).DatabaseType == DatabaseType.CosmosDB_NoSQL)
+                {
+                    ValidateCosmosWritePolicies(entityName, entity.Permissions);
+                }
+            }
         }
     }
 
@@ -2035,6 +2080,11 @@ public class RuntimeConfigValidator : IConfigValidator
 
             // Running only in developer mode to ensure fast and smooth startup in production.
             ValidatePermissionsInConfig(runtimeConfig);
+        }
+        else if (!_isValidateOnly)
+        {
+            // Validate-only already records these errors in ValidatePermissionsInConfig.
+            ValidateCosmosWritePolicies(runtimeConfig);
         }
     }
 }

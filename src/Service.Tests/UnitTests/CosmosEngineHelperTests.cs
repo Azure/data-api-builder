@@ -44,7 +44,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Mock<IAuthorizationResolver> authorization = new();
             authorization.Setup(x => x.AreColumnsAllowedForOperation(
                 "Book", It.IsAny<string>(), delegatedOperation, It.IsAny<IEnumerable<string>>())).Returns(true);
-            CosmosMutationEngine engine = new(null!, null!, authorization.Object);
+            CosmosMutationEngine engine = new(null!, null!, authorization.Object, null!);
             IDictionary<string, object?> parameters = new Dictionary<string, object?>
             {
                 ["item"] = new List<ObjectFieldNode> { new("title", "DAB") }
@@ -60,11 +60,31 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         public void AuthorizeMutation_DeleteDoesNotPerformColumnAuthorization()
         {
             Mock<IAuthorizationResolver> authorization = new();
-            CosmosMutationEngine engine = new(null!, null!, authorization.Object);
+            authorization.Setup(x => x.AreRoleAndOperationDefinedForEntity(
+                "Book", AuthorizationResolver.ROLE_ANONYMOUS, EntityActionOperation.Delete)).Returns(true);
+            CosmosMutationEngine engine = new(null!, null!, authorization.Object, null!);
 
             engine.AuthorizeMutation(CreateContext(), new Dictionary<string, object?> { ["id"] = "1" }, "Book", EntityActionOperation.Delete);
 
-            authorization.VerifyNoOtherCalls();
+            authorization.Verify(x => x.AreColumnsAllowedForOperation(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<EntityActionOperation>(), It.IsAny<IEnumerable<string>>()), Times.Never);
+        }
+
+        [DataTestMethod]
+        [DataRow(EntityActionOperation.Create, EntityActionOperation.Create)]
+        [DataRow(EntityActionOperation.UpdateGraphQL, EntityActionOperation.Update)]
+        [DataRow(EntityActionOperation.Patch, EntityActionOperation.Update)]
+        [DataRow(EntityActionOperation.Delete, EntityActionOperation.Delete)]
+        public void AuthorizeMutation_RejectsUnsupportedPolicyBeforeWriting(EntityActionOperation mutation, EntityActionOperation grant)
+        {
+            Mock<IAuthorizationResolver> authorization = new(MockBehavior.Strict);
+            authorization.Setup(x => x.GetDBPolicyForRequest("Book", AuthorizationResolver.ROLE_ANONYMOUS, grant))
+                .Returns("@item.shelf eq 'A'");
+            CosmosMutationEngine engine = new(null!, null!, authorization.Object, null!);
+
+            DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(() =>
+                engine.AuthorizeMutation(CreateContext(), new Dictionary<string, object?>(), "Book", mutation));
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
         }
 
         [TestMethod]
@@ -73,7 +93,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Mock<IAuthorizationResolver> authorization = new();
             authorization.Setup(x => x.AreColumnsAllowedForOperation(
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<EntityActionOperation>(), It.IsAny<IEnumerable<string>>())).Returns(false);
-            CosmosMutationEngine engine = new(null!, null!, authorization.Object);
+            CosmosMutationEngine engine = new(null!, null!, authorization.Object, null!);
 
             Assert.ThrowsException<DataApiBuilderException>(() => engine.AuthorizeMutation(
                 CreateContext(),
@@ -85,7 +105,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [TestMethod]
         public void AuthorizeMutation_UnsupportedOperationThrows()
         {
-            CosmosMutationEngine engine = new(null!, null!, new Mock<IAuthorizationResolver>().Object);
+            CosmosMutationEngine engine = new(null!, null!, new Mock<IAuthorizationResolver>().Object, null!);
 
             Assert.ThrowsException<DataApiBuilderException>(() => engine.AuthorizeMutation(
                 CreateContext(),
@@ -191,7 +211,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [TestMethod]
         public async Task UnsupportedCosmosEngineEntryPointsThrow()
         {
-            CosmosMutationEngine mutation = new(null!, null!, new Mock<IAuthorizationResolver>().Object);
+            CosmosMutationEngine mutation = new(null!, null!, new Mock<IAuthorizationResolver>().Object, null!);
             CosmosQueryEngine query = (CosmosQueryEngine)RuntimeHelpers.GetUninitializedObject(typeof(CosmosQueryEngine));
 
             await Assert.ThrowsExceptionAsync<NotImplementedException>(() => mutation.ExecuteAsync((RestRequestContext)null!));
@@ -207,7 +227,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
                 ["cosmos"] = null
             });
-            CosmosMutationEngine engine = new(clientProvider, null!, Mock.Of<IAuthorizationResolver>());
+            CosmosMutationEngine engine = new(clientProvider, null!, Mock.Of<IAuthorizationResolver>(), null!);
             CosmosOperationMetadata operation = new("db", "container", EntityActionOperation.Create);
 
             await Assert.ThrowsExceptionAsync<ArgumentNullException>(() =>
@@ -308,10 +328,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             await InvokePrivateMutationAsync(methodName, arguments, container.Object);
         }
 
-        [TestMethod]
-        public async Task HandlePatchAsync_VariableInputWithinLimitReturnsResource()
+        [DataTestMethod]
+        [DataRow(1)]
+        [DataRow(10)]
+        public async Task HandlePatchAsync_VariableInputWithinLimitReturnsResource(int count)
         {
-            Dictionary<string, object?> arguments = CreatePatchArguments(1);
+            Dictionary<string, object?> arguments = CreatePatchArguments(count);
             JObject resource = JObject.Parse(@"{ ""id"": ""1"" } ");
             Mock<ItemResponse<JObject>> response = new();
             response.SetupGet(x => x.Resource).Returns(resource);
@@ -327,6 +349,37 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             JObject result = (JObject)(await InvokePrivateMutationAsync("HandlePatchAsync", arguments, container.Object))!;
 
             Assert.AreSame(resource, result);
+            container.Verify(x => x.PatchItemAsync<JObject>("1", new PartitionKey("tenant"),
+                It.Is<IReadOnlyList<PatchOperation>>(ops => ops.Count == count), null, It.IsAny<CancellationToken>()), Times.Once);
+            container.Verify(x => x.CreateTransactionalBatch(It.IsAny<PartitionKey>()), Times.Never);
+        }
+
+        [DataTestMethod]
+        [DataRow(11, 2)]
+        [DataRow(20, 2)]
+        [DataRow(21, 3)]
+        public async Task HandlePatchAsync_TransactionalBatchReturnsOnlyTheFinalVersion(int count, int chunks)
+        {
+            JObject final = new() { ["id"] = "1", ["_etag"] = "final" };
+            Mock<TransactionalBatchResponse> response = new();
+            response.SetupGet(x => x.IsSuccessStatusCode).Returns(true);
+            response.Setup(x => x.GetOperationResultAtIndex<JObject>(chunks - 1))
+                .Returns(Mock.Of<TransactionalBatchOperationResult<JObject>>(r => r.Resource == final));
+            Mock<TransactionalBatch> batch = new();
+            List<string> paths = new();
+            batch.Setup(x => x.PatchItem("1", It.Is<IReadOnlyList<PatchOperation>>(ops => ops.Count <= 10), null))
+                .Callback<string, IReadOnlyList<PatchOperation>, TransactionalBatchPatchItemRequestOptions>(
+                    (_, ops, _) => paths.AddRange(ops.Select(op => op.Path))).Returns(batch.Object);
+            batch.Setup(x => x.ExecuteAsync(It.IsAny<CancellationToken>())).ReturnsAsync(response.Object);
+            Mock<Container> container = new();
+            container.Setup(x => x.CreateTransactionalBatch(It.IsAny<PartitionKey>())).Returns(batch.Object);
+
+            object? result = await InvokePrivateMutationAsync("HandlePatchAsync", CreatePatchArguments(count), container.Object);
+
+            Assert.AreSame(final, result);
+            CollectionAssert.AreEqual(Enumerable.Range(1, count).Select(i => $"/property{i}").ToArray(), paths);
+            batch.Verify(x => x.PatchItem("1", It.IsAny<IReadOnlyList<PatchOperation>>(), null), Times.Exactly(chunks));
+            batch.Verify(x => x.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [TestMethod]
@@ -342,8 +395,11 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Mock<Container> container = new();
             container.Setup(x => x.CreateTransactionalBatch(It.IsAny<PartitionKey>())).Returns(batch.Object);
 
-            await Assert.ThrowsExceptionAsync<DataApiBuilderException>(async () =>
+            DataApiBuilderException error = await Assert.ThrowsExceptionAsync<DataApiBuilderException>(async () =>
                 await InvokePrivateMutationAsync("HandlePatchAsync", arguments, container.Object));
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.DatabaseOperationFailed, error.SubStatusCode);
+            batch.Verify(x => x.ExecuteAsync(It.IsAny<CancellationToken>()), Times.Once);
+            response.Verify(x => x.GetOperationResultAtIndex<JObject>(It.IsAny<int>()), Times.Never);
         }
 
         private static IMiddlewareContext CreateContext()

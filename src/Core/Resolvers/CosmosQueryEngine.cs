@@ -70,8 +70,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             CosmosQueryStructure structure = new(context, parameters, _runtimeConfigProvider, metadataStoreProvider, _authorizationResolver, _gQLFilterParser);
             RuntimeConfig runtimeConfig = _runtimeConfigProvider.GetConfig();
 
-            string queryString = _queryBuilder.Build(structure);
-            QueryDefinition querySpec = new(queryString);
+            QueryDefinition querySpec = _queryBuilder.BuildQueryDefinition(structure);
             QueryRequestOptions queryRequestOptions = new();
 
             CosmosClient client = _clientProvider.Clients[dataSourceName];
@@ -79,11 +78,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             bool hasFilter = parameters.ContainsKey(QueryBuilder.FILTER_FIELD_NAME);
             string partitionKeyPath = hasFilter ? await GetPartitionKeyPath(container, metadataStoreProvider) : null;
             (string pointReadId, string partitionKeyValue) = GetReadKeys(structure, partitionKeyPath);
-
-            foreach (KeyValuePair<string, DbConnectionParam> parameterEntry in structure.Parameters)
-            {
-                querySpec = querySpec.WithParameter(parameterEntry.Key, parameterEntry.Value.Value);
-            }
 
             if (!string.IsNullOrEmpty(partitionKeyValue))
             {
@@ -106,7 +100,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     structure.Continuation,
                     MaxItemCount = structure.IsPaginated ? structure.MaxItemCount : null
                 });
-                DatabaseQueryMetadata queryMetadata = new(queryText: queryString, dataSource: dataSourceKey, queryParameters: structure.Parameters);
+                DatabaseQueryMetadata queryMetadata = new(queryText: querySpec.QueryText, dataSource: dataSourceKey, queryParameters: structure.Parameters);
 
                 executeQueryResult = await _cache.GetOrSetAsync(ReadAsync, queryMetadata,
                     runtimeConfig.GetEntityCacheEntryTtl(structure.EntityName), runtimeConfig.GetEntityCacheEntryLevel(structure.EntityName));
@@ -222,12 +216,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             CosmosQueryStructure structure = new(context, parameters, _runtimeConfigProvider, metadataStoreProvider, _authorizationResolver, _gQLFilterParser);
             CosmosClient client = _clientProvider.Clients[dataSourceName];
             Container container = client.GetDatabase(structure.Database).GetContainer(structure.Container);
-            QueryDefinition querySpec = new(_queryBuilder.Build(structure));
-
-            foreach (KeyValuePair<string, DbConnectionParam> parameterEntry in structure.Parameters)
-            {
-                querySpec = querySpec.WithParameter(parameterEntry.Key, parameterEntry.Value.Value);
-            }
+            QueryDefinition querySpec = _queryBuilder.BuildQueryDefinition(structure);
 
             QueryRequestOptions options = new();
             if (!string.IsNullOrEmpty(structure.PartitionKeyValue))

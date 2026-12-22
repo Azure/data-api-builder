@@ -162,6 +162,10 @@ namespace Azure.DataApiBuilder.Core.Services
                 "Int16" => EdmPrimitiveTypeKind.Int16,
                 "Int32" => EdmPrimitiveTypeKind.Int32,
                 "Int64" => EdmPrimitiveTypeKind.Int64,
+                // EDM has no unsigned types besides Byte, so use the smallest type that holds every value.
+                "UInt16" => EdmPrimitiveTypeKind.Int32,
+                "UInt32" => EdmPrimitiveTypeKind.Int64,
+                "UInt64" => EdmPrimitiveTypeKind.Decimal,
                 "Single" => EdmPrimitiveTypeKind.Single,
                 "Double" => EdmPrimitiveTypeKind.Double,
                 "Decimal" => EdmPrimitiveTypeKind.Decimal,

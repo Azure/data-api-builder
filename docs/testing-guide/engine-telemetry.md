@@ -51,7 +51,7 @@ SDK 1.9.0 shares transmitters by connection string and caches some process confi
 - The umbrella opt-out also prevents the DAB-added database Application Name segment, including its version marker. Recognizable existing DAB segments are removed at configuration load while customer prefixes are retained. Ambiguous/truncated customer text is not destructively guessed. The legacy `DAB_TELEMETRY_APPNAME_OPT_OUT` used alone retains its previous version-only behavior.
 - Cosmos DB clients also omit DAB's additional Application Name/user-agent suffix under the umbrella opt-out; the Cosmos SDK's own identification is unchanged.
 
-The shared engine/CLI [notice text](../telemetry.md#enablement-notice-and-reset) is CELA-approved. Its full Learn more URL currently targets [the public page on the main branch](https://github.com/Azure/data-api-builder/blob/main/docs/telemetry.md), so these documentation changes appear at that target after merge to main. It is not a link to the current PR branch or an `aka.ms` redirect. The Microsoft Privacy Statement URL is also unchanged.
+The shared engine/CLI [notice text](../telemetry.md#enablement-notice-and-reset) is approved. Its full Learn more URL currently targets [the public page on the main branch](https://github.com/Azure/data-api-builder/blob/main/docs/telemetry.md), so these documentation changes appear at that target after merge to main. It is not a link to the current PR branch or an `aka.ms` redirect. The Microsoft Privacy Statement URL is also unchanged.
 
 ## Collected fields
 

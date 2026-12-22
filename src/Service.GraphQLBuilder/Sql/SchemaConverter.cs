@@ -573,6 +573,10 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder.Sql
                 "Int16" => SHORT_TYPE,
                 "Int32" => INT_TYPE,
                 "Int64" => LONG_TYPE,
+                // Unsigned types map to the smallest supported type that holds every value.
+                "UInt16" => INT_TYPE,
+                "UInt32" => LONG_TYPE,
+                "UInt64" => DECIMAL_TYPE,
                 "Single" => SINGLE_TYPE,
                 "Double" => FLOAT_TYPE,
                 "Decimal" => DECIMAL_TYPE,

@@ -299,6 +299,12 @@ WHERE
                 {
                     jsonColumns.Add($"{parametrizedCLabel}, TO_BASE64({subqueryName}.{QuoteIdentifier(cLabel)})");
                 }
+                else if (column.ColumnName != SqlQueryStructure.DATA_IDENT &&
+                    structure.GetColumnSystemType(column.ColumnName) == typeof(ulong))
+                {
+                    // bit columns are also reported as ulong, but mysql converts them to a base64 string in json unless cast to a number.
+                    jsonColumns.Add($"{parametrizedCLabel}, CAST({subqueryName}.{QuoteIdentifier(cLabel)} AS UNSIGNED)");
+                }
                 else
                 {
                     jsonColumns.Add($"{parametrizedCLabel}, {subqueryName}.{QuoteIdentifier(cLabel)}");

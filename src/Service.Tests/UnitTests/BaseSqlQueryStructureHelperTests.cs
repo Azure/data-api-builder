@@ -25,6 +25,9 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [DataRow("-12", typeof(short), (short)-12)]
         [DataRow("123", typeof(int), 123)]
         [DataRow("123456789", typeof(long), 123456789L)]
+        [DataRow("65535", typeof(ushort), ushort.MaxValue)]
+        [DataRow("4294967295", typeof(uint), uint.MaxValue)]
+        [DataRow("18446744073709551615", typeof(ulong), ulong.MaxValue)]
         [DataRow("true", typeof(bool), true)]
         [DataRow("7d4ee078-a85c-4a95-82b6-4bf6c3f3cfe8", typeof(Guid), "7d4ee078-a85c-4a95-82b6-4bf6c3f3cfe8")]
         public void ParseParamAsSystemType_ParsesSupportedScalarTypes(string value, Type targetType, object expected)

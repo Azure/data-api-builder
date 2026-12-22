@@ -447,7 +447,8 @@ namespace Azure.DataApiBuilder.Core.Services
                     }
                 }
 
-                bool isReplacementUpdate = upsertRequestCtx.OperationType == EntityActionOperation.Upsert;
+                bool isReplacementUpdate = upsertRequestCtx.OperationType == EntityActionOperation.Upsert
+                    && !(column.Value.IsReadOnly && sqlMetadataProvider.GetDatabaseType() is DatabaseType.MySQL);
                 if (isReplacementUpdate
                     && !fieldsInRequestBody.Contains(exposedName)
                     && authorizationResolver is not null
@@ -459,6 +460,7 @@ namespace Azure.DataApiBuilder.Core.Services
                         EntityActionOperation.Update,
                         new[] { exposedName! });
                 }
+
                 if (ValidateColumn(column.Value, exposedName!, fieldsInRequestBody, isReplacementUpdate, isRequestBodyStrict))
                 {
                     unValidatedFields.Remove(exposedName!);

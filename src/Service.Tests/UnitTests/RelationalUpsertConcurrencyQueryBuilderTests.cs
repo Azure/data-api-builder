@@ -227,6 +227,24 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsFalse(query.Contains("INSERT INTO `books`", StringComparison.Ordinal), $"MySQL must not attempt an incomplete insert before updating. Query: {query}");
         }
 
+        [TestMethod]
+        public void MySqlReplacementUpsertWithOmittedGeneratedColumnCanInsert()
+        {
+            SqlUpsertQueryStructure structure = CreateUpsertStructure(
+                DatabaseType.MySQL,
+                useCompositePrimaryKey: false,
+                includeTitle: false,
+                titleRequired: true,
+                includeDescription: true,
+                titleReadOnly: true);
+
+            Assert.IsFalse(structure.IsFallbackToUpdate);
+            Assert.IsTrue(new MySqlQueryBuilder().Build(structure).Contains("INSERT INTO `books`", StringComparison.Ordinal));
+            CollectionAssert.DoesNotContain(structure.InsertColumns, "title");
+            Assert.AreEqual(1, structure.UpdateOperations.Count);
+            Assert.AreEqual("description", structure.UpdateOperations[0].Left!.AsColumn()!.ColumnName);
+        }
+
         private static void AssertAppearsBefore(string query, string first, string second)
         {
             int firstIndex = query.IndexOf(first, StringComparison.Ordinal);
@@ -245,7 +263,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             bool includeTitle = true,
             bool incrementalUpdate = false,
             bool titleRequired = false,
-            bool includeDescription = false)
+            bool includeDescription = false,
+            bool titleReadOnly = false)
         {
             primaryKeySystemType ??= typeof(int);
             DbType primaryKeyDbType = DbType.Int32;
@@ -284,7 +303,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
                 SystemType = typeof(string),
                 DbType = DbType.String,
-                IsNullable = !titleRequired
+                IsNullable = !titleRequired,
+                IsReadOnly = titleReadOnly
             });
             sourceDefinition.Columns.Add("description", new ColumnDefinition
             {

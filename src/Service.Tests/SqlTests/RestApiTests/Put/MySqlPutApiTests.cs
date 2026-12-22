@@ -14,6 +14,9 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
     [TestClass, TestCategory(TestCategory.MYSQL)]
     public class MySqlPutApiTests : PutApiTestBase
     {
+        private const string GENERATED_COLUMN_ENTITY = "GeneratedColumnUpsert";
+        private const string GENERATED_COLUMN_TABLE = "generated_column_upsert";
+
         protected static Dictionary<string, string> _queryMap = new()
         {
             {
@@ -453,7 +456,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         public static async Task SetupAsync(TestContext context)
         {
             DatabaseEngine = TestCategory.MYSQL;
-            await InitializeTestFixture();
+            await InitializeTestFixture(
+                customQueries:
+                [
+                    $"DROP TABLE IF EXISTS {GENERATED_COLUMN_TABLE}",
+                    $"""
+                    CREATE TABLE {GENERATED_COLUMN_TABLE} (
+                        id INT NOT NULL PRIMARY KEY,
+                        amount INT NOT NULL,
+                        doubled_amount INT GENERATED ALWAYS AS (amount * 2) STORED NOT NULL
+                    )
+                    """
+                ],
+                customEntities: [[GENERATED_COLUMN_ENTITY, GENERATED_COLUMN_TABLE]]);
         }
 
         /// <summary>
@@ -550,6 +565,24 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 requestBody: requestBody,
                 expectedStatusCode: HttpStatusCode.OK,
                 clientRoleHeader: "test_role_with_excluded_update_field");
+        }
+
+        [TestMethod]
+        public async Task PutOne_Insert_OmitsNotNullGeneratedColumn()
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "id/1",
+                queryString: null,
+                entityNameOrPath: GENERATED_COLUMN_ENTITY,
+                sqlQuery: $"""
+                    SELECT JSON_OBJECT('id', id, 'amount', amount) AS data
+                    FROM {GENERATED_COLUMN_TABLE}
+                    WHERE id = 1 AND doubled_amount = 6
+                    """,
+                operationType: EntityActionOperation.Upsert,
+                requestBody: """{"amount":3}""",
+                expectedStatusCode: HttpStatusCode.Created,
+                expectedLocationHeader: string.Empty);
         }
     }
 }

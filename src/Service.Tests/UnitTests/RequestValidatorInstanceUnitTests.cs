@@ -143,6 +143,24 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
         #endregion
 
+        [TestMethod]
+        public void ValidateUpsertRequestContext_MySqlAllowsOmittedNotNullGeneratedColumn()
+        {
+            SourceDefinition sourceDefinition = CreateTableSourceDefinition();
+            sourceDefinition.Columns.Add("computed", new ColumnDefinition
+            {
+                SystemType = typeof(int),
+                IsReadOnly = true,
+                IsNullable = false
+            });
+            Mock<ISqlMetadataProvider> provider = BuildProviderForSourceDefinition(sourceDefinition);
+            provider.Setup(x => x.GetDatabaseType()).Returns(DatabaseType.MySQL);
+            RequestValidator validator = CreateValidator(provider);
+            UpsertRequestContext context = new(ENTITY_NAME, GetTableDbo(), ParsePayload("""{"title":"Book"}"""), EntityActionOperation.Upsert);
+
+            validator.ValidateUpsertRequestContext(context);
+        }
+
         #region ValidateStoredProcedureRequestContext
 
         [TestMethod]

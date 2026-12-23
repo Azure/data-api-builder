@@ -197,7 +197,9 @@ namespace Azure.DataApiBuilder.Core.Services
                         {
                             _requestValidator.ValidateUpsertRequestContext(
                                 (UpsertRequestContext)context,
-                                isPrimaryKeyInUrl: !string.IsNullOrEmpty(primaryKeyRoute));
+                                isPrimaryKeyInUrl: !string.IsNullOrEmpty(primaryKeyRoute),
+                                authorizationResolver: _authorizationResolver,
+                                clientRole: GetHttpContext().Request.Headers[Azure.DataApiBuilder.Core.Authorization.AuthorizationResolver.CLIENT_ROLE_HEADER].ToString());
                         }
 
                         break;

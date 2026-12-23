@@ -330,6 +330,28 @@
           ]
         },
         {
+          "role": "test_role_with_excluded_update_field",
+          "actions": [
+            {
+              "action": "update",
+              "fields": {
+                "exclude": [
+                  "categoryName"
+                ]
+              }
+            },
+            {
+              "action": "create"
+            },
+            {
+              "action": "read"
+            },
+            {
+              "action": "delete"
+            }
+          ]
+        },
+        {
           "role": "test_role_with_noread",
           "actions": [
             {
@@ -387,6 +409,23 @@
             },
             {
               "action": "delete"
+            }
+          ]
+        },
+        {
+          "role": "database_policy_tester",
+          "actions": [
+            {
+              "action": "read"
+            },
+            {
+              "action": "create"
+            },
+            {
+              "action": "update",
+              "policy": {
+                "database": "@item.pieceid ne 1"
+              }
             }
           ]
         }

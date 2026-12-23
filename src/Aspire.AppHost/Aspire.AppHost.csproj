@@ -12,6 +12,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- YamlDotNet 18.1.0 arrives transitively via Aspire.Hosting (KubernetesClient). The patched 18.1.2
+         is not yet available in the build feed, so suppress only this advisory for this development-only host.
+         Replace with a YamlDotNet 18.1.2 pin once the feed provides it. -->
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Aspire.Hosting.AppHost" />
     <PackageReference Include="Aspire.Hosting.SqlServer" />
     <PackageReference Include="Aspire.Hosting.PostgreSQL" />

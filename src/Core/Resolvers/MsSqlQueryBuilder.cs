@@ -282,7 +282,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Predicates by virtue of PK + database policy.
             string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
 
-            string updateOperations = Build(structure.UpdateOperations, ", ");
+            string updateOperations = Build(structure.UpdateOperationsForQuery, ", ");
             string columnsToBeReturned =
                 MakeOutputColumns(structure.OutputColumns, isUpdateTriggerEnabled ? string.Empty : OutputQualifier.Inserted.ToString(), sourceDefinition);
             // Insert-capable upserts must serialize the existence decision with competing upserts for

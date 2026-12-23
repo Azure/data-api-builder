@@ -13,6 +13,7 @@ using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
+using Azure.DataApiBuilder.Service.Exceptions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
@@ -161,6 +162,89 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsFalse(dwSqlQuery.Contains("TABLOCKX", StringComparison.Ordinal), $"Update-only Data Warehouse SQL query should not acquire an insert serialization lock. Query: {dwSqlQuery}");
         }
 
+        [TestMethod]
+        public void InsertCapableUpsertWithNoAuthorizedUpdatesBuildsANonEmptyUpdateClause()
+        {
+            foreach (DatabaseType databaseType in new[]
+            {
+                DatabaseType.MSSQL,
+                DatabaseType.PostgreSQL,
+                DatabaseType.DWSQL,
+                DatabaseType.MySQL
+            })
+            {
+                SqlUpsertQueryStructure structure = CreateUpsertStructure(
+                    databaseType,
+                    useCompositePrimaryKey: false,
+                    includeTitle: false);
+
+                Assert.AreEqual(0, structure.UpdateOperations.Count);
+                Assert.AreEqual(1, structure.UpdateOperationsForQuery.Count);
+                Assert.AreEqual("id", structure.UpdateOperationsForQuery[0].Left!.AsColumn()!.ColumnName);
+                Assert.AreEqual("id", structure.UpdateOperationsForQuery[0].Right.AsColumn()!.ColumnName);
+
+                string query = databaseType switch
+                {
+                    DatabaseType.MSSQL => new MsSqlQueryBuilder().Build(structure),
+                    DatabaseType.PostgreSQL => new PostgresQueryBuilder().Build(structure),
+                    DatabaseType.DWSQL => new DwSqlQueryBuilder().Build(structure),
+                    DatabaseType.MySQL => new MySqlQueryBuilder().Build(structure),
+                    _ => throw new ArgumentOutOfRangeException(nameof(databaseType))
+                };
+
+                Assert.IsFalse(
+                    query.Contains("SET ;", StringComparison.Ordinal)
+                    || query.Contains("SET ,", StringComparison.Ordinal)
+                    || query.Contains("SET  ", StringComparison.Ordinal),
+                    $"The upsert query must not contain an empty SET clause. Query: {query}");
+            }
+        }
+
+        [TestMethod]
+        public void IncrementalUpsertWithNoAuthorizedUpdatesIsRejected()
+        {
+            Assert.ThrowsException<DataApiBuilderException>(
+                () => CreateUpsertStructure(
+                    DatabaseType.MSSQL,
+                    useCompositePrimaryKey: false,
+                    includeTitle: false,
+                    incrementalUpdate: true));
+        }
+
+        [TestMethod]
+        public void MySqlUpsertWithMissingRequiredInsertFieldUsesUpdateOnlyPath()
+        {
+            SqlUpsertQueryStructure structure = CreateUpsertStructure(
+                DatabaseType.MySQL,
+                useCompositePrimaryKey: false,
+                includeTitle: false,
+                titleRequired: true,
+                includeDescription: true);
+
+            Assert.IsTrue(structure.IsFallbackToUpdate);
+            string query = new MySqlQueryBuilder().Build(structure);
+            Assert.IsTrue(query.Contains("UPDATE `books`", StringComparison.Ordinal), $"Expected MySQL to update the existing row. Query: {query}");
+            Assert.IsFalse(query.Contains("INSERT INTO `books`", StringComparison.Ordinal), $"MySQL must not attempt an incomplete insert before updating. Query: {query}");
+        }
+
+        [TestMethod]
+        public void MySqlReplacementUpsertWithOmittedGeneratedColumnCanInsert()
+        {
+            SqlUpsertQueryStructure structure = CreateUpsertStructure(
+                DatabaseType.MySQL,
+                useCompositePrimaryKey: false,
+                includeTitle: false,
+                titleRequired: true,
+                includeDescription: true,
+                titleReadOnly: true);
+
+            Assert.IsFalse(structure.IsFallbackToUpdate);
+            Assert.IsTrue(new MySqlQueryBuilder().Build(structure).Contains("INSERT INTO `books`", StringComparison.Ordinal));
+            CollectionAssert.DoesNotContain(structure.InsertColumns, "title");
+            Assert.AreEqual(1, structure.UpdateOperations.Count);
+            Assert.AreEqual("description", structure.UpdateOperations[0].Left!.AsColumn()!.ColumnName);
+        }
+
         private static void AssertAppearsBefore(string query, string first, string second)
         {
             int firstIndex = query.IndexOf(first, StringComparison.Ordinal);
@@ -175,7 +259,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             DatabaseType databaseType,
             bool useCompositePrimaryKey,
             bool autoGeneratedPrimaryKey = false,
-            Type? primaryKeySystemType = null)
+            Type? primaryKeySystemType = null,
+            bool includeTitle = true,
+            bool incrementalUpdate = false,
+            bool titleRequired = false,
+            bool includeDescription = false,
+            bool titleReadOnly = false)
         {
             primaryKeySystemType ??= typeof(int);
             DbType primaryKeyDbType = DbType.Int32;
@@ -214,6 +303,13 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
                 SystemType = typeof(string),
                 DbType = DbType.String,
+                IsNullable = !titleRequired,
+                IsReadOnly = titleReadOnly
+            });
+            sourceDefinition.Columns.Add("description", new ColumnDefinition
+            {
+                SystemType = typeof(string),
+                DbType = DbType.String,
                 IsNullable = true
             });
 
@@ -226,7 +322,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Dictionary<string, string> columnMapping = new()
             {
                 { "id", "id" },
-                { "title", "title" }
+                { "title", "title" },
+                { "description", "description" }
             };
             if (useCompositePrimaryKey)
             {
@@ -271,14 +368,22 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 ? new()
                 {
                     { "tenant_id", 7 },
-                    { "id", primaryKeyValue },
-                    { "title", "The Hobbit" }
+                    { "id", primaryKeyValue }
                 }
                 : new()
                 {
-                    { "id", primaryKeyValue },
-                    { "title", "The Hobbit" }
+                    { "id", primaryKeyValue }
                 };
+
+            if (includeTitle)
+            {
+                mutationParams.Add("title", "The Hobbit");
+            }
+
+            if (includeDescription)
+            {
+                mutationParams.Add("description", "A description");
+            }
 
             return new SqlUpsertQueryStructure(
                 entityName: ENTITY_NAME,
@@ -286,7 +391,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 authorizationResolver: authorizationResolver.Object,
                 gQLFilterParser: gQLFilterParser,
                 mutationParams: mutationParams,
-                incrementalUpdate: false,
+                incrementalUpdate: incrementalUpdate,
                 httpContext: httpContext);
         }
     }

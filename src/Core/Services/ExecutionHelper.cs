@@ -832,10 +832,17 @@ namespace Azure.DataApiBuilder.Service.Services
                 current = current.Parent;
             }
 
-            // If we didn't find an IndexerPathSegment, return empty (this handles root-level queries)
+            // If there is no IndexerPathSegment, the path still has relationship fields below
+            // the root field (for example a _by_pk root). Exclude the root field name and use
+            // the remaining path so sibling relationships get distinct metadata keys.
             if (current is not IndexerPathSegment)
             {
-                return string.Empty;
+                if (pathParts.Count <= 1)
+                {
+                    return string.Empty;
+                }
+
+                pathParts.RemoveAt(pathParts.Count - 1);
             }
 
             // Reverse because we walked up the tree, but we want the path from root to leaf

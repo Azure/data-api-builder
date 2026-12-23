@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
@@ -49,6 +50,60 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(2.5d, InvokeParse("2.5", typeof(double)));
             Assert.AreEqual(3.75m, InvokeParse("3.75", typeof(decimal)));
             Assert.AreEqual(new TimeOnly(12, 34, 56), InvokeParse("12:34:56", typeof(TimeOnly)));
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        [DataRow("en-US")]
+        public void ParseParamAsSystemType_ParsesDotDecimalRegardlessOfHostCulture(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                Assert.AreEqual(1.25f, InvokeParse("1.25", typeof(float)));
+                Assert.AreEqual(-1234.5d, InvokeParse("-1234.5", typeof(double)));
+                Assert.AreEqual(1234.5m, InvokeParse("1234.5", typeof(decimal)));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(typeof(float))]
+        [DataRow(typeof(double))]
+        [DataRow(typeof(decimal))]
+        public void ParseParamAsSystemType_RejectsCommaInsteadOfTreatingItAsGrouping(Type targetType)
+        {
+            TargetInvocationException exception = Assert.ThrowsException<TargetInvocationException>(
+                () => InvokeParse("12,34", targetType));
+            Assert.IsInstanceOfType<FormatException>(exception.InnerException);
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        public void StringifiedNumericParametersRoundTripRegardlessOfHostCulture(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                var (structure, _) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                foreach (object number in new object[] { 1.25f, -1234.5d, 1234.5m })
+                {
+                    string formatted = TestSqlQueryStructure.Stringify(number);
+                    Assert.AreEqual(number, InvokeParse(formatted, number.GetType()));
+                    Assert.AreEqual(number, structure.ParseTypedWithContext(number, "amount", number.GetType()));
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
         }
 
         [TestMethod]
@@ -228,7 +283,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
             }
 
+            public static string Stringify(object value) => GetStringifiedValue(value);
+
             public object ParseWithContext(string value, string fieldName, Type type) =>
+                GetParamAsSystemType(value, fieldName, type);
+
+            public object ParseTypedWithContext(object value, string fieldName, Type type) =>
                 GetParamAsSystemType(value, fieldName, type);
         }
     }

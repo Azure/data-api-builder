@@ -24,10 +24,15 @@ using Azure.DataApiBuilder.Core.Resolvers.Sql_Query_Structures;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.GraphQLBuilder;
+using Azure.DataApiBuilder.Service.Services;
+using HotChocolate;
+using HotChocolate.Execution;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Primitives;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 
@@ -36,6 +41,90 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     [TestClass]
     public class SqlMutationEngineHelperTests
     {
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task GraphQLUpdateUsesItemPayloadWithMappedPrimaryKey(bool authorized)
+        {
+            const string exposedKey = "id";
+            const string backingKey = "item";
+            const string payloadName = "item";
+            Mock<IAuthorizationResolver> authorization = new();
+            authorization.Setup(resolver => resolver.AreColumnsAllowedForOperation(
+                "Book", "anonymous", EntityActionOperation.Update,
+                It.Is<IEnumerable<string>>(fields => fields.SequenceEqual(new[] { "title" }))))
+                .Returns(authorized);
+            SqlMutationEngine engine = CreateUninitializedEngine(authorization.Object);
+            SourceDefinition definition = new()
+            {
+                PrimaryKey = new() { backingKey },
+                Columns =
+                {
+                    [backingKey] = new ColumnDefinition { SystemType = typeof(int) },
+                    ["title"] = new ColumnDefinition { SystemType = typeof(string) }
+                }
+            };
+            Mock<ISqlMetadataProvider> metadata = new();
+            metadata.Setup(provider => provider.GetDatabaseType()).Returns(DatabaseType.MSSQL);
+            metadata.Setup(provider => provider.GetSourceDefinition("Book")).Returns(definition);
+            metadata.SetupGet(provider => provider.EntityToDatabaseObject).Returns(
+                new Dictionary<string, DatabaseObject>
+                {
+                    ["Book"] = new DatabaseTable("dbo", "Books") { TableDefinition = definition }
+                });
+            metadata.Setup(provider => provider.TryGetBackingColumn("Book", It.IsAny<string>(), out It.Ref<string?>.IsAny))
+                .Returns((string _, string field, out string? backing) =>
+                {
+                    backing = field == exposedKey ? backingKey : field;
+                    return true;
+                });
+            metadata.Setup(provider => provider.TryGetExposedColumnName("Book", It.IsAny<string>(), out It.Ref<string?>.IsAny))
+                .Returns((string _, string field, out string? exposed) =>
+                {
+                    exposed = field == backingKey ? exposedKey : field;
+                    return true;
+                });
+            bool executed = false;
+            IRequestExecutor executor = SchemaBuilder.New()
+                .AddDocumentFromString($"type Query {{ inspect({exposedKey}: Int!, {payloadName}: UpdateInput!): Boolean }} input UpdateInput {{ title: String }}")
+                .Use(_ => context =>
+                {
+                    context.ContextData[AuthorizationResolver.CLIENT_ROLE_HEADER] = new StringValues("anonymous");
+                    IDictionary<string, object?> parameters = ExecutionHelper.GetParametersFromSchemaAndQueryFields(
+                        context.Selection.Field, context.Selection.RequireFieldNode(), context.Variables);
+                    if (authorized)
+                    {
+                        engine.AuthorizeMutation(context, parameters, "Book", EntityActionOperation.UpdateGraphQL);
+                        SqlUpdateStructure structure = new(
+                            context, "Book", metadata.Object, authorization.Object, null!, parameters, null!);
+                        Assert.AreEqual(1, structure.Predicates.Count);
+                        Assert.AreEqual(1, structure.UpdateOperations.Count);
+                        CollectionAssert.AreEquivalent(
+                            new object[] { 7, "changed" }, structure.Parameters.Values.Select(parameter => parameter.Value).ToArray());
+                        string sql = new MsSqlQueryBuilder().Build(structure);
+                        StringAssert.Contains(sql, $"[{backingKey}]");
+                        StringAssert.Contains(sql, "[title]");
+                    }
+                    else
+                    {
+                        DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(() =>
+                            engine.AuthorizeMutation(context, parameters, "Book", EntityActionOperation.UpdateGraphQL));
+                        Assert.AreEqual(System.Net.HttpStatusCode.Forbidden, exception.StatusCode);
+                    }
+
+                    executed = true;
+                    context.Result = true;
+                    return default;
+                })
+                .Create()
+                .MakeExecutable();
+            OperationResult result = (await executor.ExecuteAsync(
+                $"{{ inspect({exposedKey}: 7, {payloadName}: {{title: \"changed\"}}) }}")).ExpectOperationResult();
+            Assert.AreEqual(0, result.Errors.Count, result.ToJson());
+            Assert.IsTrue(executed);
+            authorization.VerifyAll();
+        }
+
         [TestMethod]
         public void FetchPrimaryKeyFieldValues_ReturnsMappedNonNullKeys()
         {

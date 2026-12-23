@@ -39,6 +39,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
     {
         private const string KEY = "01234567-89ab-cdef-0123-456789abcdef";
         private const string CONNECTION_STRING = "InstrumentationKey=" + KEY + ";IngestionEndpoint=https://synthetic.invalid/";
+        private const string COLD_START_WORKER = "DAB_SDK_STATISTICS_COLD_START_WORKER";
         private static readonly TimeSpan _testTimeout = TimeSpan.FromSeconds(10);
 
         public TestContext TestContext { get; set; } = null!;
@@ -46,6 +47,11 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         [TestInitialize]
         public void RequireOfflineSdkTestEnvironment()
         {
+            if (Environment.GetEnvironmentVariable(COLD_START_WORKER) is not null)
+            {
+                return;
+            }
+
             Assert.IsTrue(EngineTelemetryApplicationInsightsExporter.AreSdkStatisticsDisabled(),
                 "Use telemetry.runsettings so both SDK statistics opt-outs are set before testhost startup.");
         }
@@ -132,26 +138,139 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         [DataRow("false")]
         [DataRow("1")]
         [DataRow(" true ")]
-        public void MissingStatisticsPrerequisiteRejectsBeforeSdkInitialization(string? value)
+        public async Task ProductSenderDisablesSdkStatisticsWithoutCustomerSettings(string? value)
         {
-            foreach (string variable in new[]
-            {
+            string[] variables =
+            [
                 EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE,
                 EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE
-            })
+            ];
+            Dictionary<string, string?> original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+            RecordingHandler handler = new();
+            try
             {
-                string? original = Environment.GetEnvironmentVariable(variable);
-                using RecordingHandler handler = new();
-                try
+                foreach (string variable in variables)
                 {
                     Environment.SetEnvironmentVariable(variable, value);
-                    Assert.ThrowsException<InvalidOperationException>(() => CreateExporter(handler));
-                    Assert.AreEqual(0, handler.Requests.Count);
-                    Assert.AreEqual(value, Environment.GetEnvironmentVariable(variable));
                 }
-                finally
+
+                using EngineTelemetryApplicationInsightsExporter exporter = CreateExporter(handler);
+                foreach (string variable in variables)
                 {
-                    Environment.SetEnvironmentVariable(variable, original);
+                    Assert.AreEqual("true", Environment.GetEnvironmentVariable(variable),
+                        "The product sender must turn SDK self-reporting off before the SDK initializes.");
+                }
+
+                Assert.IsTrue(await exporter.ExportAsync(CreateEvent(), CancellationToken.None));
+                Assert.AreEqual(1, handler.Requests.Count);
+            }
+            finally
+            {
+                foreach ((string name, string? previous) in original)
+                {
+                    Environment.SetEnvironmentVariable(name, previous);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task FirstProductExportOnColdStartKeepsSdkStatisticsDisabled()
+        {
+            string? worker = Environment.GetEnvironmentVariable(COLD_START_WORKER);
+            if (worker is not null)
+            {
+                await RunColdStartWorker(control: worker == "control");
+                return;
+            }
+
+            // The control proves the listener observes SDK statistics when the SDK initializes them.
+            await RunColdStartProcess("control", initialValue: null);
+            await RunColdStartProcess("product", initialValue: null);
+            await RunColdStartProcess("product", initialValue: "false");
+        }
+
+        private static async Task RunColdStartWorker(bool control)
+        {
+            Assert.IsFalse(EngineTelemetryApplicationInsightsExporter.AreSdkStatisticsDisabled(),
+                "The isolated process must start with SDK statistics enabled.");
+            ConcurrentQueue<string> statistics = new();
+            using MeterListener listener = new()
+            {
+                InstrumentPublished = (instrument, _) =>
+                {
+                    if (instrument.Meter.Name.Contains("Statsbeat", StringComparison.OrdinalIgnoreCase) ||
+                        instrument.Meter.Name.Contains("SdkStats", StringComparison.OrdinalIgnoreCase))
+                    {
+                        statistics.Enqueue(instrument.Meter.Name + "/" + instrument.Name);
+                    }
+                }
+            };
+            listener.Start();
+
+            if (control)
+            {
+                using HttpClient client = new(new RecordingHandler());
+                using HttpClientTransport transport = new(client);
+                using AzureMonitorLogExporter sdk = new(EngineTelemetryApplicationInsightsExporter.CreateExporterOptions(NewConnectionString(), transport));
+                Assert.AreNotEqual(0, statistics.Count, "The SDK statistics listener must observe an unsuppressed SDK.");
+                return;
+            }
+
+            RecordingHandler handler = new();
+            using (EngineTelemetryApplicationInsightsExporter exporter = CreateExporter(handler))
+            {
+                Assert.IsTrue(await exporter.ExportAsync(CreateEvent(), CancellationToken.None));
+            }
+
+            Assert.AreEqual(new Uri("https://synthetic.invalid/v2.1/track"), handler.Requests.Single().Uri);
+            Assert.IsTrue(EngineTelemetryApplicationInsightsExporter.AreSdkStatisticsDisabled());
+            Assert.AreEqual(0, statistics.Count, string.Join(", ", statistics));
+        }
+
+        private static async Task RunColdStartProcess(string mode, string? initialValue)
+        {
+            ProcessStartInfo start = new("dotnet")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            start.ArgumentList.Add("vstest");
+            start.ArgumentList.Add(typeof(EngineTelemetryExporterTests).Assembly.Location);
+            start.ArgumentList.Add("--TestCaseFilter:FullyQualifiedName=" + typeof(EngineTelemetryExporterTests).FullName + "." + nameof(FirstProductExportOnColdStartKeepsSdkStatisticsDisabled));
+            start.ArgumentList.Add("--logger:console;verbosity=minimal");
+            start.ArgumentList.Add("--ResultsDirectory:" + Path.GetTempPath());
+            start.Environment[COLD_START_WORKER] = mode;
+            foreach (string variable in new[] { EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE })
+            {
+                if (initialValue is null)
+                {
+                    start.Environment.Remove(variable);
+                }
+                else
+                {
+                    start.Environment[variable] = initialValue;
+                }
+            }
+
+            using Process process = Process.Start(start)!;
+            Task<string> output = process.StandardOutput.ReadToEndAsync();
+            Task<string> error = process.StandardError.ReadToEndAsync();
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(45));
+                string result = await output;
+                string diagnostic = await error;
+                Assert.AreEqual(0, process.ExitCode, $"Cold-start {mode} worker ({initialValue ?? "unset"}) failed.\n" + result + diagnostic);
+                Assert.IsTrue(result.Contains("Passed:", StringComparison.Ordinal) && result.Contains("Total:", StringComparison.Ordinal),
+                    "A successful process with no selected tests is not evidence.");
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
                 }
             }
         }
@@ -401,27 +520,22 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         }
 
         [DataTestMethod]
-        [DataRow(null, CONNECTION_STRING, null, "true", "true")]
-        [DataRow("false", CONNECTION_STRING, null, "true", "true")]
-        [DataRow("1", null, null, "true", "true")]
-        [DataRow("1", "invalid-routing", null, "true", "true")]
-        [DataRow("1", CONNECTION_STRING, "1", "true", "true")]
-        [DataRow("1", CONNECTION_STRING, " true ", "true", "true")]
-        [DataRow("1", CONNECTION_STRING, null, null, "true")]
-        [DataRow("1", CONNECTION_STRING, null, "false", "true")]
-        [DataRow("1", CONNECTION_STRING, null, "true", null)]
-        [DataRow("1", CONNECTION_STRING, null, "true", "false")]
+        [DataRow(null, CONNECTION_STRING, null)]
+        [DataRow("false", CONNECTION_STRING, null)]
+        [DataRow("1", null, null)]
+        [DataRow("1", "invalid-routing", null)]
+        [DataRow("1", CONNECTION_STRING, "1")]
+        [DataRow("1", CONNECTION_STRING, " true ")]
         public void MissingOrVetoedPrerequisitesLeaveStandaloneCollectionDisabled(
-            string? testMode, string? connectionString, string? optOut, string? statsbeat, string? sdkStats)
+            string? testMode, string? connectionString, string? optOut)
         {
+            // Source-built engines embed no release destination, so only test mode could enable them.
             string[] variables =
             [
                 EngineTelemetryHosting.TEST_MODE_VARIABLE, EngineTelemetryHosting.CONNECTION_STRING_VARIABLE,
-                ProductTelemetryPolicy.OPT_OUT_ENV_VAR,
-                EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE,
-                EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE
+                ProductTelemetryPolicy.OPT_OUT_ENV_VAR
             ];
-            string?[] values = [testMode, connectionString, optOut, statsbeat, sdkStats];
+            string?[] values = [testMode, connectionString, optOut];
             Dictionary<string, string?> original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
             try
             {

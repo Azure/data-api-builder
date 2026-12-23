@@ -130,7 +130,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product
     {
         public static EngineTelemetryDrain Empty { get; } = new([], 0, 0, false);
 
-        // Only explicit synthetic validation can construct an enabled aggregator in this phase.
+        // Every event is labeled synthetic until the initial release rollout is validated.
         public bool IsSynthetic { get; } = true;
     }
 }

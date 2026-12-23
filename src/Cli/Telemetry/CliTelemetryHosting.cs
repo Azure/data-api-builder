@@ -23,7 +23,8 @@ namespace Cli.Telemetry
         {
             try
             {
-                if (ProductTelemetryBootstrap.TryGetDestination(out ApplicationInsightsTelemetryDestination? destination))
+                if (ProductTelemetryBootstrap.TryGetDestination(typeof(CliTelemetryHosting).Assembly,
+                    out ApplicationInsightsTelemetryDestination? destination))
                 {
                     return CliTelemetrySession.Create(() => ProductTelemetrySenderPool.Acquire(destination),
                         enableSyntheticCollection: true);

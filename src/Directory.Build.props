@@ -12,4 +12,7 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
     <TreatWarningsAsErrors>True</TreatWarningsAsErrors>
   </PropertyGroup>
+
+  <!-- Generated only by the Microsoft release pipeline; sets DabProductTelemetryConnectionString. -->
+  <Import Project="$(MSBuildThisFileDirectory)ProductTelemetry.Release.props" Condition="Exists('$(MSBuildThisFileDirectory)ProductTelemetry.Release.props')" />
 </Project>

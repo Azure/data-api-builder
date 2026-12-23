@@ -48,6 +48,13 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         }
 
         [TestMethod]
+        public void SourceBuiltEngineEmbedsNoReleaseDestination()
+        {
+            Assert.IsNull(ProductTelemetryBootstrap.GetReleaseConnectionString(typeof(EngineTelemetryHosting).Assembly),
+                "Only the Microsoft release pipeline embeds a product telemetry destination.");
+        }
+
+        [TestMethod]
         public void DefaultDisabledBootstrapDoesNotCreateSdkSenders()
         {
             // Observe the actual process pool without acquiring a lease, replacing its factory,
@@ -59,7 +66,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             {
                 reads.Add(name);
                 return null;
-            }, out ApplicationInsightsTelemetryDestination? destination));
+            }, () => null, out ApplicationInsightsTelemetryDestination? destination));
 
             Assert.IsNull(destination);
             CollectionAssert.AreEqual(new[]

@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Azure.DataApiBuilder.Config.Telemetry;
 using Azure.DataApiBuilder.Core.Telemetry.Product;
+using Azure.DataApiBuilder.Core.Telemetry.Product.Export;
 using Cli.Constants;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -380,6 +381,13 @@ namespace Cli.Tests.Telemetry
             CliTelemetryEvent[] events = await scope.DrainAsync();
             Command(events, "appname", cancel ? "canceled" : "execution_failure", cancel ? "canceled" : "storage");
             AssertPrivateValuesAbsent(events);
+        }
+
+        [TestMethod]
+        public void SourceBuiltCliEmbedsNoReleaseDestination()
+        {
+            Assert.IsNull(ProductTelemetryBootstrap.GetReleaseConnectionString(typeof(Program).Assembly),
+                "Only the Microsoft release pipeline embeds a product telemetry destination.");
         }
 
         [TestMethod]

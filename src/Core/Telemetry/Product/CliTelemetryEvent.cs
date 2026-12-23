@@ -16,7 +16,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product
         string Name,
         ImmutableDictionary<string, string> Properties) : IProductTelemetryEvent
     {
-        // Production collection/export enablement is not part of this implementation.
+        // Every event is labeled synthetic until the initial release rollout is validated.
         public bool IsSynthetic => true;
     }
 }

@@ -16,11 +16,9 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
     /// request thread. DAB owns the only queue and retry loop; SDK offline storage is disabled.
     /// </summary>
     /// <remarks>
-    /// Validation only: 1.9.0 shares SDK transmitters by connection string and caches some process
-    /// settings. Use a dedicated process with SDK statistics disabled before startup. Distinct
-    /// adapter objects do not guarantee isolation from a foreign exporter with the same routing.
-    /// Product owners share this adapter through ProductTelemetrySenderPool instead.
-    /// Production and public embedded enablement remain off pending that integration review.
+    /// 1.9.0 shares SDK transmitters by connection string and caches some process settings.
+    /// Distinct adapter objects do not guarantee isolation from a foreign exporter with the same
+    /// routing. Product owners share this adapter through ProductTelemetrySenderPool instead.
     /// </remarks>
     internal sealed class EngineTelemetryApplicationInsightsExporter : IProductTelemetryExporter<IProductTelemetryEvent>, IEngineTelemetryExporter
     {
@@ -39,7 +37,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
         {
         }
 
-        /// <summary>Test-only HTTP injection. Both SDK statistics opt-outs must still be set.</summary>
+        /// <summary>Test-only HTTP injection. SDK statistics are still disabled for the process.</summary>
         internal EngineTelemetryApplicationInsightsExporter(ApplicationInsightsTelemetryDestination destination, HttpMessageHandler handler)
             : this(CreateSdkComponents(destination, handler ?? throw new ArgumentNullException(nameof(handler))))
         {
@@ -156,6 +154,21 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
             string.Equals(readEnvironmentVariable(STATSBEAT_DISABLED_VARIABLE), "true", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(readEnvironmentVariable(SDK_STATS_DISABLED_VARIABLE), "true", StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Keeps the SDK's own Statsbeat and SDK statistics off without customer settings. The SDK has no
+        /// public per-exporter switch and snapshots these variables when it first initializes, so they
+        /// are set for this process before any product exporter is created.
+        /// </summary>
+        internal static void DisableSdkStatistics()
+        {
+            Environment.SetEnvironmentVariable(STATSBEAT_DISABLED_VARIABLE, "true");
+            Environment.SetEnvironmentVariable(SDK_STATS_DISABLED_VARIABLE, "true");
+            if (!AreSdkStatisticsDisabled())
+            {
+                throw new InvalidOperationException("Product telemetry could not disable SDK statistics.");
+            }
+        }
+
         internal static AzureMonitorExporterOptions CreateExporterOptions(string connectionString, HttpClientTransport transport)
         {
             AzureMonitorExporterOptions options = new()
@@ -184,12 +197,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
         private static Components CreateSdkComponents(ApplicationInsightsTelemetryDestination destination, HttpMessageHandler? handler)
         {
             ArgumentNullException.ThrowIfNull(destination);
-            // Temporary validation prerequisite, not a custom-event requirement of Azure Monitor.
-            // Never mutate process-wide environment/AppContext settings from product code.
-            if (!AreSdkStatisticsDisabled())
-            {
-                throw new InvalidOperationException("Synthetic product telemetry requires SDK statistics disabled before process startup.");
-            }
+            DisableSdkStatistics();
 
             AsyncLocal<EngineTelemetryExportAttempt?> attempt = new();
             HttpClient client = new(new EngineTelemetrySdkTransportHandler(handler ?? CreateHttpHandler(), attempt, destination.TrackEndpoint))

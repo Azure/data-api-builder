@@ -245,6 +245,8 @@ update Stock --config "dab-config.MsSql.json" --permissions "database_policy_tes
 update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_noread:create,update,delete"
 update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_excluded_fields:create,update,delete"
 update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_excluded_fields:read" --fields.exclude "categoryName"
+update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_excluded_update_field:create,read,update,delete"
+update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_excluded_update_field:update" --fields.exclude "categoryName"
 update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_policy_excluded_fields:create,update,delete"
 update Stock --config "dab-config.MsSql.json" --permissions "test_role_with_policy_excluded_fields:read" --fields.exclude "categoryName" --policy-database "@item.piecesAvailable ne 0"
 update series --config "dab-config.MsSql.json" --permissions "TestNestedFilterManyOne_ColumnForbidden:read" --fields.exclude "name"

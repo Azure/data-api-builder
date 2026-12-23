@@ -333,18 +333,18 @@
           "role": "test_role_with_excluded_update_field",
           "actions": [
             {
-              "action": "create"
-            },
-            {
-              "action": "read"
-            },
-            {
               "action": "update",
               "fields": {
                 "exclude": [
                   "categoryName"
                 ]
               }
+            },
+            {
+              "action": "create"
+            },
+            {
+              "action": "read"
             },
             {
               "action": "delete"
@@ -409,6 +409,23 @@
             },
             {
               "action": "delete"
+            }
+          ]
+        },
+        {
+          "role": "database_policy_tester",
+          "actions": [
+            {
+              "action": "read"
+            },
+            {
+              "action": "create"
+            },
+            {
+              "action": "update",
+              "policy": {
+                "database": "@item.pieceid ne 1"
+              }
             }
           ]
         }

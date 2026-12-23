@@ -506,18 +506,18 @@
           "role": "test_role_with_excluded_update_field",
           "actions": [
             {
-              "action": "create"
-            },
-            {
-              "action": "read"
-            },
-            {
               "action": "update",
               "fields": {
                 "exclude": [
                   "categoryName"
                 ]
               }
+            },
+            {
+              "action": "create"
+            },
+            {
+              "action": "read"
             },
             {
               "action": "delete"

@@ -502,18 +502,18 @@
             Role: test_role_with_excluded_update_field,
             Actions: [
               {
-                Action: Create
-              },
-              {
-                Action: Read
-              },
-              {
                 Action: Update,
                 Fields: {
                   Exclude: [
                     categoryName
                   ]
                 }
+              },
+              {
+                Action: Create
+              },
+              {
+                Action: Read
               },
               {
                 Action: Delete

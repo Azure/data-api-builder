@@ -12,6 +12,11 @@ public record McpRuntimeOptions
     public const string DEFAULT_PATH = "/mcp";
 
     /// <summary>
+    /// Value used when allowed-hosts is not provided: all hosts are allowed.
+    /// </summary>
+    public static readonly IReadOnlyList<string> DEFAULT_ALLOWED_HOSTS = new[] { "*" };
+
+    /// <summary>
     /// Whether MCP endpoints are enabled
     /// </summary>
     [JsonPropertyName("enabled")]
@@ -40,8 +45,10 @@ public record McpRuntimeOptions
     /// The set of host names that are trusted to reach the MCP endpoint.
     /// Used to protect the browser-reachable MCP Streamable HTTP transport against
     /// DNS rebinding attacks by validating the incoming Host and Origin headers.
-    /// Loopback host names (localhost, 127.0.0.1, ::1) are always trusted.
-    /// A single entry of "*" disables Host/Origin validation (not recommended).
+    /// Loopback host names (localhost, 127.0.0.1, ::1) are always trusted, and are the only
+    /// trusted hosts when the list is empty.
+    /// An entry of "*" (the default) disables Host/Origin validation.
+    /// Null when not provided, in which case <see cref="DEFAULT_ALLOWED_HOSTS"/> applies.
     /// </summary>
     [JsonPropertyName("allowed-hosts")]
     public List<string>? AllowedHosts { get; init; }

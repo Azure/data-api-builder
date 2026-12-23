@@ -16,15 +16,14 @@ namespace Azure.DataApiBuilder.Mcp.Core
     /// MCP JSON-RPC requests to the configured MCP path. Because DAB holds the backend database
     /// connection, such a session could invoke the MCP tool surface using DAB's configured authority.
     ///
-    /// To prevent this, every request targeting the MCP path is validated against a set of trusted
-    /// host names before it reaches the MCP transport:
+    /// To prevent this, operators can list the trusted host names in <c>runtime.mcp.allowed-hosts</c>.
+    /// Every request targeting the MCP path is then validated before it reaches the MCP transport:
     /// - The incoming <c>Host</c> header must resolve to a trusted host name.
     /// - When present, the <c>Origin</c> header's host must also resolve to a trusted host name.
     ///
     /// Loopback host names (localhost, 127.0.0.1, ::1) are always trusted so that local MCP clients
-    /// continue to function. Operators can add additional trusted hosts via the
-    /// <c>runtime.mcp.allowed-hosts</c> configuration. A single entry of <c>"*"</c> disables the
-    /// validation for deployments that terminate host validation upstream (not recommended).
+    /// continue to function. An entry of <c>"*"</c> disables the validation. This is also the default
+    /// when <c>runtime.mcp.allowed-hosts</c> is omitted, for backward compatibility.
     /// </summary>
     public class McpDnsRebindingProtectionMiddleware
     {
@@ -78,7 +77,8 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 return;
             }
 
-            if (!IsRequestFromTrustedHost(httpContext.Request, mcpOptions.AllowedHosts, out string? rejectionReason))
+            IReadOnlyList<string> allowedHosts = mcpOptions.AllowedHosts ?? McpRuntimeOptions.DEFAULT_ALLOWED_HOSTS;
+            if (!IsRequestFromTrustedHost(httpContext.Request, allowedHosts, out string? rejectionReason))
             {
                 httpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
                 httpContext.Response.ContentType = "application/json";
@@ -95,12 +95,12 @@ namespace Azure.DataApiBuilder.Mcp.Core
         /// validating both the Host and (when present) Origin headers against the trusted host set.
         /// </summary>
         /// <param name="request">The incoming HTTP request.</param>
-        /// <param name="configuredAllowedHosts">Additional trusted hosts from configuration.</param>
+        /// <param name="configuredAllowedHosts">Trusted hosts from configuration, in addition to loopback hosts.</param>
         /// <param name="rejectionReason">A description of why the request was rejected, when applicable.</param>
         /// <returns>True when the request is allowed; otherwise false.</returns>
         internal static bool IsRequestFromTrustedHost(
             HttpRequest request,
-            IReadOnlyList<string>? configuredAllowedHosts,
+            IReadOnlyList<string> configuredAllowedHosts,
             out string? rejectionReason)
         {
             rejectionReason = null;
@@ -146,28 +146,25 @@ namespace Azure.DataApiBuilder.Mcp.Core
         /// Builds the set of trusted host names, always including loopback hosts and any
         /// configured allowed hosts. Detects the wildcard opt-out value.
         /// </summary>
-        private static HashSet<string> BuildTrustedHostSet(IReadOnlyList<string>? configuredAllowedHosts, out bool allowAllHosts)
+        private static HashSet<string> BuildTrustedHostSet(IReadOnlyList<string> configuredAllowedHosts, out bool allowAllHosts)
         {
             allowAllHosts = false;
             HashSet<string> trustedHosts = new(_loopbackHosts, StringComparer.OrdinalIgnoreCase);
 
-            if (configuredAllowedHosts is not null)
+            foreach (string configuredHost in configuredAllowedHosts)
             {
-                foreach (string configuredHost in configuredAllowedHosts)
+                if (string.IsNullOrWhiteSpace(configuredHost))
                 {
-                    if (string.IsNullOrWhiteSpace(configuredHost))
-                    {
-                        continue;
-                    }
-
-                    if (string.Equals(configuredHost.Trim(), ALLOW_ALL_HOSTS, StringComparison.Ordinal))
-                    {
-                        allowAllHosts = true;
-                        continue;
-                    }
-
-                    trustedHosts.Add(NormalizeHost(configuredHost));
+                    continue;
                 }
+
+                if (string.Equals(configuredHost.Trim(), ALLOW_ALL_HOSTS, StringComparison.Ordinal))
+                {
+                    allowAllHosts = true;
+                    continue;
+                }
+
+                trustedHosts.Add(NormalizeHost(configuredHost));
             }
 
             return trustedHosts;

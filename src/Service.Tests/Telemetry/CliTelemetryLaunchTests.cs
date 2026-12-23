@@ -963,7 +963,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             foreach (IProductTelemetryEvent record in events)
             {
                 Assert.AreNotEqual(Guid.Empty, record.EventId);
-                Assert.IsTrue(record.IsSynthetic);
+                Assert.IsFalse(record.IsSynthetic);
                 Assert.AreEqual(TimeSpan.Zero, record.OccurredAt.Offset);
                 Assert.IsFalse(record.Properties.ContainsKey("dab_config_epoch"), "Epoch is engine envelope metadata, not a producer property.");
                 Assert.IsFalse(record.Properties.Keys.Any(key => key.Contains(SENTINEL, StringComparison.Ordinal)));

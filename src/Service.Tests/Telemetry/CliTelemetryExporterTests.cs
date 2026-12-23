@@ -140,7 +140,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                     Assert.AreEqual(record.Sequence.ToString(CultureInfo.InvariantCulture), actual.GetProperty("dab_sequence").GetString());
                     Assert.AreEqual(record.OccurredAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture), actual.GetProperty("dab_occurred_at").GetString());
                     Assert.AreEqual("1", actual.GetProperty("dab_schema_version").GetString());
-                    Assert.AreEqual("true", actual.GetProperty("dab_is_synthetic").GetString());
+                    Assert.AreEqual("false", actual.GetProperty("dab_is_synthetic").GetString());
                     Assert.AreEqual("init", actual.GetProperty("dab_command").GetString());
                     Assert.IsFalse(actual.TryGetProperty("dab_config_epoch", out _));
                     Assert.AreEqual(sentinel, record.Properties["dab_config_epoch"], "Mapping must not mutate producer properties.");
@@ -206,7 +206,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 JsonElement properties = EventProperties(body);
                 Assert.AreEqual(index == 0 ? "unknown" : expected, properties.GetProperty("dab_database_type").GetString());
                 Assert.AreEqual(session.SessionId.ToString("D"), properties.GetProperty("dab_process_session_id").GetString());
-                Assert.AreEqual("true", properties.GetProperty("dab_is_synthetic").GetString());
+                Assert.AreEqual("false", properties.GetProperty("dab_is_synthetic").GetString());
                 Assert.IsFalse(properties.TryGetProperty("dab_config_epoch", out _));
                 if (index == 2)
                 {
@@ -346,7 +346,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreEqual("postgresql", properties.GetProperty("dab_database_type").GetString());
             Assert.AreEqual(session.SessionId.ToString("D"), properties.GetProperty("dab_parent_cli_session_id").GetString());
             Assert.AreEqual(launch.EngineSessionId.ToString("D"), properties.GetProperty("dab_launched_engine_session_id").GetString());
-            Assert.AreEqual("true", properties.GetProperty("dab_is_synthetic").GetString());
+            Assert.AreEqual("false", properties.GetProperty("dab_is_synthetic").GetString());
             Assert.IsFalse(properties.TryGetProperty("dab_config_epoch", out _));
             Assert.IsFalse(payload.Contains("PRIVATE_LAUNCH_PATH", StringComparison.Ordinal));
         }
@@ -420,7 +420,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             EngineTelemetryEvent engineRecord = CreateEngineEvent();
             Assert.IsTrue(await engine.ExportAsync(engineRecord, CancellationToken.None));
             Assert.IsTrue(await shared.ExportAsync(CreateCliEvent(), CancellationToken.None));
-            Assert.IsFalse(await shared.ExportAsync(new NonSyntheticEvent(CreateCliEvent()), CancellationToken.None));
 
             Assert.AreEqual(2, logExporter.Records.Count);
             Assert.AreEqual(engineRecord.ConfigurationEpoch.ToString(CultureInfo.InvariantCulture), logExporter.Records[0]["dab_config_epoch"]);
@@ -607,7 +606,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         }
 
         [TestMethod]
-        public async Task PreCanceledOrNonSyntheticCallsDoNotInitializeASender()
+        public async Task PreCanceledCallsDoNotInitializeASender()
         {
             int factories = 0;
             RecordingHandler handler = new();
@@ -620,7 +619,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             using CancellationTokenSource cancellation = new();
             cancellation.Cancel();
             Assert.IsFalse(await lease.ExportAsync(CreateCliEvent(), cancellation.Token));
-            Assert.IsFalse(await lease.ExportAsync(new NonSyntheticEvent(CreateCliEvent()), CancellationToken.None));
             Assert.AreEqual(0, factories);
             Assert.AreEqual(0, handler.Requests.Count);
             Assert.IsTrue(await lease.ExportAsync(CreateCliEvent(), CancellationToken.None));
@@ -1151,17 +1149,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
 
                 base.Dispose(disposing);
             }
-        }
-
-        private sealed class NonSyntheticEvent(IProductTelemetryEvent record) : IProductTelemetryEvent
-        {
-            public Guid EventId => record.EventId;
-            public Guid SessionId => record.SessionId;
-            public long Sequence => record.Sequence;
-            public DateTimeOffset OccurredAt => record.OccurredAt;
-            public string Name => record.Name;
-            public ImmutableDictionary<string, string> Properties => record.Properties;
-            public bool IsSynthetic => false;
         }
     }
 }

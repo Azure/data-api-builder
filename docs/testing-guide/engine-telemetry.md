@@ -13,11 +13,11 @@ Synthetic means **deliberately generated test activity**, not real customer usag
 | Test fixtures | Made-up configuration, rows, queries and errors. Recognizable sentinel values help detect accidental collection. |
 | Product test-mode switch | `DAB_PRODUCT_TELEMETRY_TEST_MODE` routes a process to an explicit validation destination instead of the release destination. It does not generate test data or change application requests. |
 | Internal controls | `EnableSyntheticCollection` / `enableSyntheticCollection` enable internal collectors and sessions for validation; their defaults are off. |
-| Event marker | Current event/window objects have `IsSynthetic=true`. The exporter writes `dab_is_synthetic=true` and rejects nonsynthetic events. Queries must explicitly exclude this custom marker from real-usage reporting; Azure does not do that automatically. |
+| Event marker | Event/window objects have `IsSynthetic=false`, and the exporter writes `dab_is_synthetic=false`. Events from the initial rollout validation carry `true`; queries must exclude those from real-usage reporting, because Azure does not do that automatically. |
 | Local exporter tests | Fake HTTP/exporters and names such as `synthetic.invalid` exercise serialization without contacting Azure. They are distinct from live-cloud tests. |
 | Live test-runner opt-in | `DAB_TELEMETRY_CLOUD_TEST=1` allows the `EngineTelemetryCloud` test to send to an explicitly supplied destination. This is a test-harness safeguard, not another customer-facing product setting. |
 
-**The switch and marker do not anonymize or sanitize data, enforce a test-only database, or grant privacy approval.** During the initial release rollout, release builds also mark every event `dab_is_synthetic=true`, so the marker alone does not separate test activity from customer usage; use an isolated validation destination. The marker is not a Microsoft-internal classification or an Azure availability-test marker. Likewise, a resource's synthetic-data-only tag is an administrative label, not an ingestion filter.
+**The switch and marker do not anonymize or sanitize data, enforce a test-only database, or grant privacy approval.** Test-mode events are not marked synthetic, so keep validation traffic in an isolated validation destination. The marker is not a Microsoft-internal classification or an Azure availability-test marker. Likewise, a resource's synthetic-data-only tag is an administrative label, not an ingestion filter.
 
 ## Selecting a validation destination
 
@@ -67,7 +67,7 @@ All events include the metadata below. Event retries preserve those values. Avai
 | `dab_sequence` | Sequence within that run. |
 | `dab_occurred_at` | UTC occurrence time. |
 | `dab_config_epoch` | Accepted configuration epoch, or `0` before acceptance. |
-| `dab_is_synthetic` | Always `true` in this validation phase. |
+| `dab_is_synthetic` | `false`; `true` only on events from the initial rollout validation. |
 | `dab_api_id`, `dab_api_id_stability` | Available after identity resolution for accepted configuration. |
 | `dab_sender_dropped_events` | Sender loss count observed when the event is created. |
 

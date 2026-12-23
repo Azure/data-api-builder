@@ -933,7 +933,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 Assert.AreEqual(records.Length, records.Select(record => record.EventId).Distinct().Count());
                 CollectionAssert.AreEqual(Enumerable.Range(1, records.Length).Select(index => (long)index).ToArray(),
                     records.Select(record => record.Sequence).ToArray());
-                Assert.IsTrue(records.All(record => record.IsSynthetic && record.Properties["execution_mode"] == "mcp_stdio"
+                Assert.IsTrue(records.All(record => !record.IsSynthetic && record.Properties["execution_mode"] == "mcp_stdio"
                     && record.Properties["sender_dropped_events"] == "0"));
                 Assert.IsFalse(records.Single(record => record.Name == "dab/engine.process_started").Properties.ContainsKey("dab_api_id"));
                 Assert.IsTrue(records.Where(record => record.Name != "dab/engine.process_started")

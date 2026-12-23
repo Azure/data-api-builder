@@ -798,7 +798,7 @@ namespace Cli.Tests.Telemetry
             Assert.IsFalse(JsonSerializer.Serialize(events).Contains(PRIVATE_VALUE, StringComparison.OrdinalIgnoreCase));
             foreach (CliTelemetryEvent item in events)
             {
-                Assert.IsTrue(item.IsSynthetic);
+                Assert.IsFalse(item.IsSynthetic);
                 CollectionAssert.Contains(new[] { "mssql", "dwsql", "postgresql", "mysql", "cosmosdb_nosql", "cosmosdb_postgresql", "multiple", "unknown" },
                     item.Properties["database_type"], "Only the closed provider vocabulary may be emitted.");
                 Assert.IsTrue(item.Properties.Where(pair => pair.Key.StartsWith("option_", StringComparison.Ordinal))

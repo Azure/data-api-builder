@@ -18,7 +18,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product
         string Name,
         ImmutableDictionary<string, string> Properties) : IProductTelemetryEvent
     {
-        // Every event is labeled synthetic until the initial release rollout is validated.
-        public bool IsSynthetic { get; } = true;
+        // Real usage. The field remains so events from the rollout validation stay distinguishable.
+        public bool IsSynthetic => false;
     }
 }

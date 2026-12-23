@@ -485,6 +485,11 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
                     // For eg. POST Request LocalPath: /api/Review
                     // 201 Created Response LocalPath: /api/Review/book_id/1/id/5001
                     // therefore, actualLocation = book_id/1/id/5001
+                    // The test server does not reject a non-ASCII header value the way Kestrel does,
+                    // so check the raw value: it must be ASCII for the response to reach a client.
+                    string rawLocationHeader = response.Headers.Location.OriginalString;
+                    Assert.IsTrue(rawLocationHeader.All(char.IsAscii), $"Location header is not ASCII: {rawLocationHeader}");
+
                     string responseLocalPath = response.Headers.Location.LocalPath;
                     string requestLocalPath = request.RequestUri.LocalPath;
                     string actualLocationPath = responseLocalPath.Substring(requestLocalPath.Length + 1);

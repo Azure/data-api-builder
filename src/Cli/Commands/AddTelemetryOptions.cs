@@ -43,8 +43,8 @@ namespace Cli.Commands
         [Option("app-insights-conn-string", Required = false, HelpText = "Connection string for the Application Insights resource for telemetry data")]
         public string? AppInsightsConnString { get; }
 
-        // To specify whether Application Insights telemetry should be enabled. This flag is optional and default value is false.
-        [Option("app-insights-enabled", Default = CliBool.False, Required = false, HelpText = "Enable/Disable Application Insights.")]
+        // To specify whether Application Insights telemetry should be enabled. This flag is optional. If omitted, the value in the config is kept, else it is false.
+        [Option("app-insights-enabled", Required = false, HelpText = "Enable/Disable Application Insights. Default: keep the value in the config, else false.")]
         public CliBool? AppInsightsEnabled { get; }
 
         // Connection string for the Open Telemetry resource to which telemetry data should be sent.
@@ -52,20 +52,20 @@ namespace Cli.Commands
         [Option("otel-endpoint", Required = false, HelpText = "Endpoint for Open Telemetry for telemetry data")]
         public string? OpenTelemetryEndpoint { get; }
 
-        // To specify whether Open Telemetry telemetry should be enabled. This flag is optional and default value is false.
-        [Option("otel-enabled", Default = CliBool.False, Required = false, HelpText = "Enable/Disable OTEL.")]
+        // To specify whether Open Telemetry telemetry should be enabled. This flag is optional. If omitted, the value in the config is kept, else it is false.
+        [Option("otel-enabled", Required = false, HelpText = "Enable/Disable OTEL. Default: keep the value in the config, else false.")]
         public CliBool? OpenTelemetryEnabled { get; }
 
         // Headers for the Open Telemetry resource to which telemetry data should be sent.
         [Option("otel-headers", Required = false, HelpText = "Headers for Open Telemetry for telemetry data")]
         public string? OpenTelemetryHeaders { get; }
 
-        // Specify the Open Telemetry protocol. This flag is optional and default value is grpc.
-        [Option("otel-protocol", Default = OtlpExportProtocol.Grpc, Required = false, HelpText = "Accepted: grpc, httpprotobuf.")]
+        // Specify the Open Telemetry protocol. This flag is optional. If omitted, the value in the config is kept, else it is grpc.
+        [Option("otel-protocol", Required = false, HelpText = "Accepted: grpc, httpprotobuf. Default: keep the value in the config, else grpc.")]
         public OtlpExportProtocol? OpenTelemetryExportProtocol { get; }
 
-        // Service Name for the Open Telemetry resource to which telemetry data should be sent. This flag is optional and default value is dab.
-        [Option("otel-service-name", Default = "dab", Required = false, HelpText = "Service name for Open Telemetry.")]
+        // Service Name for the Open Telemetry resource to which telemetry data should be sent. This flag is optional. If omitted, the value in the config is kept, else it is dab.
+        [Option("otel-service-name", Required = false, HelpText = "Service name for Open Telemetry. Default: keep the value in the config, else dab.")]
         public string? OpenTelemetryServiceName { get; }
 
         public int Handler(ILogger logger, FileSystemRuntimeConfigLoader loader, IFileSystem fileSystem)

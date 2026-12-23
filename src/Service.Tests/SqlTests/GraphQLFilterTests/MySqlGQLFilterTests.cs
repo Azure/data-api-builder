@@ -24,11 +24,22 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
             await InitializeTestFixture();
         }
 
-        [Ignore]
+        /// <summary>
+        /// Test Nested Filter for Many-One relationship.
+        /// MySQL has no schemas, so the EXISTS subquery must reference the related
+        /// table without a schema qualifier. Regression test for an empty schema
+        /// qualifier (e.g. ``.`series`) causing an "Incorrect database name" error.
+        /// </summary>
         [TestMethod]
-        public void TestNestedFilterManyOne()
+        public async Task TestNestedFilterManyOne()
         {
-            throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
+            string existsPredicate = @"
+                EXISTS( SELECT 1
+                        FROM `series` AS `table1`
+                        WHERE `table1`.`name` = 'Foundation'
+                        AND `table0`.`series_id` = `table1`.`id` )";
+
+            await TestNestedFilterManyOne(existsPredicate, roleName: "authenticated");
         }
 
         [Ignore]
@@ -45,11 +56,22 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
             throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
         }
 
-        [Ignore]
+        /// <summary>
+        /// Test a field of the nested filter is null.
+        /// Verifies a relationship filter with a composite key join on MySQL,
+        /// where the related table is referenced without a schema qualifier.
+        /// </summary>
         [TestMethod]
-        public void TestNestedFilterFieldIsNull()
+        public async Task TestNestedFilterFieldIsNull()
         {
-            throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
+            string existsPredicate = @"
+                EXISTS( SELECT 1
+                        FROM `stocks_price` AS `table1`
+                        WHERE `table1`.`price` IS NULL
+                        AND `table1`.`categoryid` = `table0`.`categoryid`
+                        AND `table1`.`pieceid` = `table0`.`pieceid` )";
+
+            await TestNestedFilterFieldIsNull(existsPredicate, roleName: "authenticated");
         }
 
         [Ignore]

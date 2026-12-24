@@ -85,10 +85,9 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder
         }
 
         /// <summary>
-        /// Find all the primary keys for a given object node
-        /// using the information available in the directives.
-        /// If no directives present, default to a field named "id" as the primary key.
-        /// If even that doesn't exist, throw an exception in initialization.
+        /// Cosmos by-key queries take id and partition-key arguments even when those fields aren't exposed on the object.
+        /// For relational models, use the primary-key directives, or the "id" field when no directive is present.
+        /// If neither exists on a relational model, schema initialization fails.
         /// </summary>
         public static List<FieldDefinitionNode> FindPrimaryKeyFields(ObjectTypeDefinitionNode node,
             DatabaseType databaseType)

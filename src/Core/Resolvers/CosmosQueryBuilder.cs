@@ -4,12 +4,24 @@
 using System.Text;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Models;
+using Microsoft.Azure.Cosmos;
 
 namespace Azure.DataApiBuilder.Core.Resolvers
 {
     public class CosmosQueryBuilder : BaseSqlQueryBuilder
     {
         private readonly string _containerAlias = "c";
+
+        internal QueryDefinition BuildQueryDefinition(CosmosQueryStructure structure)
+        {
+            QueryDefinition query = new(Build(structure));
+            foreach ((string name, DbConnectionParam parameter) in structure.Parameters)
+            {
+                query.WithParameter(name, parameter.Value);
+            }
+
+            return query;
+        }
 
         /// <summary>
         /// Builds a cosmos sql query string
@@ -69,6 +81,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         private string WrappedColumns(CosmosQueryStructure structure)
         {
+            // Preserve row existence when directives skip all fields or only page information was requested.
+            if (structure.Columns.Count == 0)
+            {
+                return "VALUE {}";
+            }
+
             return string.Join(
                 ", ",
                 structure.Columns

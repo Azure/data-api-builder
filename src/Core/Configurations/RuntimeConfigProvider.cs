@@ -489,6 +489,17 @@ public class RuntimeConfigProvider : IDisposable
             ILogger<RuntimeConfigValidator> logger = loggerFactory.CreateLogger<RuntimeConfigValidator>();
             RuntimeConfigValidator runtimeConfigValidator = new(this, fileSystem, logger, true);
 
+            // Check the candidate before production reload discards all but log-level changes.
+            try
+            {
+                RuntimeConfigValidator.ValidateCosmosWritePolicies(GetConfig());
+            }
+            catch (DataApiBuilderException)
+            {
+                _configLoader.RestoreLkgConfig();
+                throw;
+            }
+
             // This function only works if DAB is started in Production Mode
             _configLoader.InsertWantedChangesInProductionMode();
 

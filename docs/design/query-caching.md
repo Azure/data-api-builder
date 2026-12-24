@@ -143,6 +143,8 @@ While the **ttl-seconds** property has a default value of `5` seconds, you shoul
 
 ### GraphQL
 
+**Cosmos DB for NoSQL.** Read policies on the requested model or an embedded model bypass both cache lookups and writes. Other reads still check permissions on every request. By-key, filtered and unfiltered collection reads all include the DAB data source, resolved database and container, effective partition key, query text (including the projection), and bound parameters (including the item ID, when supplied) in their cache keys. Paginated reads also distinguish the requested page size and continuation. Equivalent authorized readers can share a cached result.
+
 **Nested queries** result in joins between multiple database objects which transitively implies joins between multiple entities. Consider the following GraphQL query whose top-level query references the `Book` object type and the nested query references the `Publisher` object type:
 
 ```graphql

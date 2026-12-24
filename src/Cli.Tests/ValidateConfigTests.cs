@@ -52,6 +52,36 @@ public class ValidateConfigTests
         });
     }
 
+    [TestMethod]
+    public void ValidateRejectsCosmosWritePolicyInProduction()
+    {
+        Environment.SetEnvironmentVariable("connection-string", TEST_CONNECTION_STRING);
+        _fileSystem!.AddFile(TEST_SCHEMA_FILE, "type Book @model { id: ID!, shelf: String }");
+        _fileSystem.AddFile(TEST_RUNTIME_CONFIG_FILE, $$"""
+            {
+              "$schema": "{{RuntimeConfig.DEFAULT_CONFIG_SCHEMA_LINK}}",
+              "data-source": {
+                "database-type": "cosmosdb_nosql",
+                "connection-string": "{{TEST_ENV_CONN_STRING}}",
+                "options": { "database": "books", "schema": "{{TEST_SCHEMA_FILE}}" }
+              },
+              "runtime": { "host": { "mode": "production" }, "rest": { "enabled": false } },
+              "entities": {
+                "Book": {
+                  "source": "books.books",
+                  "permissions": [{ "role": "anonymous", "actions": [
+                    { "action": "update", "policy": { "database": "@item.shelf eq 'A'" } }
+                  ] }]
+                }
+              }
+            }
+            """);
+        using StringWriter errors = new();
+        Console.SetError(errors);
+        Assert.IsFalse(ConfigGenerator.IsConfigValid(new ValidateOptions(TEST_RUNTIME_CONFIG_FILE), _runtimeConfigLoader!, _fileSystem));
+        StringAssert.Contains(errors.ToString(), "Cosmos DB for NoSQL supports policy.database only for read");
+    }
+
     /// <summary>
     /// This method validates that the IsConfigValid method returns false when the config is invalid.
     /// </summary>

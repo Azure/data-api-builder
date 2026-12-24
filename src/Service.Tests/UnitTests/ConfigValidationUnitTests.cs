@@ -255,6 +255,44 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
+        /// An entity whose permissions are missing (e.g. the property name is misspelled in the config file)
+        /// fails validation with a config validation error instead of an unhandled NullReferenceException.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(false, DisplayName = "Startup validation throws a config validation error.")]
+        [DataRow(true, DisplayName = "Validate-only mode records a config validation error.")]
+        public void ValidatePermissionsInConfig_MissingPermissions_ReportsConfigValidationError(bool isValidateOnly)
+        {
+            RuntimeConfig runtimeConfig = AuthorizationHelpers.InitRuntimeConfig(
+                entityName: AuthorizationHelpers.TEST_ENTITY,
+                roleName: AuthorizationHelpers.TEST_ROLE);
+            Entity entityWithoutPermissions = runtimeConfig.Entities[AuthorizationHelpers.TEST_ENTITY] with { Permissions = null! };
+            runtimeConfig = runtimeConfig with
+            {
+                Entities = new(new Dictionary<string, Entity>() { { AuthorizationHelpers.TEST_ENTITY, entityWithoutPermissions } })
+            };
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly);
+            string expectedMessage = $"The 'permissions' property is required for entity: {AuthorizationHelpers.TEST_ENTITY}.";
+
+            DataApiBuilderException ex;
+            if (isValidateOnly)
+            {
+                configValidator.ValidatePermissionsInConfig(runtimeConfig);
+                Assert.AreEqual(1, configValidator.ConfigValidationExceptions.Count);
+                ex = (DataApiBuilderException)configValidator.ConfigValidationExceptions[0];
+            }
+            else
+            {
+                ex = Assert.ThrowsException<DataApiBuilderException>(() => configValidator.ValidatePermissionsInConfig(runtimeConfig));
+            }
+
+            Assert.AreEqual(expectedMessage, ex.Message);
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+        }
+
+        /// <summary>
         /// Test method to check that Exception is thrown when Target Entity used in relationship is not defined in the config.
         /// </summary>
         [TestMethod]

@@ -1381,6 +1381,15 @@ public class RuntimeConfigValidator : IConfigValidator
     {
         foreach ((string entityName, Entity entity) in runtimeConfig.Entities)
         {
+            if (entity.Permissions is null)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: $"The 'permissions' property is required for entity: {entityName}.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+                continue;
+            }
+
             HashSet<EntityActionOperation> totalSupportedOperationsFromAllRoles = new();
             foreach (EntityPermission permissionSetting in entity.Permissions)
             {

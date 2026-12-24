@@ -8,6 +8,8 @@
     <Nullable>enable</Nullable>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>dab</ToolCommandName>
+    <!-- Let the tool run on a newer major runtime when .NET 10 is not installed. -->
+    <RollForward>Major</RollForward>
     <PackageOutputPath>./nupkg</PackageOutputPath>
     <OutputPath>$(BaseOutputPath)\cli</OutputPath>
     <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>

@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Config.ObjectModel.Embeddings;
+using Azure.DataApiBuilder.Config.Telemetry;
 using Azure.DataApiBuilder.Core.AuthenticationHelpers;
 using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Models;
@@ -467,54 +468,79 @@ public class RuntimeConfigValidator : IConfigValidator
         string configFilePath,
         ILoggerFactory loggerFactory)
     {
-        RuntimeConfig? runtimeConfig;
-
-        if (!_runtimeConfigProvider.TryGetConfig(out runtimeConfig))
+        TelemetryFailureStage stage = TelemetryFailureStage.Parsing;
+        try
         {
-            _logger.LogInformation("Failed to parse the config file");
-            return false;
-        }
+            RuntimeConfig? runtimeConfig;
 
-        JsonSchemaValidationResult validationResult = await ValidateConfigSchema(runtimeConfig, configFilePath, loggerFactory);
-        ValidateConfigProperties();
-        ValidatePermissionsInConfig(runtimeConfig);
-
-        ValidateRelationshipConfigCorrectness(runtimeConfig);
-
-        // This function initializes the metadata providers which in turn validates the connectivity to the
-        // database and also validates all the REST and GraphQL paths as well as the permissions of the entities
-        // that are created from the 'Entities' and 'Autoentities' configuration, including the relationships defined in the config against the database metadata.
-        // Any exceptions caught during this process are added to the ConfigValidationExceptions list and logged at the end of this function.
-        await ValidateEntitiesMetadata(runtimeConfig, loggerFactory);
-
-        // Validate entity configuration (root vs non-root rules, entity counts) after autoentity resolution.
-        // Only run when there are no connection string errors, since autoentity resolution requires DB access.
-        if (!ConfigValidationExceptions.Any(x => x.Message.StartsWith(DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE)))
-        {
-            // Re-read the config since autoentity resolution may have added new entities.
-            if (_runtimeConfigProvider.TryGetConfig(out RuntimeConfig? updatedConfig) && updatedConfig is not null)
+            if (!_runtimeConfigProvider.TryGetConfig(out runtimeConfig))
             {
-                runtimeConfig = updatedConfig;
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+                _logger.LogInformation("Failed to parse the config file");
+                return false;
             }
 
-            ValidateDataSourceAndEntityPresence(runtimeConfig);
-        }
+            stage = TelemetryFailureStage.Validation;
+            JsonSchemaValidationResult validationResult = await ValidateConfigSchema(runtimeConfig, configFilePath, loggerFactory);
+            ValidateConfigProperties();
+            ValidatePermissionsInConfig(runtimeConfig);
 
-        if (validationResult.IsValid && !ConfigValidationExceptions.Any())
-        {
-            return true;
-        }
-        else
-        {
-            if (!validationResult.IsValid)
+            ValidateRelationshipConfigCorrectness(runtimeConfig);
+            if (!validationResult.IsValid || ConfigValidationExceptions.Count > 0)
             {
-                // log schema validation errors
-                _logger.LogError(validationResult.ErrorMessage);
+                TelemetryFailureContext.Current?.RecordFailure(stage);
             }
 
-            // log config validation errors
-            LogConfigValidationExceptions();
-            return false;
+            // This function initializes the metadata providers which in turn validates the connectivity to the
+            // database and also validates all the REST and GraphQL paths as well as the permissions of the entities
+            // that are created from the 'Entities' and 'Autoentities' configuration, including the relationships defined in the config against the database metadata.
+            // Any exceptions caught during this process are added to the ConfigValidationExceptions list and logged at the end of this function.
+            stage = TelemetryFailureStage.Metadata;
+            int priorErrors = ConfigValidationExceptions.Count;
+            await ValidateEntitiesMetadata(runtimeConfig, loggerFactory);
+            if (ConfigValidationExceptions.Count > priorErrors)
+            {
+                // Validate-only metadata reports collected errors as well as thrown failures.
+                // Do not let subsequent successful checks erase the failing boundary.
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+            }
+
+            // Validate entity configuration (root vs non-root rules, entity counts) after autoentity resolution.
+            // Only run when there are no connection string errors, since autoentity resolution requires DB access.
+            stage = TelemetryFailureStage.Validation;
+            if (!ConfigValidationExceptions.Any(x => x.Message.StartsWith(DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE)))
+            {
+                // Re-read the config since autoentity resolution may have added new entities.
+                if (_runtimeConfigProvider.TryGetConfig(out RuntimeConfig? updatedConfig) && updatedConfig is not null)
+                {
+                    runtimeConfig = updatedConfig;
+                }
+
+                ValidateDataSourceAndEntityPresence(runtimeConfig);
+            }
+
+            if (validationResult.IsValid && !ConfigValidationExceptions.Any())
+            {
+                return true;
+            }
+            else
+            {
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+                if (!validationResult.IsValid)
+                {
+                    // log schema validation errors
+                    _logger.LogError(validationResult.ErrorMessage);
+                }
+
+                // log config validation errors
+                LogConfigValidationExceptions();
+                return false;
+            }
+        }
+        catch (Exception)
+        {
+            TelemetryFailureContext.Current?.RecordFailure(stage);
+            throw;
         }
     }
 
@@ -1414,15 +1440,7 @@ public class RuntimeConfigValidator : IConfigValidator
 
                         DataSource entityDataSource = runtimeConfig.GetDataSourceFromEntityName(entityName);
 
-                        // Create operation does not support defining a database policy for certain database types.
-                        if (!_databaseTypesSupportingCreatePolicy.Contains(entityDataSource.DatabaseType) && !IsValidDatabasePolicyForAction(action))
-                        {
-                            throw new DataApiBuilderException(
-                                message: $"The Create action does not support defining a database policy." +
-                                $" entity:{entityName}, role:{permissionSetting.Role}, action:{action.Action}",
-                                statusCode: HttpStatusCode.ServiceUnavailable,
-                                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
-                        }
+                        ValidateCreatePolicy(entityDataSource.DatabaseType, entity.Source.Type, action, entityName, roleName);
 
                         operationsList.Add(actionOp);
                         totalSupportedOperationsFromAllRoles.Add(actionOp);
@@ -1451,21 +1469,29 @@ public class RuntimeConfigValidator : IConfigValidator
     }
 
     /// <summary>
-    /// A database policy can only be defined for a PermissionOperation when
-    /// the operation type is read, update, delete.
-    /// A create operation (database record insert) does not support query predicates
-    /// such as "WHERE name = 'xyz'"
+    /// Checks a table permission for a backend that cannot enforce CREATE policies.
     /// </summary>
     /// <param name="permission"></param>
     /// <returns>True/False</returns>
     public static bool IsValidDatabasePolicyForAction(EntityAction permission)
-    {
-        if (permission.Action is EntityActionOperation.Create)
-        {
-            return string.IsNullOrWhiteSpace(permission.Policy?.Database);
-        }
+        => IsValidDatabasePolicyForAction(permission, EntitySourceType.Table);
 
-        return true;
+    private static bool IsValidDatabasePolicyForAction(EntityAction permission, EntitySourceType? sourceType)
+    {
+        return string.IsNullOrWhiteSpace(permission.Policy?.Database)
+            || !AuthorizationResolver.GetAllOperationsForObjectType(permission.Action, sourceType).Contains(EntityActionOperation.Create);
+    }
+
+    internal static void ValidateCreatePolicy(DatabaseType databaseType, EntitySourceType? sourceType, EntityAction permission, string entityName, string roleName)
+    {
+        if (!_databaseTypesSupportingCreatePolicy.Contains(databaseType) && !IsValidDatabasePolicyForAction(permission, sourceType))
+        {
+            throw new DataApiBuilderException(
+                message: $"The Create action does not support defining a database policy." +
+                    $" entity:{entityName}, role:{roleName}, action:{permission.Action}",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+        }
     }
 
     /// <summary>

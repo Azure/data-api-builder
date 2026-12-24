@@ -36,6 +36,20 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
         private const string TEST_AUTHENTICATION_TYPE = "TestAuth";
         private const string TEST_CLAIMTYPE_NAME = "TestName";
 
+        [DataTestMethod]
+        [DataRow(EntityActionOperation.Create)]
+        [DataRow(EntityActionOperation.All)]
+        public void MySqlCreatePolicyIsRejectedDuringPermissionSetup(EntityActionOperation operation)
+        {
+            RuntimeConfig config = AuthorizationHelpers.InitRuntimeConfig(
+                operation: operation, databasePolicy: "@item.col1 eq 1", dbType: DatabaseType.MySQL);
+
+            DataApiBuilderException error = Assert.ThrowsException<DataApiBuilderException>(
+                () => AuthorizationHelpers.InitAuthorizationResolver(config));
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, error.SubStatusCode);
+            StringAssert.Contains(error.Message, "The Create action");
+        }
+
         /// <summary>Verifies empty resolved policies emit an audit log and fail closed only in production.</summary>
         [DataTestMethod]
         [DataRow(HostMode.Development, EntityActionOperation.Read, "@item.", DisplayName = "Empty Predicate in Development read logs a warning")]
@@ -1981,6 +1995,16 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
 
             bool didResolveUnauthenticatedOidClaim = resolvedClaims["oid"] == "1337";
             Assert.AreEqual(expected: false, actual: didResolveUnauthenticatedRoleClaim, message: "Unauthenticated oid claim erroneously resolved.");
+        }
+
+        [DataTestMethod]
+        [DataRow(null, "", DisplayName = "No policy")]
+        [DataRow("@item.id eq @claims.userId and @item.owner_id ne 1", "id,owner_id", DisplayName = "Fields next to a claim")]
+        [DataRow("@item.name eq '@item.geom'", "name", DisplayName = "Reference inside a string literal")]
+        [DataRow("@item.name ne 'it''s @item.geom' or @item.id gt 1", "name,id", DisplayName = "Escaped quote inside a string literal")]
+        public void GetFieldReferencesInDatabasePolicySkipsStringLiterals(string policy, string expectedFields)
+        {
+            Assert.AreEqual(expectedFields, string.Join(",", AuthorizationResolver.GetFieldReferencesInDatabasePolicy(policy)));
         }
         #endregion
 

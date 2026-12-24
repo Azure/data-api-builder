@@ -44,24 +44,7 @@ public class GraphQLAuthorizationHandler : IAuthorizationHandler
         AuthorizeDirective directive,
         CancellationToken cancellationToken = default)
     {
-        if (!IsUserAuthenticated(context.ContextData))
-        {
-            return new ValueTask<AuthorizeResult>(AuthorizeResult.NotAuthenticated);
-        }
-
-        // Schemas defining authorization policies are not supported, even when roles are defined appropriately.
-        // Requests will be short circuited and rejected (authorization forbidden).
-        if (TryGetApiRoleHeader(context.ContextData, out string? clientRole) && _authorizationResolver.IsRoleAllowedByDirective(clientRole, directive.Roles))
-        {
-            if (!string.IsNullOrEmpty(directive.Policy))
-            {
-                return new ValueTask<AuthorizeResult>(AuthorizeResult.NotAllowed);
-            }
-
-            return new ValueTask<AuthorizeResult>(AuthorizeResult.Allowed);
-        }
-
-        return new ValueTask<AuthorizeResult>(AuthorizeResult.NotAllowed);
+        return ValueTask.FromResult(EvaluateDirective(context.ContextData, directive, _authorizationResolver));
     }
 
     /// <summary>
@@ -88,23 +71,27 @@ public class GraphQLAuthorizationHandler : IAuthorizationHandler
 
         foreach (AuthorizeDirective directive in directives)
         {
-            // Schemas defining authorization policies are not supported, even when roles are defined appropriately.
-            // Requests will be short circuited and rejected (authorization forbidden).
-            if (TryGetApiRoleHeader(context.ContextData, out string? clientRole) && _authorizationResolver.IsRoleAllowedByDirective(clientRole, directive.Roles))
+            AuthorizeResult result = EvaluateDirective(context.ContextData, directive, _authorizationResolver);
+            if (result != AuthorizeResult.Allowed)
             {
-                if (!string.IsNullOrEmpty(directive.Policy))
-                {
-                    return new ValueTask<AuthorizeResult>(AuthorizeResult.NotAllowed);
-                }
-
-                // directive is satisfied, continue to next directive.
-                continue;
+                return ValueTask.FromResult(result);
             }
-
-            return new ValueTask<AuthorizeResult>(AuthorizeResult.NotAllowed);
         }
 
         return new ValueTask<AuthorizeResult>(AuthorizeResult.Allowed);
+    }
+
+    internal static AuthorizeResult EvaluateDirective(IDictionary<string, object?> contextData, AuthorizeDirective directive,
+        Azure.DataApiBuilder.Auth.IAuthorizationResolver resolver)
+    {
+        if (!IsUserAuthenticated(contextData))
+        {
+            return AuthorizeResult.NotAuthenticated;
+        }
+
+        // Named authorization policies in GraphQL SDL are not supported.
+        return string.IsNullOrEmpty(directive.Policy) && TryGetApiRoleHeader(contextData, out string? role) &&
+            resolver.IsRoleAllowedByDirective(role, directive.Roles) ? AuthorizeResult.Allowed : AuthorizeResult.NotAllowed;
     }
 
     /// <summary>

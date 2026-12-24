@@ -50,7 +50,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string clientRoleHeader = roleHeaderValue.ToString();
             List<EntityActionOperation>? elementalOperations = ResolveCompoundOperationToElementalOperations(operationType);
 
-            Dictionary<string, DatabaseObject> entitiesToProcess = new();
             if (queryStructure is BaseSqlQueryStructure baseSqlQueryStructure)
             {
                 ProcessFilter(
@@ -65,14 +64,16 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     {
                         baseSqlQueryStructure.ProcessOdataClause(filterClause, elementalOperation);
                     });
-                ;
             }
-            else if (sqlMetadataProvider is CosmosSqlMetadataProvider cosmosSqlMetadataProvider &&
-                queryStructure is CosmosQueryStructure cosmosQueryStructure)
+            else if (queryStructure is CosmosQueryStructure cosmosQueryStructure)
             {
-                Dictionary<string, List<EntityDbPolicyCosmosModel>> entityPaths = cosmosSqlMetadataProvider.EntityWithJoins;
+                if (sqlMetadataProvider is not CosmosSqlMetadataProvider cosmosSqlMetadataProvider)
+                {
+                    throw new DataApiBuilderException("Could not resolve Cosmos read policy metadata.",
+                        System.Net.HttpStatusCode.Forbidden, DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+                }
 
-                foreach (KeyValuePair<string, List<EntityDbPolicyCosmosModel>> entity in entityPaths)
+                foreach (var entity in cosmosSqlMetadataProvider.GetReadPolicyPaths(cosmosQueryStructure.ModelType.Name, queryStructure.EntityName))
                 {
                     ProcessFilter(
                         context: context,
@@ -86,51 +87,26 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         {
                             if (filterClause is null)
                             {
+                                if (!string.IsNullOrWhiteSpace(authorizationResolver.GetDBPolicyForRequest(entity.Key, clientRoleHeader, operationType)))
+                                {
+                                    throw new DataApiBuilderException("Could not resolve the configured Cosmos read policy.",
+                                        System.Net.HttpStatusCode.Forbidden, DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+                                }
+
                                 return;
                             }
 
-                            foreach (EntityDbPolicyCosmosModel pathConfig in entity.Value)
+                            foreach (EntityDbPolicyCosmosModel path in entity)
                             {
-                                string? existQuery = null;
-                                string? fromClause = string.Empty;
-                                string? predicates = string.Empty;
-
-                                if (pathConfig.Alias is not null)
+                                string prefix = path.Alias ?? GetCosmosPolicyPathPrefix(path);
+                                string predicate = filterClause.Expression.Accept(new ODataASTCosmosVisitor(prefix, cosmosQueryStructure));
+                                if (path.JoinStatement is not null)
                                 {
-                                    if (pathConfig.ColumnName is null || pathConfig.EntityName is null)
-                                    {
-                                        continue;
-                                    }
-                                    //Increment Table counter with the new JOIN so that we can have unique alias for each join
-                                    cosmosQueryStructure.TableCounter.Next();
-
-                                    fromClause = pathConfig.JoinStatement;
-                                    predicates = filterClause?.Expression.Accept(new ODataASTCosmosVisitor(
-                                        pathConfig.Alias,
-                                        cosmosQueryStructure));
-
-                                    existQuery = CosmosQueryBuilder.BuildExistsQueryForCosmos(fromClause, predicates);
-                                }
-                                else
-                                {
-                                    predicates = filterClause?.Expression.Accept(new ODataASTCosmosVisitor(
-                                        GetCosmosPolicyPathPrefix(pathConfig),
-                                        cosmosQueryStructure));
+                                    predicate = CosmosQueryBuilder.BuildExistsQueryForCosmos(path.JoinStatement, predicate);
                                 }
 
-                                if (pathConfig.EntityName == entity.Key)
-                                {
-                                    if (!cosmosQueryStructure.DbPolicyPredicatesForOperations.TryGetValue(operationType, out string? _))
-                                    {
-                                        cosmosQueryStructure.DbPolicyPredicatesForOperations[operationType]
-                                                        = existQuery ?? predicates;
-                                    }
-                                    else
-                                    {
-                                        cosmosQueryStructure.DbPolicyPredicatesForOperations[operationType]
-                                                        += $" AND {existQuery ?? predicates}";
-                                    }
-                                }
+                                var policies = cosmosQueryStructure.DbPolicyPredicatesForOperations;
+                                policies[operationType] = policies.TryGetValue(operationType, out string? prior) ? $"{prior} AND {predicate}" : predicate;
                             }
                         });
                 }

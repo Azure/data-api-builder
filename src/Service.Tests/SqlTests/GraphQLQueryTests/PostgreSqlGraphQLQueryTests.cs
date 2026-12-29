@@ -1,10 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
+using Azure.DataApiBuilder.Service.Tests.Configuration;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
@@ -433,6 +441,154 @@ FROM
                 club_name,
                 DatabaseType.PostgreSQL,
                 TestCategory.POSTGRESQL);
+        }
+
+        /// <summary>
+        /// Regression test for sibling relationships selected under a _by_pk query when every entity
+        /// only grants a non-anonymous role. Such entities get an @authorize directive, so their fields
+        /// go through the authorization middleware and the sibling relationships resolve in a different
+        /// order than with anonymous access. Each relationship must still read its own pagination
+        /// metadata, so that the nested connections are created and the response has no errors.
+        /// </summary>
+        [TestMethod]
+        public async Task TestSiblingRelationshipsInPkQueryWithNonAnonymousRole()
+        {
+            RuntimeConfig configuration = SqlTestHelper.InitBasicRuntimeConfigWithNoEntity(DatabaseType.PostgreSQL, TestCategory.POSTGRESQL);
+            EntityPermission[] permissions = new[] { ConfigurationTests.GetMinimalPermissionConfig(AuthorizationResolver.ROLE_AUTHENTICATED) };
+
+            Entity bookEntity = new(
+                Source: new("books", EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: new(Enabled: true),
+                GraphQL: new("book", "books"),
+                Permissions: permissions,
+                Relationships: new Dictionary<string, EntityRelationship>()
+                {
+                    { "authors", new(
+                        Cardinality: Cardinality.Many,
+                        TargetEntity: "Author",
+                        SourceFields: new string[] { "id" },
+                        TargetFields: new string[] { "id" },
+                        LinkingObject: "book_author_link",
+                        LinkingSourceFields: new string[] { "book_id" },
+                        LinkingTargetFields: new string[] { "author_id" }) },
+                    { "reviews", new(
+                        Cardinality: Cardinality.Many,
+                        TargetEntity: "Review",
+                        SourceFields: null,
+                        TargetFields: null,
+                        LinkingObject: null,
+                        LinkingSourceFields: null,
+                        LinkingTargetFields: null) }
+                },
+                Mappings: null);
+
+            Entity authorEntity = new(
+                Source: new("authors", EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: new(Enabled: true),
+                GraphQL: new("author", "authors"),
+                Permissions: permissions,
+                Relationships: new Dictionary<string, EntityRelationship>()
+                {
+                    { "books", new(
+                        Cardinality: Cardinality.Many,
+                        TargetEntity: "Book",
+                        SourceFields: new string[] { "id" },
+                        TargetFields: new string[] { "id" },
+                        LinkingObject: "book_author_link",
+                        LinkingSourceFields: new string[] { "author_id" },
+                        LinkingTargetFields: new string[] { "book_id" }) }
+                },
+                Mappings: null);
+
+            Entity reviewEntity = new(
+                Source: new("reviews", EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: new(Enabled: true),
+                GraphQL: new("review", "reviews"),
+                Permissions: permissions,
+                Relationships: null,
+                Mappings: null);
+
+            RuntimeConfig updatedConfig = configuration
+                with
+            {
+                Entities = new(new Dictionary<string, Entity>()
+                {
+                    { "Book", bookEntity },
+                    { "Author", authorEntity },
+                    { "Review", reviewEntity }
+                })
+            };
+
+            const string CUSTOM_CONFIG = "custom-config.json";
+            File.WriteAllText(CUSTOM_CONFIG, updatedConfig.ToJson());
+
+            string[] args = new[]
+            {
+                $"--ConfigFileName={CUSTOM_CONFIG}"
+            };
+
+            using (TestServer server = new(Program.CreateWebHostBuilder(args)))
+            using (HttpClient client = server.CreateClient())
+            {
+                // The nested authors chain is selected before its reviews sibling, so the fields
+                // below authors resolve after reviews has stored its own pagination metadata.
+                string query = @"{
+                    book_by_pk(id: 1) {
+                        id
+                        authors {
+                            items {
+                                id
+                                books {
+                                    items {
+                                        id
+                                    }
+                                }
+                            }
+                        }
+                        reviews {
+                            items {
+                                id
+                            }
+                        }
+                    }
+                }";
+
+                HttpRequestMessage graphQLRequest = new(HttpMethod.Post, "/graphql")
+                {
+                    Content = JsonContent.Create(new { query })
+                };
+                graphQLRequest.Headers.Add(AuthenticationOptions.CLIENT_PRINCIPAL_HEADER, AuthTestHelper.CreateAppServiceEasyAuthToken());
+                graphQLRequest.Headers.Add(AuthorizationResolver.CLIENT_ROLE_HEADER, AuthorizationResolver.ROLE_AUTHENTICATED);
+
+                HttpResponseMessage graphQLResponse = await client.SendAsync(graphQLRequest);
+                Assert.AreEqual(HttpStatusCode.OK, graphQLResponse.StatusCode);
+
+                string body = await graphQLResponse.Content.ReadAsStringAsync();
+                JsonElement graphQLResult = JsonSerializer.Deserialize<JsonElement>(body);
+                Assert.IsFalse(graphQLResult.TryGetProperty("errors", out JsonElement errors), $"Unexpected GraphQL errors: {errors}");
+
+                string expected = @"{
+                    ""id"": 1,
+                    ""authors"": {
+                        ""items"": [
+                            {
+                                ""id"": 123,
+                                ""books"": {
+                                    ""items"": [ { ""id"": 1 }, { ""id"": 3 }, { ""id"": 4 } ]
+                                }
+                            }
+                        ]
+                    },
+                    ""reviews"": {
+                        ""items"": [ { ""id"": 567 }, { ""id"": 568 }, { ""id"": 569 } ]
+                    }
+                }";
+
+                SqlTestHelper.PerformTestEqualJsonStrings(expected, graphQLResult.GetProperty("data").GetProperty("book_by_pk").ToString());
+            }
         }
 
         /// <summary>

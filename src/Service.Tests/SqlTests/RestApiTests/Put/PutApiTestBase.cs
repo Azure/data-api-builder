@@ -47,17 +47,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         public abstract string GetUniqueDbErrorMessage();
 
         [DataTestMethod]
-        [DataRow(9001, HttpStatusCode.Created, null, null, null)]
-        [DataRow(2, HttpStatusCode.OK, "Notebook2", "green", "Ani")]
+        [DataRow(9001, HttpStatusCode.Created, null, null, null, false)]
+        [DataRow(2, HttpStatusCode.OK, "Notebook2", "green", "Ani", false)]
+        [DataRow(2, HttpStatusCode.OK, "Notebook2", "green", "Ani", true)]
         public async Task PutOne_KeyOnly_CreatesOrPreservesRow(
-            int id, HttpStatusCode status, string notebookName, string color, string ownerName)
+            int id, HttpStatusCode status, string notebookName, string color, string ownerName, bool ifMatch)
         {
             await SetupAndRunRestApiTest(
                 primaryKeyRoute: $"id/{id}",
                 queryString: null,
                 entityNameOrPath: "Notebook",
                 sqlQuery: $"SELECT id, notebookname, color, ownername FROM notebooks WHERE id = {id}",
-                operationType: EntityActionOperation.Upsert,
+                operationType: ifMatch ? EntityActionOperation.Update : EntityActionOperation.Upsert,
+                headers: ifMatch ? new HeaderDictionary { ["If-Match"] = "*" } : null,
                 requestBody: "{}",
                 expectedStatusCode: status,
                 expectJson: false,

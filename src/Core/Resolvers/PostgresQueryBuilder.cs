@@ -103,7 +103,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                    structure.GetDbPolicyForOperation(EntityActionOperation.Update),
                                    Build(structure.Predicates));
 
-            return $"UPDATE {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
+            string tableName = $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}";
+            if (structure.UpdateOperations.Count == 0)
+            {
+                return $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {predicates};";
+            }
+
+            return $"UPDATE {tableName} " +
                     $"SET {Build(structure.UpdateOperations, ", ")} " +
                     $"WHERE {predicates} " +
                     $"RETURNING {Build(structure.OutputColumns)};";

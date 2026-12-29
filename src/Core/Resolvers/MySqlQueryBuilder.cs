@@ -83,11 +83,16 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <inheritdoc />
         public string Build(SqlUpdateStructure structure)
         {
-            (string sets, string updates, string select) = MakeQuerySegmentsForUpdate(structure, structure.OutputColumns);
             string predicates = JoinPredicateStrings(
                        structure.GetDbPolicyForOperation(EntityActionOperation.Update),
                        Build(structure.Predicates));
 
+            if (structure.UpdateOperations.Count == 0)
+            {
+                return $"SELECT {Build(structure.OutputColumns)} FROM {QuoteIdentifier(structure.DatabaseObject.Name)} WHERE {predicates};";
+            }
+
+            (string sets, string updates, string select) = MakeQuerySegmentsForUpdate(structure, structure.OutputColumns);
             return sets + ";\n" +
                     $"UPDATE {QuoteIdentifier(structure.DatabaseObject.Name)} " +
                     $"SET {Build(structure.UpdateOperations, ", ")} " +

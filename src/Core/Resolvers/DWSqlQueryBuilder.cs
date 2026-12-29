@@ -431,6 +431,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                        structure.GetDbPolicyForOperation(EntityActionOperation.Update),
                        Build(structure.Predicates));
 
+            if (structure.UpdateOperations.Count == 0)
+            {
+                return $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {predicates};";
+            }
+
             StringBuilder updateQuery = new($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} ");
             updateQuery.Append($"WHERE {predicates};");
             return updateQuery.ToString();

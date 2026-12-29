@@ -223,6 +223,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string columnsToBeReturned =
                 MakeOutputColumns(structure.OutputColumns, isUpdateTriggerEnabled ? string.Empty : OutputQualifier.Inserted.ToString(), sourceDefinition);
 
+            if (structure.UpdateOperations.Count == 0)
+            {
+                string columns = MakeOutputColumns(structure.OutputColumns, string.Empty, sourceDefinition);
+                return $"SELECT {columns} FROM {tableName} WHERE {predicates};";
+            }
+
             StringBuilder updateQuery = new($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} ");
 
             // If a trigger is enabled on the entity, we cannot use OUTPUT clause to return the record.

@@ -6,7 +6,7 @@ Data API builder (DAB) is an open-source, no-code tool that creates secure, full
 
 ### Key Technologies
 - **Language**: C# / .NET
-- **.NET Version**: .NET 8.0 (see `global.json`)
+- **.NET Version**: .NET 10.0 (see `global.json`)
 - **Supported Databases**: Azure SQL, SQL Server, SQLDW, Cosmos DB, PostgreSQL, MySQL
 - **API Types**: REST, GraphQL, MCP
 - **Deployment**: Cross-platform (Azure, AWS, GCP, on-premises)
@@ -36,7 +36,7 @@ data-api-builder/
 ## Building and Testing
 
 ### Prerequisites
-- .NET 8.0 SDK or later
+- .NET 10.0 SDK or later
 - Database server for testing (SQL Server, PostgreSQL, MySQL, or Cosmos DB)
 
 ### Building the Project
@@ -213,14 +213,18 @@ dab validate
 All commits should be signed to receive the verified badge on GitHub. Configure GPG or SSH signing:
 
 **GPG Signing:**
+
+Use an email address on the GPG key that matches your Git committer email and is verified on GitHub so signed commits can show as **Verified**.
+
 ```bash
-# Generate a GPG key
+# Generate a GPG key: select RSA and RSA, then a 4096-bit key size
 gpg --full-generate-key
 
 # List keys and copy the key ID
 gpg --list-secret-keys --keyid-format=long
 
 # Configure Git to use the key
+git config --global gpg.format openpgp
 git config --global user.signingkey <KEY_ID>
 git config --global commit.gpgsign true
 
@@ -230,12 +234,12 @@ gpg --armor --export <KEY_ID>
 
 **SSH Signing:**
 ```bash
-# Generate an SSH key
-ssh-keygen -t ed25519 -C "your_email@example.com"
+# Generate a 4096-bit RSA SSH key
+ssh-keygen -t rsa -b 4096 -C "your_email@example.com"
 
 # Configure Git to use SSH signing
 git config --global gpg.format ssh
-git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global user.signingkey ~/.ssh/id_rsa.pub
 git config --global commit.gpgsign true
 
 # Add SSH key to GitHub account as signing key

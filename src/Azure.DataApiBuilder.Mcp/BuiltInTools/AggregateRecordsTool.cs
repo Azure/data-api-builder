@@ -20,6 +20,7 @@ using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Utils;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -37,6 +38,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
     public class AggregateRecordsTool : IMcpTool
     {
         public ToolType ToolType { get; } = ToolType.BuiltIn;
+
+        public bool IsEnabled(RuntimeConfig config) => config.McpDmlTools?.AggregateRecords ?? true;
 
         private static readonly HashSet<string> _validFunctions = new(StringComparer.OrdinalIgnoreCase) { "count", "avg", "sum", "min", "max" };
         private static readonly HashSet<string> _validHavingOperators = new(StringComparer.OrdinalIgnoreCase) { "eq", "neq", "gt", "gte", "lt", "lte", "in" };
@@ -78,7 +81,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                         },
                         ""field"": {
                             ""type"": ""string"",
-                            ""description"": ""Field name to aggregate, or * with count to count all rows.""
+                            ""description"": ""Field name to aggregate, or * with count to count all rows. Defaults to '*' when omitted (only valid with function 'count')."",
+                            ""default"": ""*""
                         },
                         ""distinct"": {
                             ""type"": ""boolean"",
@@ -128,7 +132,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                             ""description"": ""Opaque cursor from a previous endCursor for next-page retrieval. Requires groupby and first. Do not construct manually.""
                         }
                     },
-                    ""required"": [""entity"", ""function"", ""field""]
+                    ""required"": [""entity"", ""function""]
                 }"
             )
         };
@@ -270,7 +274,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 string sql = queryBuilder.Build(structure);
                 if (args.Groupby.Count > 0)
                 {
-                    sql = ApplyOrderByAndPagination(sql, args, structure, queryBuilder, backingField!);
+                    sql = ApplyOrderByAndPagination(sql, args, structure, queryBuilder, backingField!, alias);
                 }
 
                 // 8. Execute query and return results
@@ -367,13 +371,42 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     $"Invalid function '{function}'. Must be one of: count, avg, sum, min, max.", logger);
             }
 
-            // Parse field
-            if (!root.TryGetProperty("field", out JsonElement fieldElement) || string.IsNullOrWhiteSpace(fieldElement.GetString()))
+            // Parse field. When omitted, default to '*' (only valid with function 'count').
+            // For non-count functions, an explicit numeric field name is required.
+            string field;
+            if (root.TryGetProperty("field", out JsonElement fieldElement))
             {
-                return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments", "Missing required argument 'field'.", logger);
+                if (fieldElement.ValueKind != JsonValueKind.String)
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
+                        $"Argument 'field' must be a string. Got: '{fieldElement.ValueKind}'.", logger);
+                }
+
+                if (!string.IsNullOrWhiteSpace(fieldElement.GetString()))
+                {
+                    field = fieldElement.GetString()!;
+                }
+                else if (function == "count")
+                {
+                    field = "*";
+                }
+                else
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
+                        $"Missing required argument 'field'. The default value '*' is only valid with function 'count'; for function '{function}', provide a specific numeric field name.", logger);
+                }
+            }
+            else
+            {
+                if (function != "count")
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
+                        $"Missing required argument 'field'. The default value '*' is only valid with function 'count'; for function '{function}', provide a specific numeric field name.", logger);
+                }
+
+                field = "*";
             }
 
-            string field = fieldElement.GetString()!;
             bool isCountStar = function == "count" && field == "*";
 
             if (field == "*" && function != "count")
@@ -404,9 +437,20 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
             // Parse filter
             string? filter = root.TryGetProperty("filter", out JsonElement filterElement) ? filterElement.GetString() : null;
 
-            // Parse orderby (validation deferred until after groupby is known;
-            // if groupby is absent, orderby is silently ignored per #3279)
-            bool userProvidedOrderby = root.TryGetProperty("orderby", out JsonElement orderbyElement) && !string.IsNullOrWhiteSpace(orderbyElement.GetString());
+            // Validate the JSON type before reading orderby. Preserve null/blank as omitted;
+            // direction validation is deferred until groupby is known (see #3279).
+            bool userProvidedOrderby = root.TryGetProperty("orderby", out JsonElement orderbyElement);
+            if (userProvidedOrderby)
+            {
+                if (orderbyElement.ValueKind != JsonValueKind.String && orderbyElement.ValueKind != JsonValueKind.Null)
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
+                        $"Argument 'orderby' must be a string ('asc' or 'desc'), for example \"desc\". Got: '{orderbyElement.ValueKind}'.", logger);
+                }
+
+                userProvidedOrderby = !string.IsNullOrWhiteSpace(orderbyElement.GetString());
+            }
+
             string orderby = "desc";
 
             // Parse first
@@ -904,7 +948,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
             AggregateArguments args,
             SqlQueryStructure structure,
             IQueryBuilder queryBuilder,
-            string backingField)
+            string backingField,
+            string alias)
         {
             string direction = args.Orderby.Equals("asc", StringComparison.OrdinalIgnoreCase) ? "ASC" : "DESC";
             string quotedCol = $"{queryBuilder.QuoteIdentifier(structure.SourceAlias)}.{queryBuilder.QuoteIdentifier(backingField)}";
@@ -912,6 +957,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 ? $"{args.Function.ToUpperInvariant()}(DISTINCT {quotedCol})"
                 : $"{args.Function.ToUpperInvariant()}({quotedCol})";
             string orderByClause = $" ORDER BY {orderByAggExpr} {direction}";
+            string paginationClause = string.Empty;
 
             if (args.First.HasValue)
             {
@@ -924,37 +970,33 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 string limitParam = BaseQueryStructure.GetEncodedParamName(structure.Counter.Next());
                 structure.Parameters.Add(limitParam, new DbConnectionParam(fetchCount));
 
-                string paginationClause = $" OFFSET {offsetParam} ROWS FETCH NEXT {limitParam} ROWS ONLY";
-
-                // Remove TOP N from the SELECT clause (TOP conflicts with OFFSET/FETCH)
-                sql = Regex.Replace(sql, @"SELECT TOP \d+", "SELECT");
-
-                // Insert ORDER BY + pagination before FOR JSON PATH
-                int jsonPathIdx = sql.IndexOf(" FOR JSON PATH", StringComparison.OrdinalIgnoreCase);
-                if (jsonPathIdx > 0)
-                {
-                    sql = sql.Insert(jsonPathIdx, orderByClause + paginationClause);
-                }
-                else
-                {
-                    sql += orderByClause + paginationClause;
-                }
+                paginationClause = $" OFFSET {offsetParam} ROWS FETCH NEXT {limitParam} ROWS ONLY";
             }
-            else
+
+            int insertionIndex = sql.IndexOf(" FOR JSON PATH", StringComparison.OrdinalIgnoreCase);
+            if (insertionIndex < 0 && queryBuilder is DwSqlQueryBuilder)
             {
-                // Without pagination: insert ORDER BY before FOR JSON PATH
-                int jsonPathIdx = sql.IndexOf(" FOR JSON PATH", StringComparison.OrdinalIgnoreCase);
-                if (jsonPathIdx > 0)
+                structure.OrderByColumns.Add(new OrderByColumn(
+                    tableSchema: string.Empty,
+                    tableName: string.Empty,
+                    columnName: alias,
+                    direction: direction == "ASC" ? OrderBy.ASC : OrderBy.DESC));
+                sql = queryBuilder.Build(structure);
+                string suffix = $") AS {queryBuilder.QuoteIdentifier(structure.SourceAlias)}";
+                if (!sql.EndsWith(suffix, StringComparison.Ordinal))
                 {
-                    sql = sql.Insert(jsonPathIdx, orderByClause);
+                    throw new InvalidOperationException("The DWSQL grouped aggregate query does not end with the expected derived-table alias.");
                 }
-                else
-                {
-                    sql += orderByClause;
-                }
+
+                insertionIndex = sql.Length - suffix.Length;
+                orderByClause = string.Empty;
             }
 
-            return sql;
+            sql = insertionIndex > 0
+                ? sql.Insert(insertionIndex, orderByClause + paginationClause)
+                : sql + orderByClause + paginationClause;
+
+            return args.First.HasValue ? Regex.Replace(sql, @"SELECT TOP \d+", "SELECT") : sql;
         }
 
         #endregion

@@ -89,6 +89,46 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
         }
 
         /// <summary>
+        /// Regression test for https://github.com/Azure/data-api-builder/issues/3541
+        /// A JWT-configured provider whose name is not an out-of-box provider (e.g. "Custom") must
+        /// resolve to the same "Bearer" scheme the JWT handler is registered under. Previously this
+        /// resolved to the unregistered "OAuthAuthentication" scheme, causing AuthenticateAsync to
+        /// throw "No authentication handler is registered for the scheme 'OAuthAuthentication'".
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("Custom", DisplayName = "Custom JWT provider authenticates via the Bearer scheme")]
+        [DataRow("AzureAD", DisplayName = "AzureAD JWT provider authenticates via the Bearer scheme")]
+        [DataRow("EntraID", DisplayName = "EntraID JWT provider authenticates via the Bearer scheme")]
+        [TestMethod]
+        public async Task TestValidToken_JwtConfiguredProviders(string provider)
+        {
+            RsaSecurityKey key = new(RSA.Create(2048));
+            string token = CreateJwt(
+                audience: AUDIENCE,
+                issuer: LOCAL_ISSUER,
+                notBefore: DateTime.UtcNow.AddDays(-1),
+                expirationTime: DateTime.UtcNow.AddDays(1),
+                signingKey: key
+                );
+
+            HttpContext postMiddlewareContext =
+                await SendRequestAndGetHttpContextState(
+                    key,
+                    token,
+                    clientRoleHeader: null,
+                    authOptions: new AuthenticationOptions(Provider: provider));
+
+            Assert.IsTrue(postMiddlewareContext.User.Identity.IsAuthenticated);
+            Assert.AreEqual(
+                expected: (int)HttpStatusCode.OK,
+                actual: postMiddlewareContext.Response.StatusCode);
+            Assert.AreEqual(
+                expected: AuthorizationType.Authenticated.ToString(),
+                actual: postMiddlewareContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER],
+                ignoreCase: true);
+        }
+
+        /// <summary>
         /// Test to validate that the user request is treated with anonymous role when
         /// the jwt token is missing.
         /// </summary>
@@ -524,6 +564,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
         /// and configures Authentication options with passed in SecurityKey
         /// </summary>
         /// <param name="key"></param>
+        /// <param name="authOptions">Runtime authentication configuration.</param>
+        /// <param name="useAuthorizationMiddleware">Whether to validate the selected client role.</param>
         /// <returns>IHost</returns>
         private static async Task<IHost> CreateWebHostCustomIssuer(SecurityKey key, AuthenticationOptions authOptions = null, bool useAuthorizationMiddleware = false)
         {
@@ -546,11 +588,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
                         .UseTestServer()
                         .ConfigureServices(services =>
                         {
-                            string authenticationScheme = authOptions.IsCustomAuthenticationProvider()
-                                ? GenericOAuthDefaults.AUTHENTICATIONSCHEME
-                                : JwtBearerDefaults.AuthenticationScheme;
-                            services.AddAuthentication(defaultScheme: authenticationScheme)
-                                .AddJwtBearer(authenticationScheme, options =>
+                            services.AddAuthentication(defaultScheme: JwtBearerDefaults.AuthenticationScheme)
+                                .AddJwtBearer(options =>
                                 {
                                     options.Audience = AUDIENCE;
                                     options.TokenValidationParameters = new()

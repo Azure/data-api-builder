@@ -32,11 +32,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Assign reviewers to eligible PRs
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             // ── Configuration ──
-            const REVIEWERS = ["souvikghosh04", "Aniruddh25", "aaronburtle", "anushakolan", "RubenCerna2079"];
+            const REVIEWERS = ["souvikghosh04", "Aniruddh25", "aaronburtle", "gmohit21", "RubenCerna2079"];
             const REQUIRED_REVIEWERS = 2;
             const STALE_DAYS = 90;
             const DRY_RUN = context.eventName === "workflow_dispatch"

@@ -8,7 +8,9 @@ using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.Converters;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
+using Azure.DataApiBuilder.Core.Telemetry.Product;
 using Cli.Commands;
+using Cli.Telemetry;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
@@ -29,26 +31,27 @@ namespace Cli
         public static bool IsMcpStdioMode { get; set; }
 
         /// <summary>
-        /// When true, user explicitly set --LogLevel via CLI (even in MCP mode).
+        /// When true, the CLI is the source overriding the log level (i.e., <c>--log-level</c> was supplied).
         /// This allows logs to be written to stderr instead of being completely suppressed.
         /// </summary>
-        public static bool IsLogLevelOverriddenByCli { get; set; }
+        public static bool IsCliOverriding { get; set; }
 
         /// <summary>
-        /// The log level specified via CLI --LogLevel flag.
-        /// Only valid when IsLogLevelOverriddenByCli is true.
+        /// The log level specified via CLI --log-level flag.
+        /// Only valid when IsCliOverriding is true.
         /// </summary>
         public static LogLevel CliLogLevel { get; set; } = LogLevel.Information;
 
         /// <summary>
-        /// When true, the runtime config file explicitly set a log-level value.
-        /// This allows CLI logs to be written to stderr in MCP mode even when no --LogLevel flag was provided.
+        /// When true, the runtime config is the source overriding the log level
+        /// (i.e., <c>runtime.telemetry.log-level</c> was explicitly set).
+        /// This allows CLI logs to be written to stderr in MCP mode even when no --log-level flag was provided.
         /// </summary>
-        public static bool IsLogLevelOverriddenByConfig { get; set; }
+        public static bool IsConfigOverriding { get; set; }
 
         /// <summary>
         /// The log level specified via runtime config file's log-level setting.
-        /// Only valid when IsLogLevelOverriddenByConfig is true.
+        /// Only valid when IsConfigOverriding is true.
         /// </summary>
         public static LogLevel ConfigLogLevel { get; set; } = LogLevel.Information;
 
@@ -204,7 +207,8 @@ namespace Cli
                 uriComponent = uriComponent.Substring(1);
             }
 
-            return !RuntimeConfigValidatorUtil.DoesUriComponentContainReservedChars(uriComponent);
+            // The path may contain multiple '/'-separated segments (e.g. 'api/v2'); validate each segment.
+            return !RuntimeConfigValidatorUtil.DoesUriPathContainReservedChars(uriComponent);
         }
 
         /// <summary>
@@ -340,6 +344,16 @@ namespace Cli
             string? userProvidedConfigFile,
             out string runtimeConfigFile,
             LogBuffer? logBuffer = null)
+            => TryGetConfigFileBasedOnCliPrecedence(loader, userProvidedConfigFile, out runtimeConfigFile, logBuffer, telemetry: null);
+
+        // The loader does not expose its IFileSystem. Callers observe the successful selection
+        // with their own filesystem, after any merge, rather than guessing a canonical root here.
+        internal static bool TryGetConfigFileBasedOnCliPrecedence(
+            FileSystemRuntimeConfigLoader loader,
+            string? userProvidedConfigFile,
+            out string runtimeConfigFile,
+            LogBuffer? logBuffer,
+            CliTelemetrySession? telemetry)
         {
             if (!string.IsNullOrEmpty(userProvidedConfigFile))
             {
@@ -372,7 +386,13 @@ namespace Cli
                 runtimeConfigFile = loader.GetFileNameForEnvironment(null, considerOverrides: false);
             }
 
-            return !string.IsNullOrEmpty(runtimeConfigFile);
+            bool found = !string.IsNullOrEmpty(runtimeConfigFile);
+            if (!found)
+            {
+                telemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Configuration);
+            }
+
+            return found;
         }
 
         /// <summary>
@@ -610,20 +630,36 @@ namespace Cli
         /// This method will write all the json string in the given file.
         /// </summary>
         public static bool WriteRuntimeConfigToFile(string file, RuntimeConfig runtimeConfig, IFileSystem fileSystem)
+            => WriteRuntimeConfigToFile(file, runtimeConfig, fileSystem, telemetry: null);
+
+        internal static bool WriteRuntimeConfigToFile(string file, RuntimeConfig runtimeConfig, IFileSystem fileSystem,
+            CliTelemetrySession? telemetry)
         {
             try
             {
                 string jsonContent = runtimeConfig.ToJson();
-                return WriteJsonToFile(file, jsonContent, fileSystem);
+                bool written = WriteJsonToFile(file, jsonContent, fileSystem, telemetry);
+                if (written)
+                {
+                    // A proposed provider change is not configured until its write succeeds.
+                    CliTelemetryHosting.ObserveConfigurationDetails(telemetry, fileSystem, file, runtimeConfig, jsonContent);
+                }
+
+                return written;
             }
             catch (Exception e)
             {
+                CliTelemetryHosting.MarkException(telemetry, e);
                 _logger.LogError("Failed to generate the config file, operation failed with exception: {e}.", e);
                 return false;
             }
         }
 
         public static bool WriteJsonToFile(string file, string jsonContent, IFileSystem fileSystem)
+            => WriteJsonToFile(file, jsonContent, fileSystem, telemetry: null);
+
+        internal static bool WriteJsonToFile(string file, string jsonContent, IFileSystem fileSystem,
+            CliTelemetrySession? telemetry)
         {
             try
             {
@@ -631,6 +667,7 @@ namespace Cli
             }
             catch (Exception e)
             {
+                CliTelemetryHosting.MarkException(telemetry, e, CliTelemetryFailureCategory.Storage);
                 _logger.LogError("Failed to generate the config file, operation failed with exception:{e}.", e);
                 return false;
             }

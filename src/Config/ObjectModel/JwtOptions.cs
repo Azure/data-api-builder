@@ -19,9 +19,12 @@ public record JwtOptions(
     public const string ROLES_FORMAT_STRING = "string";
     public const string ROLES_FORMAT_DELIMITED_STRING = "delimited-string";
 
+    [JsonIgnore]
     public string ResolvedRolesPath => RolesPath ?? DEFAULT_ROLES_PATH;
 
+    [JsonIgnore]
     public string ResolvedRolesFormat => RolesFormat ?? DEFAULT_ROLES_FORMAT;
 
+    [JsonIgnore]
     public string ResolvedRolesDelimiter => RolesDelimiter ?? DEFAULT_ROLES_DELIMITER;
 };

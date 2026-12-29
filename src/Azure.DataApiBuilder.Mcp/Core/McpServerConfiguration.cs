@@ -30,11 +30,9 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     throw new InvalidOperationException("Tool registry is not available.");
                 }
 
-                List<Tool> tools = toolRegistry.GetAllTools().ToList();
-
                 return ValueTask.FromResult(new ListToolsResult
                 {
-                    Tools = tools
+                    Tools = toolRegistry.GetAdvertisedTools().ToList()
                 });
             })
             .WithCallToolHandler(async (RequestContext<CallToolRequestParams> request, CancellationToken ct) =>
@@ -78,13 +76,14 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     }
 
                     return await McpTelemetryHelper.ExecuteWithTelemetryAsync(
-                        tool, toolName, arguments, request.Services, ct);
+                        tool, toolName, arguments, request.Services, ct, sdkResponseItems: request.Items);
                 }
                 finally
                 {
                     arguments?.Dispose();
                 }
             })
+            .WithMessageFilters(filters => filters.AddOutgoingFilter(McpProductResponseCompletion.Filter))
             .WithHttpTransport();
 
             // Configure underlying MCP server options
@@ -93,6 +92,10 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 options.ServerInfo = new() { Name = McpProtocolDefaults.MCP_SERVER_NAME, Version = McpProtocolDefaults.MCP_SERVER_VERSION };
                 options.Capabilities ??= new();
                 options.Capabilities.Tools ??= new();
+                // WithListToolsHandler enables tool discovery, but HTTP session broadcast is not
+                // implemented. Do not promise list-change notifications to HTTP clients. Stdio
+                // advertises and implements this capability in its separate initialize handler.
+                options.Capabilities.Tools.ListChanged = false;
                 options.ServerInstructions = !string.IsNullOrWhiteSpace(instructions) ? instructions : null;
             });
 

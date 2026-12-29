@@ -89,11 +89,26 @@ public static class CustomJwtRoleClaimExtractor
                 {
                     context.Fail("Unable to extract configured JWT roles.");
                 }
+                else
+                {
+                    ReplaceRoleClaims(context.Principal, Array.Empty<string>());
+                }
 
                 return;
             }
 
             ReplaceRoleClaims(context.Principal, roles);
+            if (requestedRole.Count == 1 &&
+                !ClientRoleHeaderAuthenticationMiddleware.IsSystemRole(requestedRole[0]!) &&
+                context.Principal?.IsInRole(requestedRole[0]!) != true)
+            {
+                logger.LogError(
+                    "{correlationId} Custom JWT role selection failed. Provider: {provider}. roles-path: {rolesPath}. Requested role: {requestedRole}. Reason: requested role was not found in the extracted roles.",
+                    HttpContextExtensions.GetLoggerCorrelationId(context.HttpContext),
+                    authOptions.Provider,
+                    authOptions.Jwt.ResolvedRolesPath,
+                    requestedRole[0]);
+            }
         };
     }
 

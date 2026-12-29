@@ -264,6 +264,22 @@ namespace Azure.DataApiBuilder.Service.Tests.OpenApiIntegration
         }
 
         /// <summary>
+        /// Validates that config-supplied parameter defaults (which may be resolved secrets from
+        /// @env/@akv) are never published in the OpenAPI document.
+        /// </summary>
+        [TestMethod]
+        public void ConfigDefaults_AreNotPublished()
+        {
+            OpenApiSchema requestSchema = _openApiDocument.Components.Schemas[$"sp2{OpenApiDocumentor.SP_REQUEST_SUFFIX}"];
+            Assert.IsNull(requestSchema.Properties["title"].Default, "Config default must not be published in the request schema.");
+
+            foreach (OpenApiParameter param in _openApiDocument.Paths["/sp2"].Operations[OperationType.Get].Parameters)
+            {
+                Assert.IsNull(param.Schema?.Default, $"Config default must not be published for GET parameter '{param.Name}'.");
+            }
+        }
+
+        /// <summary>
         /// Validates that the provided OpenApiReference object has the expected schema reference id
         /// and that that id is present in the list of component schema in the OpenApi document.
         /// Additionally, validates that the references object contains the expected properties and JSON data types:

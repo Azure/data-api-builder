@@ -161,12 +161,13 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         /// <summary>
-        /// Validates that config default values appear in parameter descriptions.
+        /// Validates that config default values never appear in the tool schema, since they may be
+        /// resolved secrets (@env/@akv).
         /// </summary>
         [DataTestMethod]
-        [DataRow("InsertBook", "title", "randomX", DisplayName = "title description includes default 'randomX'")]
-        [DataRow("InsertBook", "publisher_id", "1234", DisplayName = "publisher_id description includes default '1234'")]
-        public void InitializeMetadata_DescriptionIncludesConfigDefaults(string entityName, string paramName, string expectedDefault)
+        [DataRow("InsertBook", "title", "randomX", DisplayName = "title schema omits default 'randomX'")]
+        [DataRow("InsertBook", "publisher_id", "1234", DisplayName = "publisher_id schema omits default '1234'")]
+        public void InitializeMetadata_SchemaOmitsConfigDefaults(string entityName, string paramName, string configDefault)
         {
             IServiceProvider serviceProvider = BuildQueryServiceProvider();
             RuntimeConfigProvider configProvider = serviceProvider.GetRequiredService<RuntimeConfigProvider>();
@@ -178,10 +179,12 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 serviceProvider.GetRequiredService<IMetadataProviderFactory>());
 
             JsonElement properties = tool.GetToolMetadata().InputSchema.GetProperty("properties");
-            string description = properties.GetProperty(paramName).GetProperty("description").GetString()!;
+            JsonElement param = properties.GetProperty(paramName);
+            string description = param.GetProperty("description").GetString()!;
 
-            StringAssert.Contains(description, expectedDefault,
-                $"'{paramName}' description should mention config default '{expectedDefault}'.");
+            Assert.IsFalse(description.Contains(configDefault, StringComparison.Ordinal),
+                $"'{paramName}' description must not disclose config default '{configDefault}'.");
+            Assert.IsFalse(param.TryGetProperty("default", out _), "Execution defaults must not appear in tool schema.");
         }
 
         /// <summary>

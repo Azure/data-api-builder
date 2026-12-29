@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Core.Models;
@@ -30,6 +31,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             IAuthorizationResolver authorizationResolver,
             GQLFilterParser gQLFilterParser,
             IDictionary<string, object?> requestParams)
+            : this(entityName, sqlMetadataProvider, authorizationResolver, gQLFilterParser, requestParams, useInvariantConfigDefaults: false)
+        {
+        }
+
+        internal SqlExecuteStructure(
+            string entityName,
+            ISqlMetadataProvider sqlMetadataProvider,
+            IAuthorizationResolver authorizationResolver,
+            GQLFilterParser gQLFilterParser,
+            IDictionary<string, object?> requestParams,
+            bool useInvariantConfigDefaults)
         : base(sqlMetadataProvider, authorizationResolver, gQLFilterParser, entityName: entityName)
         {
             StoredProcedureDefinition storedProcedureDefinition = GetUnderlyingStoredProcedureDefinition();
@@ -60,7 +72,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     // Database metadata does not indicate whether a SP parameter has a default value
                     // and as a result, we don't know whether an SP parameter is optional.
                     // Therefore, DAB relies on the database error to indicate that a required parameter is missing.
-                    object? value = paramDefinition.ConfigDefaultValue == null ? null : GetParamAsSystemType(paramDefinition.ConfigDefaultValue!.ToString()!, paramKey, systemType);
+                    string? configuredDefault = paramDefinition.ConfigDefaultValue?.ToString();
+                    object? value = configuredDefault switch
+                    {
+                        null => null,
+                        "1" when systemType == typeof(bool) => true,
+                        "0" when systemType == typeof(bool) => false,
+                        _ => GetParamAsSystemType(configuredDefault, paramKey, systemType, useInvariantConfigDefaults ? CultureInfo.InvariantCulture : null)
+                    };
                     string parameterizedName = MakeDbConnectionParam(value, paramKey);
                     ProcedureParameters.Add(paramKey, $"{parameterizedName}");
                 }

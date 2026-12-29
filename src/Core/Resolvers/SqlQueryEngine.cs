@@ -145,7 +145,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     sqlMetadataProvider,
                     _authorizationResolver,
                     _gQLFilterParser,
-                    parameters);
+                    parameters,
+                    useInvariantConfigDefaults: true);
 
                 return new Tuple<IEnumerable<JsonDocument>, IMetadata?>(
                         FormatStoredProcedureResultAsJsonList(await ExecuteAsync(sqlExecuteStructure, dataSourceName)),

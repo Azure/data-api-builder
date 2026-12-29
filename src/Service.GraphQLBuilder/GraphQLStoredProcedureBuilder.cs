@@ -29,7 +29,8 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder
         /// Each input argument's GraphQL type is wrapped in <see cref="NonNullTypeNode"/> when the
         /// parameter is required, so introspection (<c>String!</c> vs <c>String</c>) reflects whether
         /// the caller must supply a value. A parameter is treated as required unless the runtime
-        /// config explicitly sets <c>required: false</c> for it.
+        /// config explicitly sets <c>required: false</c> for it or supplies a default. Config defaults
+        /// are never emitted as GraphQL default values; they are applied server-side at execution.
         /// </remarks>
         /// <param name="name">Name used for InputValueDefinition name.</param>
         /// <param name="entity">Entity's runtime config metadata.</param>
@@ -60,14 +61,15 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder
                     // e.g. Runtime config parameter value set as 1, while database schema denotes value type decimal.
                     // Without database metadata, there is no way to know to cast 1 to a decimal versus an integer.
 
-                    IValueNode? defaultValueNode = null;
                     ParameterMetadata? paramMetadata = entity.Source.Parameters?
                         .FirstOrDefault(p => p.Name == param);
 
-                    if (paramMetadata is not null && paramMetadata.Default is not null)
+                    bool hasConfigDefault = paramMetadata?.Default is not null;
+                    if (hasConfigDefault)
                     {
-                        Tuple<string, IValueNode> defaultGraphQLValue = ConvertValueToGraphQLType(paramMetadata.Default.ToString()!, parameterDefinition: spdef.Parameters[param]);
-                        defaultValueNode = defaultGraphQLValue.Item2;
+                        // Validate only; the default may be a resolved secret and is applied server-side
+                        // at execution time (SqlExecuteStructure), so it is never published in the schema.
+                        _ = ConvertValueToGraphQLType(paramMetadata!.Default!, parameterDefinition: spdef.Parameters[param]);
                     }
 
                     // Default to required so the schema doesn't silently mark a mandatory parameter as
@@ -78,7 +80,8 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder
                     ITypeNode parameterTypeNode = new NamedTypeNode(
                         SchemaConverter.GetGraphQLTypeFromSystemType(type: definition.SystemType));
 
-                    if (isRequired)
+                    // A config default lets the caller omit the argument, so it can't be NON_NULL without a schema default.
+                    if (isRequired && !hasConfigDefault)
                     {
                         parameterTypeNode = new NonNullTypeNode((INullableTypeNode)parameterTypeNode);
                     }
@@ -95,7 +98,7 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder
                             name: new(param),
                             description: new StringValueNode(parameterDescription),
                             type: parameterTypeNode,
-                            defaultValue: defaultValueNode,
+                            defaultValue: null,
                             directives: new List<DirectiveNode>())
                         );
                 }

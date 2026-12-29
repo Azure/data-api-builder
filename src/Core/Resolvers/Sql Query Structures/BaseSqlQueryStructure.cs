@@ -453,18 +453,21 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <returns>The parameter parsed as the requested system type.</returns>
         /// <exception cref="NotSupportedException"></exception>
         protected static object ParseParamAsSystemType(string param, Type systemType)
+            => ParseParamWithFormatProvider(param, systemType, provider: null);
+
+        private static object ParseParamWithFormatProvider(string param, Type systemType, IFormatProvider? provider)
         {
             return systemType.Name switch
             {
                 "String" => param,
-                "Byte" => byte.Parse(param),
+                "Byte" => byte.Parse(param, provider),
                 "Byte[]" => Convert.FromBase64String(param),
-                "Int16" => short.Parse(param),
-                "Int32" => int.Parse(param),
-                "Int64" => long.Parse(param),
-                "Single" => float.Parse(param),
-                "Double" => double.Parse(param),
-                "Decimal" => decimal.Parse(param),
+                "Int16" => short.Parse(param, provider),
+                "Int32" => int.Parse(param, provider),
+                "Int64" => long.Parse(param, provider),
+                "Single" => float.Parse(param, provider),
+                "Double" => double.Parse(param, provider),
+                "Decimal" => decimal.Parse(param, provider),
                 "Boolean" => bool.Parse(param),
                 // When GraphQL input specifies a TZ offset "12-31-2024T12:00:00+03:00"
                 // and DAB has resolved the ColumnDefinition.SystemType to DateTime,
@@ -679,10 +682,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <exception cref="DataApiBuilderException">Raised when the conversion of parameter value to the specified system type fails. The error message returned will be different in development
         /// and production modes. In production mode, the error message returned will be generic so as to not reveal information about the database object backing the entity</exception>
         protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType)
+            => GetParamAsSystemType(fieldValue, fieldName, systemType, provider: null);
+
+        private protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType, IFormatProvider? provider)
         {
             try
             {
-                return ParseParamAsSystemType(fieldValue, systemType);
+                return ParseParamWithFormatProvider(fieldValue, systemType, provider);
             }
             catch (Exception e) when (e is FormatException || e is ArgumentNullException || e is OverflowException)
             {

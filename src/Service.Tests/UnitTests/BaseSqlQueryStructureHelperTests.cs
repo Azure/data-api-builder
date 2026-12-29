@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
@@ -77,6 +78,66 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             TargetInvocationException malformed = Assert.ThrowsException<TargetInvocationException>(
                 () => InvokeParse("not-json", typeof(float[])));
             Assert.IsInstanceOfType<FormatException>(malformed.InnerException);
+        }
+
+        [DataTestMethod]
+        [DataRow("1", true)]
+        [DataRow("0", false)]
+        public void SqlExecuteStructure_OmittedBooleanParameter_UsesConfiguredDefault(string configuredDefault, bool expected)
+        {
+            Mock<ISqlMetadataProvider> metadata = CreateProcedureWithDefault("Book", "published", typeof(bool), configuredDefault);
+            SqlExecuteStructure structure = new("Book", metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, new Dictionary<string, object?>());
+
+            Assert.AreEqual(expected, structure.Parameters[(string)structure.ProcedureParameters["published"]].Value);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, null, "12.7", DisplayName = "Omitted GraphQL argument uses invariant config")]
+        [DataRow(true, "12,7", "99.9", DisplayName = "Explicit argument uses existing request parsing")]
+        [DataRow(false, null, "12,7", DisplayName = "Other callers retain existing config parsing")]
+        public void SqlExecuteStructure_NumericConfigDefault_PreservesCultureByRequestPath(
+            bool isGraphQL, string? requestValue, string configuredDefault)
+        {
+            const string entityName = "Book";
+            const string parameterName = "price";
+            Mock<ISqlMetadataProvider> metadata = CreateProcedureWithDefault(entityName, parameterName, typeof(decimal), configuredDefault);
+            IAuthorizationResolver authorizationResolver = new Mock<IAuthorizationResolver>().Object;
+            Dictionary<string, object?> requestParams = new();
+            if (requestValue is not null)
+            {
+                requestParams[parameterName] = requestValue;
+            }
+
+            CultureInfo originalCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+                SqlExecuteStructure structure = isGraphQL
+                    ? new(entityName, metadata.Object, authorizationResolver, null!, requestParams, useInvariantConfigDefaults: true)
+                    : new(entityName, metadata.Object, authorizationResolver, null!, requestParams);
+
+                Assert.AreEqual(12.7m, structure.Parameters[(string)structure.ProcedureParameters[parameterName]].Value);
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = originalCulture;
+            }
+        }
+
+        private static Mock<ISqlMetadataProvider> CreateProcedureWithDefault(
+            string entityName, string parameterName, Type systemType, string configuredDefault)
+        {
+            (_, Mock<ISqlMetadataProvider> metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: false);
+            DatabaseStoredProcedure procedure = (DatabaseStoredProcedure)metadata.Object.EntityToDatabaseObject[entityName];
+            metadata.Setup(x => x.GetStoredProcedureDefinition(entityName)).Returns(procedure.StoredProcedureDefinition);
+            procedure.StoredProcedureDefinition.Parameters[parameterName] = new ParameterDefinition
+            {
+                SystemType = systemType,
+                HasConfigDefault = true,
+                ConfigDefaultValue = configuredDefault
+            };
+
+            return metadata;
         }
 
         [TestMethod]

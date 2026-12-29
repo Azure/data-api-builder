@@ -138,17 +138,17 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
-        /// A key value that contains a path separator or a space must stay one URL segment.
+        /// A key value that contains a query delimiter, a fragment delimiter, or a space must stay one URL segment.
         /// </summary>
         [TestMethod]
         public void ConstructPrimaryKeyRoute_ValueWithReservedCharacters_IsPercentEncoded()
         {
             FindRequestContext context = new(ENTITY_NAME, BuildTableDbo(), isList: false);
-            Dictionary<string, object?> row = new() { ["id"] = "a/b c" };
+            Dictionary<string, object?> row = new() { ["id"] = "a?b #c" };
 
             string route = SqlResponseHelpers.ConstructPrimaryKeyRoute(context, row, BuildProvider().Object);
 
-            Assert.AreEqual("id/a%2Fb%20c", route);
+            Assert.AreEqual("id/a%3Fb%20%23c", route);
         }
 
         #endregion
@@ -221,7 +221,33 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         [TestMethod]
-        public void ConstructCreatedResultResponse_UpsertNoRoute_EmptyLocation()
+        [DataRow("id", "a/b c")]
+        [DataRow("group/id", "a")]
+        public void ConstructCreatedResultResponse_InsertWithSlashInKey_OmitsLocation(string exposedName, string keyValue)
+        {
+            FindRequestContext context = new(ENTITY_NAME, BuildTableDbo(), isList: false);
+            Dictionary<string, object?> row = new() { [exposedName] = keyValue };
+            string route = SqlResponseHelpers.ConstructPrimaryKeyRoute(context, row, BuildProvider(exposedName).Object);
+
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Scheme = "https";
+            httpContext.Request.Host = new HostString("localhost");
+            httpContext.Request.Path = "/api/Book";
+
+            CreatedResult result = SqlResponseHelpers.ConstructCreatedResultResponse(
+                row, jsonDocument: null, primaryKeyRoute: route,
+                isReadPermissionConfiguredForRole: true, isDatabasePolicyDefinedForReadAction: false,
+                operationType: EntityActionOperation.Insert, baseRoute: string.Empty, httpContext: httpContext);
+
+            result.OnFormatting(new ActionContext { HttpContext = httpContext });
+
+            Assert.IsFalse(httpContext.Response.Headers.ContainsKey("Location"));
+            Assert.AreEqual(StatusCodes.Status201Created, httpContext.Response.StatusCode);
+            Assert.AreEqual(1, GetValueArrayLength(result.Value));
+        }
+
+        [TestMethod]
+        public void ConstructCreatedResultResponse_UpsertNoRoute_OmitsLocation()
         {
             DefaultHttpContext httpContext = new();
 
@@ -235,7 +261,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 baseRoute: string.Empty,
                 httpContext: httpContext);
 
-            Assert.AreEqual(string.Empty, result.Location);
+            Assert.IsNull(result.Location);
             Assert.AreEqual(1, GetValueArrayLength(result.Value));
         }
 

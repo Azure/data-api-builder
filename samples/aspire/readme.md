@@ -21,7 +21,6 @@ To run this sample, install the prerequisites, then execute the following comman
 
 If you prefer to run DAB manually or don't have the Aspire CLI installed, see:
 - **[RUNNING_DAB_MANUALLY.md](RUNNING_DAB_MANUALLY.md)** - Step-by-step guide for running DAB directly with Docker SQL Server
-- **[DEMONSTRATION_SUMMARY.md](DEMONSTRATION_SUMMARY.md)** - Complete demonstration results with MCP test examples
 
 ## Resources
 

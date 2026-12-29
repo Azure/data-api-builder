@@ -468,7 +468,8 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                     )
                     """
                 ],
-                customEntities: [[GENERATED_COLUMN_ENTITY, GENERATED_COLUMN_TABLE]]);
+                customEntities: [[GENERATED_COLUMN_ENTITY, GENERATED_COLUMN_TABLE]],
+                configureRuntime: ConfigureKeyOnlyPut);
         }
 
         /// <summary>

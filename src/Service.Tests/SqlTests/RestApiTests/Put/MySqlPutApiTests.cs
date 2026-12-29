@@ -16,6 +16,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
     {
         private const string GENERATED_COLUMN_ENTITY = "GeneratedColumnUpsert";
         private const string GENERATED_COLUMN_TABLE = "generated_column_upsert";
+        private const string GENERATED_COLUMN_KEY_ONLY_ROLE = "generated_column_key_only";
 
         protected static Dictionary<string, string> _queryMap = new()
         {
@@ -463,13 +464,40 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                     $"""
                     CREATE TABLE {GENERATED_COLUMN_TABLE} (
                         id INT NOT NULL PRIMARY KEY,
-                        amount INT NOT NULL,
+                        amount INT NOT NULL DEFAULT 3,
                         doubled_amount INT GENERATED ALWAYS AS (amount * 2) STORED NOT NULL
                     )
+                    """,
+                    $"INSERT INTO {GENERATED_COLUMN_TABLE} (id) VALUES (2)",
+                    $"""
+                    CREATE TRIGGER reject_generated_column_update
+                    BEFORE UPDATE ON {GENERATED_COLUMN_TABLE} FOR EACH ROW
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Unexpected UPDATE on the key-only PUT fixture'
                     """
                 ],
                 customEntities: [[GENERATED_COLUMN_ENTITY, GENERATED_COLUMN_TABLE]],
-                configureRuntime: ConfigureKeyOnlyPut);
+                configureRuntime: ConfigureGeneratedColumnKeyOnlyPut);
+        }
+
+        private static RuntimeConfig ConfigureGeneratedColumnKeyOnlyPut(RuntimeConfig config)
+        {
+            config = ConfigureKeyOnlyPut(config);
+            Dictionary<string, Entity> entities = new(config.Entities.Entities);
+            Entity entity = entities[GENERATED_COLUMN_ENTITY];
+            entities[GENERATED_COLUMN_ENTITY] = entity with
+            {
+                Permissions =
+                [
+                    .. entity.Permissions,
+                    new EntityPermission(GENERATED_COLUMN_KEY_ONLY_ROLE,
+                    [
+                        new(EntityActionOperation.Create, null, null),
+                        new(EntityActionOperation.Read, null, null),
+                        new(EntityActionOperation.Update, new EntityActionFields(Exclude: ["amount", "doubled_amount"]), null)
+                    ])
+                ]
+            };
+            return config with { Entities = new RuntimeEntities(entities) };
         }
 
         /// <summary>
@@ -584,6 +612,25 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 requestBody: """{"amount":3}""",
                 expectedStatusCode: HttpStatusCode.Created,
                 expectedLocationHeader: string.Empty);
+        }
+
+        [TestMethod]
+        public async Task PutOne_KeyOnly_ExistingRowDoesNotFireUpdateTrigger()
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "id/2",
+                queryString: null,
+                entityNameOrPath: GENERATED_COLUMN_ENTITY,
+                sqlQuery: $"""
+                    SELECT JSON_OBJECT('id', id, 'amount', amount, 'doubled_amount', doubled_amount) AS data
+                    FROM {GENERATED_COLUMN_TABLE}
+                    WHERE id = 2 AND amount = 3
+                    """,
+                operationType: EntityActionOperation.Upsert,
+                requestBody: "{}",
+                expectedStatusCode: HttpStatusCode.OK,
+                clientRoleHeader: GENERATED_COLUMN_KEY_ONLY_ROLE,
+                verifyHttpStatusCode: true);
         }
     }
 }

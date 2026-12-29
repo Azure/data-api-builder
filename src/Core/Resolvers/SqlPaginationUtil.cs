@@ -6,15 +6,20 @@ using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Azure.DataApiBuilder.Auth;
+using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Parsers;
 using Azure.DataApiBuilder.Core.Services;
+using Azure.DataApiBuilder.Product;
 using Azure.DataApiBuilder.Service.Exceptions;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Logging;
 using QueryBuilder = Azure.DataApiBuilder.Service.GraphQLBuilder.Queries.QueryBuilder;
 
 namespace Azure.DataApiBuilder.Core.Resolvers
@@ -24,6 +29,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
     /// </summary>
     public static class SqlPaginationUtil
     {
+        /// <summary>
+        /// Maximum number of characters of a client-supplied request value written to a log entry.
+        /// </summary>
+        private const int MAX_LOGGED_REQUEST_VALUE_LENGTH = 256;
+
         /// <summary>
         /// Receives the result of a query as a JsonElement and parses:
         /// <list type="bullet">
@@ -155,15 +165,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 {
                     JsonElement lastElemInRoot = rootEnumerated.ElementAtOrDefault(returnedElementCount - 1);
                     connection.Add(QueryBuilder.PAGINATION_TOKEN_FIELD_NAME,
-                        MakeCursorFromJsonElement(
-                            lastElemInRoot,
-                            paginationMetadata.Structure!.PrimaryKey(),
-                            paginationMetadata.Structure!.OrderByColumns,
-                            paginationMetadata.Structure!.EntityName,
-                            paginationMetadata.Structure!.DatabaseObject.SchemaName,
-                            paginationMetadata.Structure!.DatabaseObject.Name,
-                            paginationMetadata.Structure!.MetadataProvider,
-                            paginationMetadata.RequestedGroupBy));
+                        paginationMetadata.Structure!.CreatePaginationCursor(lastElemInRoot, paginationMetadata.RequestedGroupBy));
                 }
             }
 
@@ -203,19 +205,36 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         /// <summary>
         /// Extracts the columns from the JsonElement needed for pagination, represents them as a string in json format and base64 encodes.
-        /// The JSON is encoded in base64 for opaqueness. The cursor should function as a token that the user copies and pastes
-        /// without needing to understand how it works.
+        /// Base64 encoding does not provide confidentiality, so every cursor field must be readable by the caller.
         /// </summary>
         public static string MakeCursorFromJsonElement(
             JsonElement element,
             List<string> primaryKey,
             List<OrderByColumn>? orderByColumns,
+            IAuthorizationResolver authorizationResolver,
+            string roleName,
             string entityName = "",
             string schemaName = "",
             string tableName = "",
             ISqlMetadataProvider? sqlMetadataProvider = null,
             bool isGroupByQuery = false)
         {
+            IEnumerable<string> cursorColumns = orderByColumns?.Select(column => column.ColumnName) ?? Enumerable.Empty<string>();
+            if (!isGroupByQuery)
+            {
+                cursorColumns = cursorColumns.Concat(primaryKey);
+            }
+
+            IEnumerable<string> exposedCursorColumns = cursorColumns.Distinct()
+                .Select(column => GetExposedColumnName(entityName, column, sqlMetadataProvider));
+            if (!authorizationResolver.AreColumnsAllowedForOperation(entityName, roleName, EntityActionOperation.Read, exposedCursorColumns))
+            {
+                throw new DataApiBuilderException(
+                    message: DataApiBuilderException.PAGINATION_FIELD_AUTHZ_FAILURE,
+                    statusCode: HttpStatusCode.Forbidden,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+            }
+
             List<NextLinkField> cursorJson = new();
             JsonSerializerOptions options = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
             // Hash set is used here to maintain linear runtime
@@ -764,7 +783,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             if (isExplicit && !isValid)
             {
                 // Log a warning and ignore the invalid value, fallback to request's scheme
-                Console.WriteLine($"Warning: Invalid scheme '{rawScheme}' in X-Forwarded-Proto header. Falling back to request scheme: '{req.Scheme}'.");
+                // This static helper has no injected ILogger, so the shared bootstrap logger is used.
+                BootstrapLogger.Instance.LogWarning($"Invalid scheme '{SanitizeForLog(rawScheme)}' in X-Forwarded-Proto header. Falling back to request scheme: '{SanitizeForLog(req.Scheme)}'.");
                 return req.Scheme;
             }
 
@@ -788,11 +808,25 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             if (isExplicit && !isValid)
             {
                 // Log a warning and ignore the invalid value, fallback to request's host
-                Console.WriteLine($"Warning: Invalid host '{rawHost}' in X-Forwarded-Host header. Falling back to request host: '{req.Host}'.");
+                // This static helper has no injected ILogger, so the shared bootstrap logger is used.
+                BootstrapLogger.Instance.LogWarning($"Invalid host '{SanitizeForLog(rawHost)}' in X-Forwarded-Host header. Falling back to request host: '{SanitizeForLog(req.Host.ToString())}'.");
                 return req.Host.ToString();
             }
 
             return isValid ? trimmed! : req.Host.ToString();
+        }
+
+        /// <summary>
+        /// Makes a client-supplied request value safe to log: control characters (including CR and LF)
+        /// are escaped as \uXXXX so the value can't forge entries or emit terminal escape sequences,
+        /// and a longer result is cut to <see cref="MAX_LOGGED_REQUEST_VALUE_LENGTH"/> characters plus "...".
+        /// </summary>
+        private static string SanitizeForLog(string? value)
+        {
+            string escaped = Regex.Replace(value ?? string.Empty, @"\p{Cc}", match => $"\\u{(int)match.Value[0]:X4}");
+            return escaped.Length > MAX_LOGGED_REQUEST_VALUE_LENGTH
+                ? escaped[..MAX_LOGGED_REQUEST_VALUE_LENGTH] + "..."
+                : escaped;
         }
 
         /// <summary>

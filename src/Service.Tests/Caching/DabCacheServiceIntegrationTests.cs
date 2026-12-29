@@ -711,7 +711,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Caching
                 mockQueryFactory.Object,
                 mockLogger.Object,
                 dataSourceName,
-                isValidateOnly);
+                isValidateOnly,
+                null);
             mockSqlMetadataProvider
                 .Setup(s => s.EntityToDatabaseObject)
                 .Returns(entityToDatabaseObject);
@@ -787,7 +788,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Caching
                 .Setup(c => c.Entities)
                 .Returns(entities);
             mockRuntimeConfig
-                .Setup(c => c.CanUseCache())
+                .Setup(c => c.CanUseCache(It.IsAny<string>()))
                 .Returns(true);
             mockRuntimeConfig
                 .Setup(c => c.GetEntityCacheEntryTtl(It.IsAny<string>()))

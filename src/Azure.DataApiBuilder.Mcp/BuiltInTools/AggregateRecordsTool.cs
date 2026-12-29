@@ -61,7 +61,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 + "orderby, having, first, and after apply only when groupby is present. "
                 + "orderby controls the sort direction of groups based on the aggregation result value. Allowed values are 'asc' and 'desc'; if omitted, 'desc' is used. It cannot sort by entity fields. "
                 + "having filters groups based on the aggregated value produced by the function. Supported operators: eq, neq, gt, gte, lt, lte, in. "
-                + "When groupby and first are used together, the response includes items, endCursor, and hasNextPage. "
+                + "Grouped results are always paginated: the response includes items, endCursor, and hasNextPage. "
+                + "first sets the page size; when omitted, the configured default page size is used, and first cannot exceed the configured max page size. "
                 + "To retrieve the next page, pass the returned endCursor value as the after parameter in a subsequent call with the same inputs. "
                 + "Aggregated values are aliased as {function}_{field} (example: avg_unitPrice). "
                 + "count(*) is the sole exception to this pattern and returns the alias 'count', not count_*. "
@@ -124,7 +125,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                         },
                         ""first"": {
                             ""type"": ""integer"",
-                            ""description"": ""Max grouped results to return. Requires groupby. Enables cursor pagination with endCursor and hasNextPage."",
+                            ""description"": ""Max grouped results to return per page. Requires groupby. Defaults to the configured default page size and cannot exceed the max page size. Check hasNextPage and pass endCursor as after to get the next page."",
                             ""minimum"": 1
                         },
                         ""after"": {
@@ -490,6 +491,18 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 return dependencyError;
             }
 
+            // Grouped results are always paginated (#3981). Without this, a grouped query
+            // without 'first' was capped at default-page-size + 1 rows by the query structure's
+            // lookahead limit, returned the lookahead row, and gave no sign that groups were missing.
+            if (groupby.Count > 0)
+            {
+                CallToolResult? pageSizeError = ResolveGroupedPageSize(ref first, runtimeConfig, toolName, logger);
+                if (pageSizeError != null)
+                {
+                    return pageSizeError;
+                }
+            }
+
             // Validate orderby value only when groupby is present (orderby is ignored otherwise)
             if (userProvidedOrderby)
             {
@@ -576,6 +589,32 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     "The 'after' parameter requires 'first' to be specified. Provide 'first' to enable pagination.", logger);
             }
 
+            return null;
+        }
+
+        /// <summary>
+        /// Resolves the page size for grouped aggregation the same way read_records does:
+        /// an omitted 'first' uses the configured default page size, and a 'first' above
+        /// the configured max page size is rejected.
+        /// </summary>
+        internal static CallToolResult? ResolveGroupedPageSize(
+            ref int? first,
+            RuntimeConfig runtimeConfig,
+            string toolName,
+            ILogger? logger)
+        {
+            uint maxPageSize = runtimeConfig.MaxPageSize();
+            uint defaultPageSize = runtimeConfig.DefaultPageSize();
+
+            if (first.HasValue && (uint)first.Value > maxPageSize)
+            {
+                return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
+                    $"Argument 'first' must not exceed the max page size of {maxPageSize}. Got: {first}. "
+                    + $"Omit 'first' to use the default page size of {defaultPageSize}, then pass the returned endCursor as 'after' to get the next page.",
+                    logger);
+            }
+
+            first ??= (int)Math.Min(defaultPageSize, int.MaxValue);
             return null;
         }
 
@@ -964,7 +1003,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                 // With pagination: SQL Server requires ORDER BY for OFFSET/FETCH and
                 // does not allow both TOP and OFFSET/FETCH. Remove TOP and add ORDER BY + OFFSET/FETCH.
                 int offset = DecodeCursorOffset(args.After);
-                int fetchCount = args.First.Value + 1;
+                // Fetch one extra row to detect a next page; avoid overflow when max-page-size is unlimited.
+                int fetchCount = args.First.Value == int.MaxValue ? int.MaxValue : args.First.Value + 1;
                 string offsetParam = BaseQueryStructure.GetEncodedParamName(structure.Counter.Next());
                 structure.Parameters.Add(offsetParam, new DbConnectionParam(offset));
                 string limitParam = BaseQueryStructure.GetEncodedParamName(structure.Counter.Next());

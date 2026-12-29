@@ -1,4 +1,6 @@
+using Azure.DataApiBuilder.Product;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 var builder = DistributedApplication.CreateBuilder(args);
 
@@ -15,7 +17,7 @@ switch (aspireDB)
 
         if (string.IsNullOrEmpty(databaseConnectionString))
         {
-            Console.WriteLine("No connection string provided, starting a local SQL Server container.");
+            BootstrapLogger.Instance.LogInformation("No connection string provided, starting a local SQL Server container.");
 
             sqlDbContainer = builder.AddSqlServer("sqlserver")
                 .WithDataVolume()
@@ -25,7 +27,7 @@ switch (aspireDB)
         }
 
         var mssqlService = builder.AddProject<Projects.Azure_DataApiBuilder_Service>("mssql-service", "Development")
-            .WithArgs("-f", "net8.0")
+            .WithArgs("-f", "net10.0")
             .WithEndpoint(endpointName: "https", (e) => e.Port = 1234)
             .WithEndpoint(endpointName: "http", (e) => e.Port = 2345)
             .WithEnvironment("db-type", "mssql")
@@ -39,11 +41,11 @@ switch (aspireDB)
 
         if (sqlDbContainer is null)
         {
-            mssqlService.WithEnvironment("ConnectionStrings__Database", databaseConnectionString);
+            mssqlService.WithEnvironment("DAB_CONNSTRING", databaseConnectionString);
         }
         else
         {
-            mssqlService.WithEnvironment("ConnectionStrings__Database", sqlDbContainer)
+            mssqlService.WithEnvironment("DAB_CONNSTRING", sqlDbContainer)
                 .WaitFor(sqlDbContainer);
         }
 
@@ -53,11 +55,13 @@ switch (aspireDB)
 
         IResourceBuilder<PostgresDatabaseResource>? postgresDB = null;
 
-        if (!string.IsNullOrEmpty(databaseConnectionString))
+        if (string.IsNullOrEmpty(databaseConnectionString))
         {
-            Console.WriteLine("No connection string provided, starting a local PostgreSQL container.");
+            BootstrapLogger.Instance.LogInformation("No connection string provided, starting a local PostgreSQL container.");
 
             postgresDB = builder.AddPostgres("postgres")
+                // Keep the existing database major version when upgrading the Aspire hosting packages.
+                .WithImageTag("17")
                 .WithPgAdmin()
                 .WithLifetime(ContainerLifetime.Persistent)
                 .AddDatabase("pgDb", "postgres")
@@ -65,7 +69,7 @@ switch (aspireDB)
         }
 
         var pgService = builder.AddProject<Projects.Azure_DataApiBuilder_Service>("pg-service", "Development")
-            .WithArgs("-f", "net8.0")
+            .WithArgs("-f", "net10.0")
             .WithEndpoint(endpointName: "https", (e) => e.Port = 1234)
             .WithEndpoint(endpointName: "http", (e) => e.Port = 2345)
             .WithEnvironment("db-type", "postgresql")
@@ -79,11 +83,11 @@ switch (aspireDB)
 
         if (postgresDB is null)
         {
-            pgService.WithEnvironment("ConnectionStrings__Database", databaseConnectionString);
+            pgService.WithEnvironment("DAB_CONNSTRING", databaseConnectionString);
         }
         else
         {
-            pgService.WithEnvironment("ConnectionStrings__Database", postgresDB)
+            pgService.WithEnvironment("DAB_CONNSTRING", postgresDB)
                 .WaitFor(postgresDB);
         }
 

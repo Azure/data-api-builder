@@ -13,7 +13,9 @@ using System.Text.Json;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.Converters;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
+using Azure.DataApiBuilder.Config.NamingPolicies;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Config.ObjectModel.Embeddings;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
@@ -34,8 +36,14 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     /// the tests focus on the permissions portion of the entities property within the RuntimeConfig object.
     /// </summary>
     [TestClass]
+    [DoNotParallelize]
     public class ConfigValidationUnitTests
     {
+        private const string OBO_MISSING_CREDENTIALS_ERROR_MESSAGE =
+            "User-delegated authentication requires DAB_OBO_CLIENT_ID, DAB_OBO_TENANT_ID, and exactly one of DAB_OBO_CLIENT_SECRET or DAB_OBO_MANAGED_IDENTITY_CLIENT_ID.";
+        private const string OBO_CREDENTIAL_CONFLICT_ERROR_MESSAGE =
+            "Configure exactly one OBO credential method. DAB_OBO_CLIENT_SECRET and DAB_OBO_MANAGED_IDENTITY_CLIENT_ID cannot both be set.";
+
         /// <summary>
         /// Test method to validate that an appropriate exception is thrown when database policy tries to reference a field
         /// which is not accessible.
@@ -179,12 +187,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
         /// <summary>
         /// Test that permission configuration validation fails when a database policy
-        /// is defined for the Create operation for mysql/postgresql and passes for mssql.
+        /// is defined for the Create operation for mysql and passes for mssql/postgresql.
         /// </summary>
         /// <param name="dbPolicy">Database policy.</param>
         /// <param name="errorExpected">Whether an error is expected.</param>
         [DataTestMethod]
-        [DataRow(DatabaseType.PostgreSQL, "1 eq @item.col1", true, DisplayName = "Database Policy defined for Create fails for PostgreSQL")]
+        [DataRow(DatabaseType.PostgreSQL, "1 eq @item.col1", false, DisplayName = "Database Policy defined for Create passes for PostgreSQL")]
         [DataRow(DatabaseType.PostgreSQL, null, false, DisplayName = "Database Policy set as null for Create passes on PostgreSQL.")]
         [DataRow(DatabaseType.PostgreSQL, "", false, DisplayName = "Database Policy left empty for Create passes for PostgreSQL.")]
         [DataRow(DatabaseType.PostgreSQL, " ", false, DisplayName = "Database Policy only whitespace for Create passes for PostgreSQL.")]
@@ -218,6 +226,32 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
                 Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
             }
+        }
+
+        [DataTestMethod]
+        [DataRow(EntitySourceType.Table, "@item.col1 eq 1")]
+        [DataRow(EntitySourceType.View, "@item.col1 eq 1")]
+        [DataRow(EntitySourceType.Table, null)]
+        [DataRow(EntitySourceType.View, null)]
+        public void ValidateMySqlWildcardPermission(EntitySourceType sourceType, string databasePolicy)
+        {
+            RuntimeConfig config = AuthorizationHelpers.InitRuntimeConfig(
+                entitySource: new EntitySource(AuthorizationHelpers.TEST_ENTITY, sourceType, null, null),
+                operation: EntityActionOperation.All,
+                databasePolicy: databasePolicy,
+                dbType: DatabaseType.MySQL);
+            RuntimeConfigValidator validator = InitializeRuntimeConfigValidator();
+
+            if (databasePolicy is null)
+            {
+                validator.ValidatePermissionsInConfig(config);
+                return;
+            }
+
+            DataApiBuilderException error = Assert.ThrowsException<DataApiBuilderException>(
+                () => validator.ValidatePermissionsInConfig(config));
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, error.SubStatusCode);
+            StringAssert.Contains(error.Message, "The Create action");
         }
 
         /// <summary>
@@ -438,6 +472,115 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
+        /// Test method to verify that many-to-many relationships work correctly when the linking object
+        /// is in a custom schema (not dbo). This test validates that schema names are correctly compared
+        /// using case-insensitive comparison, which is important for SQL Server where schema names are
+        /// case-insensitive.
+        /// </summary>
+        [DataRow("mySchema.TEST_SOURCE_LINK", "mySchema", "TEST_SOURCE_LINK", DisplayName = "Linking object with custom schema")]
+        [DataRow("MYSCHEMA.TEST_SOURCE_LINK", "MYSCHEMA", "TEST_SOURCE_LINK", DisplayName = "Linking object with uppercase custom schema")]
+        [DataRow("myschema.test_source_link", "myschema", "test_source_link", DisplayName = "Linking object with lowercase schema and table")]
+        [DataTestMethod]
+        public void TestRelationshipWithLinkingObjectInCustomSchema(
+            string linkingObject,
+            string expectedSchema,
+            string expectedTable
+        )
+        {
+            // Creating an EntityMap with two sample entities
+            Dictionary<string, Entity> entityMap = GetSampleEntityMap(
+                sourceEntity: "SampleEntity1",
+                targetEntity: "SampleEntity2",
+                sourceFields: new string[] { "sourceField" },
+                targetFields: new string[] { "targetField" },
+                linkingObject: linkingObject,
+                linkingSourceFields: new string[] { "linkingSourceField" },
+                linkingTargetFields: new string[] { "linkingTargetField" }
+            );
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, ConnectionString: "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null)
+                ),
+                Entities: new(entityMap)
+            );
+
+            // Mocking EntityToDatabaseObject - entities are in the custom schema as well
+            MockFileSystem fileSystem = new();
+            FileSystemRuntimeConfigLoader loader = new(fileSystem);
+            RuntimeConfigProvider provider = new(loader) { IsLateConfigured = true };
+            RuntimeConfigValidator configValidator = new(provider, fileSystem, new Mock<ILogger<RuntimeConfigValidator>>().Object);
+            Mock<ISqlMetadataProvider> _sqlMetadataProvider = new();
+
+            Dictionary<string, DatabaseObject> mockDictionaryForEntityDatabaseObject = new()
+            {
+                {
+                    "SampleEntity1",
+                    new DatabaseTable(expectedSchema, "TEST_SOURCE1")
+                },
+                {
+                    "SampleEntity2",
+                    new DatabaseTable(expectedSchema, "TEST_SOURCE2")
+                }
+            };
+
+            _sqlMetadataProvider.Setup(x => x.EntityToDatabaseObject).Returns(mockDictionaryForEntityDatabaseObject);
+
+            // To mock the schema name and dbObjectName for linkingObject
+            _sqlMetadataProvider.Setup(x =>
+                x.ParseSchemaAndDbTableName(linkingObject)).Returns((expectedSchema, expectedTable));
+
+            string discard;
+            _sqlMetadataProvider.Setup(x => x.TryGetExposedColumnName(It.IsAny<string>(), It.IsAny<string>(), out discard)).Returns(true);
+
+            Mock<IMetadataProviderFactory> _metadataProviderFactory = new();
+            _metadataProviderFactory.Setup(x => x.GetMetadataProvider(It.IsAny<string>())).Returns(_sqlMetadataProvider.Object);
+
+            // Mock ForeignKeyPair to be defined in DB with the custom schema
+            // The schema comparison should be case-insensitive
+            // Use concrete DatabaseTable instances with differing casing so that
+            // Moq relies on DatabaseTable.Equals for argument matching.
+            // Linking table uses lowercase to ensure case-insensitive comparison is working.
+            DatabaseTable expectedLinkingTable = new(expectedSchema.ToLowerInvariant(), expectedTable.ToLowerInvariant());
+            DatabaseTable expectedSource1Table = new(expectedSchema.ToUpperInvariant(), "TEST_SOURCE1");
+            DatabaseTable expectedSource2Table = new(expectedSchema.ToUpperInvariant(), "TEST_SOURCE2");
+
+            _sqlMetadataProvider.Setup(x =>
+                x.VerifyForeignKeyExistsInDB(
+                    expectedLinkingTable,
+                    expectedSource1Table
+                )).Returns(true);
+
+            _sqlMetadataProvider.Setup(x =>
+                x.VerifyForeignKeyExistsInDB(
+                    expectedLinkingTable,
+                    expectedSource2Table
+                )).Returns(true);
+
+            // Validation should pass with custom schema
+            configValidator.ValidateRelationships(runtimeConfig, _metadataProviderFactory.Object);
+
+            // Verify that VerifyForeignKeyExistsInDB is never called with 'dbo' schema,
+            // guarding against the original dbo-fallback regression.
+            _sqlMetadataProvider.Verify(x =>
+                x.VerifyForeignKeyExistsInDB(
+                    It.Is<DatabaseTable>(t => string.Equals(t.SchemaName, "dbo", StringComparison.OrdinalIgnoreCase)),
+                    It.IsAny<DatabaseTable>()
+                ), Times.Never);
+
+            _sqlMetadataProvider.Verify(x =>
+                x.VerifyForeignKeyExistsInDB(
+                    It.IsAny<DatabaseTable>(),
+                    It.Is<DatabaseTable>(t => string.Equals(t.SchemaName, "dbo", StringComparison.OrdinalIgnoreCase))
+                ), Times.Never);
+        }
+
+        /// <summary>
         /// Test method to check that an exception is thrown when the relationship is one-many
         /// or many-one (determined by the linking object being null), while both SourceFields
         /// and TargetFields are null in the config, and the foreignKey pair between source and target
@@ -519,6 +662,95 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             // No Exception is thrown as foreignKey Pair was found in the DB between
             // source and target entity.
             configValidator.ValidateRelationships(runtimeConfig, _metadataProviderFactory.Object);
+        }
+
+        /// <summary>
+        /// Verifies relationship validation can log explicit columns, infer either foreign-key direction, or fall back to database verification for direct and linking relationships.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(false, "explicit", DisplayName = "Direct relationship uses explicitly configured columns")]
+        [DataRow(false, "forward", DisplayName = "Direct relationship infers a forward foreign key")]
+        [DataRow(false, "reverse", DisplayName = "Direct relationship infers a reverse foreign key")]
+        [DataRow(false, "none", DisplayName = "Direct relationship falls back when no foreign key metadata exists")]
+        [DataRow(true, "explicit", DisplayName = "Linking relationship uses explicitly configured columns")]
+        [DataRow(true, "forward", DisplayName = "Linking relationship infers both forward foreign keys")]
+        [DataRow(true, "none", DisplayName = "Linking relationship falls back when no foreign key metadata exists")]
+        public void ValidateRelationships_LoggingResolvesConfiguredAndInferredColumns(bool useLinkingObject, string resolution)
+        {
+            string[] sourceFields = resolution == "explicit" ? new[] { "source_id" } : null;
+            string[] targetFields = resolution == "explicit" ? new[] { "target_id" } : null;
+            string[] linkingSourceFields = useLinkingObject && resolution == "explicit" ? new[] { "link_source_id" } : null;
+            string[] linkingTargetFields = useLinkingObject && resolution == "explicit" ? new[] { "link_target_id" } : null;
+            string linkingObjectName = useLinkingObject ? "dbo.LINKING_TABLE" : null;
+            EntityRelationship relationship = new(
+                Cardinality: Cardinality.One,
+                TargetEntity: "Target",
+                SourceFields: sourceFields,
+                TargetFields: targetFields,
+                LinkingObject: linkingObjectName,
+                LinkingSourceFields: linkingSourceFields,
+                LinkingTargetFields: linkingTargetFields);
+            Dictionary<string, Entity> entities = new()
+            {
+                ["Source"] = GetSampleEntityUsingSourceAndRelationshipMap(
+                    "SOURCE_TABLE",
+                    new Dictionary<string, EntityRelationship> { ["relationship"] = relationship },
+                    new EntityGraphQLOptions("Source", "Sources", true)),
+                ["Target"] = GetSampleEntityUsingSourceAndRelationshipMap(
+                    "TARGET_TABLE",
+                    relationshipMap: null,
+                    new EntityGraphQLOptions("Target", "Targets", true))
+            };
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType.MSSQL, string.Empty),
+                Runtime: new RuntimeOptions(new(), new(), new(), new(null, null)),
+                Entities: new RuntimeEntities(entities));
+
+            DatabaseTable sourceTable = new("dbo", "SOURCE_TABLE");
+            DatabaseTable targetTable = new("dbo", "TARGET_TABLE");
+            DatabaseTable linkingTable = new("dbo", "LINKING_TABLE");
+            RelationShipPair sourceTarget = new(sourceTable, targetTable);
+            RelationShipPair targetSource = new(targetTable, sourceTable);
+            RelationShipPair linkingSource = new(linkingTable, sourceTable);
+            RelationShipPair linkingTarget = new(linkingTable, targetTable);
+            Dictionary<RelationShipPair, ForeignKeyDefinition> foreignKeys = new();
+            if (resolution == "forward")
+            {
+                if (useLinkingObject)
+                {
+                    foreignKeys[linkingSource] = CreateForeignKey(linkingSource);
+                    foreignKeys[linkingTarget] = CreateForeignKey(linkingTarget);
+                }
+                else
+                {
+                    foreignKeys[sourceTarget] = CreateForeignKey(sourceTarget);
+                }
+            }
+            else if (resolution == "reverse")
+            {
+                foreignKeys[targetSource] = CreateForeignKey(targetSource);
+            }
+
+            Mock<ISqlMetadataProvider> metadataProvider = new();
+            metadataProvider.SetupGet(x => x.EntityToDatabaseObject).Returns(new Dictionary<string, DatabaseObject>
+            {
+                ["Source"] = sourceTable,
+                ["Target"] = targetTable
+            });
+            metadataProvider.SetupGet(x => x.PairToFkDefinition).Returns(foreignKeys);
+            metadataProvider.Setup(x => x.ParseSchemaAndDbTableName(linkingObjectName)).Returns(("dbo", "LINKING_TABLE"));
+            metadataProvider.Setup(x => x.VerifyForeignKeyExistsInDB(It.IsAny<DatabaseTable>(), It.IsAny<DatabaseTable>())).Returns(true);
+            string exposedField = string.Empty;
+            metadataProvider.Setup(x => x.TryGetExposedColumnName(It.IsAny<string>(), It.IsAny<string>(), out exposedField)).Returns(true);
+            Mock<IMetadataProviderFactory> metadataProviderFactory = new();
+            metadataProviderFactory.Setup(x => x.GetMetadataProvider(It.IsAny<string>())).Returns(metadataProvider.Object);
+
+            MockFileSystem fileSystem = new();
+            RuntimeConfigProvider provider = new(new FileSystemRuntimeConfigLoader(fileSystem));
+            RuntimeConfigValidator validator = new(provider, fileSystem, Mock.Of<ILogger<RuntimeConfigValidator>>());
+
+            validator.ValidateRelationships(runtimeConfig, metadataProviderFactory.Object);
         }
 
         /// <summary>
@@ -1149,7 +1381,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 { "book", book },
                 { "Book", bookWithUpperCase }
             };
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "Book", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "Book", databaseType, "book");
         }
 
         /// <summary>
@@ -1192,7 +1424,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 { "executeBook", bookTable },
                 { "Book_by_pk", bookByPkStoredProcedure }
             };
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "executeBook", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "executeBook", databaseType, "Book_by_pk");
         }
 
         /// <summary>
@@ -1236,7 +1468,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 { "ExecuteBooks", bookTable },
                 { "AddBook", addBookStoredProcedure }
             };
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "ExecuteBooks", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "ExecuteBooks", databaseType, "AddBook");
         }
 
         /// <summary>
@@ -1274,7 +1506,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 { "book", book },
                 { "book_alt", book_alt }
             };
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType, "book");
         }
 
         /// <summary>
@@ -1317,7 +1549,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 { "book", book },
                 { "book_alt", book_alt }
             };
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType, "book");
         }
 
         /// <summary>
@@ -1355,7 +1587,45 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             entityCollection.Add("book_alt", book_alt);
             entityCollection.Add("book", book);
-            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType);
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(entityCollection, "book_alt", databaseType, "book");
+        }
+
+        /// <summary>
+        /// Validates that a detailed error is thrown when autoentities includes objects whose names
+        /// differ only by singular/plural form (e.g. dbo.Category and dbo.Categories), causing
+        /// DAB to generate conflicting GraphQL type and operation names.
+        ///
+        /// "dbo_Category" entity → singular: Category, plural: Categories
+        /// "dbo_Categories" entity → singular: Category, plural: Categories (after pluralization)
+        ///
+        /// Both entities generate the same pk query, list query, and mutation names.
+        /// </summary>
+        [TestMethod]
+        [DataRow(DatabaseType.MSSQL)] // Relational Database
+        [DataRow(DatabaseType.CosmosDB_NoSQL)] // Non Relational Database
+        public void ValidateAutoEntitiesWithSingularPluralNameCollisionGenerateDuplicateQueries(DatabaseType databaseType)
+        {
+            // Entity Name: dbo_Category
+            // Singular: Category (from entity name processed by autoentities)
+            // Plural: Categories (pluralized from singular)
+            Entity categoryEntity = GraphQLTestHelpers.GenerateEntityWithSingularPlural("Category", "Categories");
+
+            // Entity Name: dbo_Categories
+            // Singular: Category (after singularization by autoentities)
+            // Plural: Categories
+            Entity categoriesEntity = GraphQLTestHelpers.GenerateEntityWithSingularPlural("Category", "Categories");
+
+            SortedDictionary<string, Entity> entityCollection = new()
+            {
+                { "dbo_Categories", categoriesEntity },
+                { "dbo_Category", categoryEntity }
+            };
+
+            ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(
+                entityCollection,
+                "dbo_Category",
+                databaseType,
+                conflictingEntityName: "dbo_Categories");
         }
 
         /// <summary>
@@ -1502,124 +1772,24 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         /// queries with the same name.
         /// </summary>
         /// <param name="entityCollection">Entity definitions</param>
-        /// <param name="entityName">Entity name to construct the expected exception message</param>
-        private static void ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(SortedDictionary<string, Entity> entityCollection, string entityName, DatabaseType databaseType)
+        /// <param name="entityName">The entity name expected to appear in the conflict message as the conflicting entity.</param>
+        /// <param name="databaseType">Database type used during validation.</param>
+        /// <param name="conflictingEntityName">The other entity name expected to appear in the conflict message.</param>
+        private static void ValidateExceptionForDuplicateQueriesDueToEntityDefinitions(
+            SortedDictionary<string, Entity> entityCollection,
+            string entityName,
+            DatabaseType databaseType,
+            string conflictingEntityName)
         {
             RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
             DataApiBuilderException dabException = Assert.ThrowsException<DataApiBuilderException>(
                action: () => configValidator.ValidateEntitiesDoNotGenerateDuplicateQueriesOrMutation(databaseType, new(entityCollection)));
 
-            Assert.AreEqual(expected: $"Entity {entityName} generates queries/mutation that already exist", actual: dabException.Message);
+            StringAssert.Contains(dabException.Message, "GraphQL naming conflict detected.");
+            StringAssert.Contains(dabException.Message, entityName);
+            StringAssert.Contains(dabException.Message, conflictingEntityName);
             Assert.AreEqual(expected: HttpStatusCode.ServiceUnavailable, actual: dabException.StatusCode);
             Assert.AreEqual(expected: DataApiBuilderException.SubStatusCodes.ConfigValidationError, actual: dabException.SubStatusCode);
-        }
-
-        /// <summary>
-        /// Method to create a sample entity with GraphQL enabled,
-        /// with given source and relationship Info.
-        /// Rest is disabled by default, unless specified otherwise.
-        /// </summary>
-        /// <param name="source">Database name of entity.</param>
-        /// <param name="relationshipMap">Dictionary containing {relationshipName, Relationship}</param>
-        private static Entity GetSampleEntityUsingSourceAndRelationshipMap(
-            string source,
-            Dictionary<string, EntityRelationship> relationshipMap,
-            EntityGraphQLOptions graphQLDetails,
-            EntityRestOptions restDetails = null
-            )
-        {
-            EntityAction actionForRole = new(
-                Action: EntityActionOperation.Create,
-                Fields: null,
-                Policy: null);
-
-            EntityPermission permissionForEntity = new(
-                Role: "anonymous",
-                Actions: new[] { actionForRole });
-
-            Entity sampleEntity = new(
-                Source: new(source, EntitySourceType.Table, null, null),
-                Fields: null,
-                Rest: restDetails ?? new(Enabled: false),
-                GraphQL: graphQLDetails,
-                Permissions: new[] { permissionForEntity },
-                Relationships: relationshipMap,
-                Mappings: null
-                );
-
-            return sampleEntity;
-        }
-
-        /// <summary>
-        /// Returns Dictionary containing pair of string and entity.
-        /// It creates two sample entities and forms relationship between them.
-        /// </summary>
-        /// <param name="sourceEntity">Name of the source entity.</param>
-        /// <param name="targetEntity">Name of the target entity.</param>
-        /// <param name="sourceFields">List of strings representing the source field names.</param>
-        /// <param name="targetFields">List of strings representing the target field names.</param>
-        /// <param name="linkingObject">Name of the linking object.</param>
-        /// <param name="linkingSourceFields">List of strings representing the linking source field names.</param>
-        /// <param name="linkingTargetFields">List of strings representing the linking target field names.</param>
-        private static Dictionary<string, Entity> GetSampleEntityMap(
-            string sourceEntity,
-            string targetEntity,
-            string[] sourceFields,
-            string[] targetFields,
-            string linkingObject,
-            string[] linkingSourceFields,
-            string[] linkingTargetFields
-        )
-        {
-            Dictionary<string, EntityRelationship> relationshipMap = new();
-
-            // Creating relationship between source and target entity.
-            EntityRelationship sampleRelationship = new(
-                Cardinality: Cardinality.One,
-                TargetEntity: targetEntity,
-                SourceFields: sourceFields,
-                TargetFields: targetFields,
-                LinkingObject: linkingObject,
-                LinkingSourceFields: linkingSourceFields,
-                LinkingTargetFields: linkingTargetFields
-            );
-
-            relationshipMap.Add("rname1", sampleRelationship);
-
-            Entity sampleEntity1 = GetSampleEntityUsingSourceAndRelationshipMap(
-                source: "TEST_SOURCE1",
-                relationshipMap: relationshipMap,
-                graphQLDetails: new("rname1", "rname1s", true)
-            );
-
-            sampleRelationship = new(
-                Cardinality: Cardinality.One,
-                TargetEntity: sourceEntity,
-                SourceFields: targetFields,
-                TargetFields: sourceFields,
-                LinkingObject: linkingObject,
-                LinkingSourceFields: linkingTargetFields,
-                LinkingTargetFields: linkingSourceFields
-            );
-
-            relationshipMap = new()
-            {
-                { "rname2", sampleRelationship }
-            };
-
-            Entity sampleEntity2 = GetSampleEntityUsingSourceAndRelationshipMap(
-                source: "TEST_SOURCE2",
-                relationshipMap: relationshipMap,
-                graphQLDetails: new("rname2", "rname2s", true)
-            );
-
-            Dictionary<string, Entity> entityMap = new()
-            {
-                { sourceEntity, sampleEntity1 },
-                { targetEntity, sampleEntity2 }
-            };
-
-            return entityMap;
         }
 
         /// <summary>
@@ -1681,6 +1851,14 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             DisplayName = "GraphQL path prefix containing space at the start and underscore in between.")]
         [DataRow("/", null, ApiType.REST, false,
             DisplayName = "REST path containing only a forward slash.")]
+        [DataRow("/api/v2", null, ApiType.REST, false,
+            DisplayName = "REST path containing multiple segments.")]
+        [DataRow("/api/v2", null, ApiType.GraphQL, false,
+            DisplayName = "GraphQL path containing multiple segments.")]
+        [DataRow("/api/", $"REST path {RuntimeConfigValidatorUtil.URI_COMPONENT_WITH_RESERVED_CHARS_ERR_MSG}", ApiType.REST, true,
+            DisplayName = "REST path containing a trailing slash.")]
+        [DataRow("/api//v2", $"REST path {RuntimeConfigValidatorUtil.URI_COMPONENT_WITH_RESERVED_CHARS_ERR_MSG}", ApiType.REST, true,
+            DisplayName = "REST path containing an empty segment.")]
         public void ValidateApiURIsAreWellFormed(
             string apiPathPrefix,
             string expectedErrorMessage,
@@ -2216,6 +2394,616 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             }
         }
 
+        [TestMethod]
+        public void UserDelegatedAuthRequiresMssqlDatabaseType()
+        {
+            string runtimeConfigString = @"{
+                    ""$schema"": ""test_schema"",
+                    ""data-source"": {
+                        ""database-type"": ""postgresql"",
+                        ""connection-string"": """ + SAMPLE_TEST_CONN_STRING + @""",
+                        ""user-delegated-auth"": {
+                            ""enabled"": true,
+                            ""database-audience"": ""https://database.example""
+                        }
+                    },
+                    ""runtime"": {
+                        ""host"": {
+                            ""authentication"": {
+                                ""provider"": ""AzureAD"",
+                                ""jwt"": {
+                                    ""audience"": ""api-audience"",
+                                    ""issuer"": ""https://login.microsoftonline.com/common/v2.0""
+                                }
+                            }
+                        }
+                    },
+                    ""entities"": { }
+                }";
+
+            RuntimeConfigLoader.TryParseConfig(runtimeConfigString, out RuntimeConfig runtimeConfig);
+            MockFileSystem fileSystem = new();
+            FileSystemRuntimeConfigLoader loader = new(fileSystem);
+            RuntimeConfigProvider provider = new(loader);
+            Mock<ILogger<RuntimeConfigValidator>> loggerMock = new();
+            RuntimeConfigValidator configValidator = new(provider, fileSystem, loggerMock.Object);
+
+            DataApiBuilderException dabException = Assert.ThrowsException<DataApiBuilderException>(
+                () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, loggerMock.Object));
+
+            Assert.AreEqual(expected: RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG, actual: dabException.Message);
+            Assert.AreEqual(expected: HttpStatusCode.ServiceUnavailable, actual: dabException.StatusCode);
+            Assert.AreEqual(expected: DataApiBuilderException.SubStatusCodes.ConfigValidationError, actual: dabException.SubStatusCode);
+        }
+
+        [TestMethod]
+        public void UserDelegatedAuthRequiresDatabaseAudience()
+        {
+            string runtimeConfigString = @"{
+                    ""$schema"": ""test_schema"",
+                    ""data-source"": {
+                        ""database-type"": ""mssql"",
+                        ""connection-string"": """ + SAMPLE_TEST_CONN_STRING + @""",
+                        ""user-delegated-auth"": {
+                            ""enabled"": true
+                        }
+                    },
+                    ""runtime"": {
+                        ""host"": {
+                            ""authentication"": {
+                                ""provider"": ""AzureAD"",
+                                ""jwt"": {
+                                    ""audience"": ""api-audience"",
+                                    ""issuer"": ""https://login.microsoftonline.com/common/v2.0""
+                                }
+                            }
+                        }
+                    },
+                    ""entities"": { }
+                }";
+
+            RuntimeConfigLoader.TryParseConfig(runtimeConfigString, out RuntimeConfig runtimeConfig);
+            MockFileSystem fileSystem = new();
+            FileSystemRuntimeConfigLoader loader = new(fileSystem);
+            RuntimeConfigProvider provider = new(loader);
+            Mock<ILogger<RuntimeConfigValidator>> loggerMock = new();
+            RuntimeConfigValidator configValidator = new(provider, fileSystem, loggerMock.Object);
+
+            DataApiBuilderException dabException = Assert.ThrowsException<DataApiBuilderException>(
+                () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, loggerMock.Object));
+
+            Assert.AreEqual(expected: RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG, actual: dabException.Message);
+            Assert.AreEqual(expected: HttpStatusCode.ServiceUnavailable, actual: dabException.StatusCode);
+            Assert.AreEqual(expected: DataApiBuilderException.SubStatusCodes.ConfigValidationError, actual: dabException.SubStatusCode);
+        }
+
+        [DataTestMethod]
+        [DataRow("test-client-secret", null, DisplayName = "Legacy client secret requires result caching disabled")]
+        [DataRow(null, "test-managed-identity-client-id", DisplayName = "Workload identity requires result caching disabled")]
+        public void UserDelegatedAuthRequiresCachingDisabled(string clientSecret, string managedIdentityClientId)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                string runtimeConfigString = @"{
+                    ""$schema"": ""test_schema"",
+                    ""data-source"": {
+                        ""database-type"": ""mssql"",
+                        ""connection-string"": """ + SAMPLE_TEST_CONN_STRING + @""",
+                        ""user-delegated-auth"": {
+                            ""enabled"": true,
+                            ""database-audience"": ""https://database.example""
+                        }
+                    },
+                    ""runtime"": {
+                        ""cache"": {
+                            ""enabled"": true
+                        },
+                        ""host"": {
+                            ""authentication"": {
+                                ""provider"": ""AzureAD"",
+                                ""jwt"": {
+                                    ""audience"": ""api-audience"",
+                                    ""issuer"": ""https://login.microsoftonline.com/common/v2.0""
+                                }
+                            }
+                        }
+                    },
+                    ""entities"": { }
+                }";
+
+                RuntimeConfigLoader.TryParseConfig(runtimeConfigString, out RuntimeConfig runtimeConfig);
+                MockFileSystem fileSystem = new();
+                FileSystemRuntimeConfigLoader loader = new(fileSystem);
+                RuntimeConfigProvider provider = new(loader);
+                Mock<ILogger<RuntimeConfigValidator>> loggerMock = new();
+                RuntimeConfigValidator configValidator = new(provider, fileSystem, loggerMock.Object);
+
+                DataApiBuilderException dabException = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, loggerMock.Object));
+
+                Assert.AreEqual(expected: RuntimeConfigValidator.USER_DELEGATED_AUTH_CACHING_ERR_MSG, actual: dabException.Message);
+                Assert.AreEqual(expected: HttpStatusCode.ServiceUnavailable, actual: dabException.StatusCode);
+                Assert.AreEqual(expected: DataApiBuilderException.SubStatusCodes.ConfigValidationError, actual: dabException.SubStatusCode);
+            }, clientSecret: clientSecret, managedIdentityClientId: managedIdentityClientId);
+        }
+
+        /// <summary>
+        /// Test to validate that user-delegated-auth with missing, empty, or whitespace database-audience throws an error.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, DisplayName = "Null audience should fail")]
+        [DataRow("", DisplayName = "Empty string audience should fail")]
+        [DataRow("   ", DisplayName = "Whitespace audience should fail")]
+        public void ValidateUserDelegatedAuth_InvalidDatabaseAudience_ThrowsError(string audience)
+        {
+            // Arrange
+            DataSource dataSource = new(
+                DatabaseType: DatabaseType.MSSQL,
+                ConnectionString: "Server=test;Database=test;",
+                Options: null)
+            {
+                UserDelegatedAuth = new UserDelegatedAuthOptions(
+                    Enabled: true,
+                    Provider: "EntraId",
+                    DatabaseAudience: audience)
+            };
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: dataSource,
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null),
+                    Cache: new(Enabled: false)
+                ),
+                Entities: new(new Dictionary<string, Entity>()));
+
+            MockFileSystem fileSystem = new();
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            // Act & Assert
+            DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object));
+
+            Assert.AreEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG, ex.Message);
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+        }
+
+        /// <summary>
+        /// Either credential alone selects its method; blank values for the other credential count as unset.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("test-client-secret", null, DisplayName = "Client secret alone preserves existing configurations")]
+        [DataRow("test-client-secret", "", DisplayName = "Client secret ignores empty managed identity credential")]
+        [DataRow("test-client-secret", " \t ", DisplayName = "Client secret ignores whitespace managed identity credential")]
+        [DataRow(null, "test-managed-identity-client-id", DisplayName = "Managed identity alone enables federation")]
+        [DataRow("", "test-managed-identity-client-id", DisplayName = "Federation ignores empty client secret")]
+        [DataRow(" \t ", "test-managed-identity-client-id", DisplayName = "Federation ignores whitespace client secret")]
+        public void ValidateUserDelegatedAuth_ValidConfiguration_Succeeds(string clientSecret, string managedIdentityClientId)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                DataSource dataSource = new(
+                    DatabaseType: DatabaseType.MSSQL,
+                    ConnectionString: "Server=test;Database=test;",
+                    Options: null)
+                {
+                    UserDelegatedAuth = new UserDelegatedAuthOptions(
+                        Enabled: true,
+                        Provider: "EntraId",
+                        DatabaseAudience: "https://database.windows.net/")
+                };
+
+                RuntimeConfig runtimeConfig = new(
+                    Schema: "UnitTestSchema",
+                    DataSource: dataSource,
+                    Runtime: new(
+                        Rest: new(),
+                        GraphQL: new(),
+                        Mcp: new(),
+                        Host: new(Cors: null, Authentication: null),
+                        Cache: new(Enabled: false)
+                    ),
+                    Entities: new(new Dictionary<string, Entity>()));
+
+                MockFileSystem fileSystem = new();
+
+                foreach (bool isValidateOnly in new[] { false, true })
+                {
+                    RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly);
+                    configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+                    Assert.AreEqual(0, configValidator.ConfigValidationExceptions.Count);
+                }
+            }, clientSecret: clientSecret, managedIdentityClientId: managedIdentityClientId,
+                azureClientId: "startup-managed-identity-client-id");
+        }
+
+        /// <summary>
+        /// Regression test for validate-only mode losing operation ownership after an earlier conflict.
+        /// When an entity successfully registers some of its generated operation names but then fails on
+        /// a later name, the previously added names must still be attributed to that entity so that a
+        /// subsequent entity colliding on one of them reports the correct conflicting entity.
+        ///
+        /// Sequence:
+        /// - First:  singular "Alpha", plural "Shared" -> registers alpha_by_pk, shared, ...
+        /// - Second: singular "Beta",  plural "Shared" -> registers beta_by_pk, then collides on shared (owned by First).
+        /// - Third:  singular "Beta",  plural "Thirds" -> collides on beta_by_pk, which must be owned by Second.
+        ///
+        /// Because validate-only mode records exceptions instead of throwing, both conflicts are collected.
+        /// The conflict recorded for Third must identify Second (not just Third).
+        /// </summary>
+        [TestMethod]
+        public void ValidateOnlyMode_ConflictAfterPartialAdd_ReportsActualConflictingEntity()
+        {
+            Entity first = GraphQLTestHelpers.GenerateEntityWithSingularPlural("Alpha", "Shared");
+            Entity second = GraphQLTestHelpers.GenerateEntityWithSingularPlural("Beta", "Shared");
+            Entity third = GraphQLTestHelpers.GenerateEntityWithSingularPlural("Beta", "Thirds");
+
+            SortedDictionary<string, Entity> entityCollection = new()
+            {
+                { "First", first },
+                { "Second", second },
+                { "Third", third }
+            };
+
+            MockFileSystem fileSystem = new();
+            FileSystemRuntimeConfigLoader loader = new(fileSystem);
+            RuntimeConfigProvider provider = new(loader);
+            RuntimeConfigValidator configValidator = new(
+                provider,
+                fileSystem,
+                new Mock<ILogger<RuntimeConfigValidator>>().Object,
+                isValidateOnly: true);
+
+            configValidator.ValidateEntitiesDoNotGenerateDuplicateQueriesOrMutation(DatabaseType.MySQL, new(entityCollection));
+
+            List<Exception> exceptions = configValidator.ConfigValidationExceptions;
+
+            // Two conflicts are expected: Second (vs First) and Third (vs Second).
+            Assert.AreEqual(expected: 2, actual: exceptions.Count);
+
+            // Regression assertion: the conflict recorded for Third must identify Second as the entity
+            // that first registered beta_by_pk, even though Second failed on a later operation (shared).
+            Exception thirdConflict = exceptions.Single(e => e.Message.Contains("Third"));
+            StringAssert.Contains(thirdConflict.Message, "Second");
+        }
+
+        /// <summary>
+        /// Test to validate that user-delegated-auth with missing DAB_OBO_CLIENT_ID, DAB_OBO_TENANT_ID,
+        /// or DAB_OBO_CLIENT_SECRET throws an error.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, "test-tenant", "test-secret", DisplayName = "Missing DAB_OBO_CLIENT_ID")]
+        [DataRow("test-client", null, "test-secret", DisplayName = "Missing DAB_OBO_TENANT_ID")]
+        [DataRow("test-client", "test-tenant", null, DisplayName = "Missing DAB_OBO_CLIENT_SECRET")]
+        [DataRow("", "test-tenant", "test-secret", DisplayName = "Empty DAB_OBO_CLIENT_ID")]
+        [DataRow("test-client", "", "test-secret", DisplayName = "Empty DAB_OBO_TENANT_ID")]
+        [DataRow("test-client", "test-tenant", "", DisplayName = "Empty DAB_OBO_CLIENT_SECRET")]
+        [DataRow(" \t ", "test-tenant", "test-secret", DisplayName = "Whitespace DAB_OBO_CLIENT_ID")]
+        [DataRow("test-client", " \t ", "test-secret", DisplayName = "Whitespace DAB_OBO_TENANT_ID")]
+        [DataRow("test-client", "test-tenant", " \t ", DisplayName = "Whitespace DAB_OBO_CLIENT_SECRET")]
+        public void ValidateUserDelegatedAuth_MissingEnvVars_ThrowsError(
+            string clientId, string tenantId, string clientSecret)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                DataSource dataSource = new(
+                    DatabaseType: DatabaseType.MSSQL,
+                    ConnectionString: "Server=test;Database=test;",
+                    Options: null)
+                {
+                    UserDelegatedAuth = new UserDelegatedAuthOptions(
+                        Enabled: true,
+                        Provider: "EntraId",
+                        DatabaseAudience: "https://database.windows.net/")
+                };
+
+                RuntimeConfig runtimeConfig = new(
+                    Schema: "UnitTestSchema",
+                    DataSource: dataSource,
+                    Runtime: new(
+                        Rest: new(),
+                        GraphQL: new(),
+                        Mcp: new(),
+                        Host: new(Cors: null, Authentication: null),
+                        Cache: new(Enabled: false)
+                    ),
+                    Entities: new(new Dictionary<string, Entity>()));
+
+                MockFileSystem fileSystem = new();
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+                // Act & Assert
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object));
+
+                Assert.AreEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_CREDENTIALS_ERR_MSG, ex.Message);
+                Assert.AreEqual(OBO_MISSING_CREDENTIALS_ERROR_MESSAGE, ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }, clientId: clientId, tenantId: tenantId, clientSecret: clientSecret);
+        }
+
+        /// <summary>
+        /// Test to validate that disabled user-delegated-auth does not trigger validation errors.
+        /// </summary>
+        [TestMethod]
+        public void ValidateUserDelegatedAuth_Disabled_SkipsValidation()
+        {
+            // Arrange - PostgreSQL with disabled user-delegated-auth should NOT fail
+            // Note: No environment variables set - should be fine since OBO is disabled
+            DataSource dataSource = new(
+                DatabaseType: DatabaseType.PostgreSQL,
+                ConnectionString: "Host=test;Database=test;",
+                Options: null)
+            {
+                UserDelegatedAuth = new UserDelegatedAuthOptions(
+                    Enabled: false,  // Disabled
+                    Provider: "EntraId",
+                    DatabaseAudience: null)  // Missing audience, but should be ignored since disabled
+            };
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: dataSource,
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null),
+                    Cache: new(Enabled: true)  // Caching enabled, but should be fine since OBO disabled
+                ),
+                Entities: new(new Dictionary<string, Entity>()));
+
+            MockFileSystem fileSystem = new();
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            // Act & Assert - should not throw user-delegated-auth errors
+            try
+            {
+                configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+            }
+            catch (DataApiBuilderException ex)
+            {
+                // If an exception is thrown, it should NOT be one of the user-delegated-auth errors
+                Assert.AreNotEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG, ex.Message);
+                Assert.AreNotEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG, ex.Message);
+                Assert.AreNotEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_CACHING_ERR_MSG, ex.Message);
+                Assert.AreNotEqual(RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_CREDENTIALS_ERR_MSG, ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Validates that the existing environment variables still enable OBO without opting into a new credential method.
+        /// </summary>
+        [TestMethod]
+        public void ValidateUserDelegatedAuth_AllRequiredEnvVarsSet_PassesValidation()
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                DataSource dataSource = new(
+                    DatabaseType: DatabaseType.MSSQL,
+                    ConnectionString: "Server=test;Database=test;",
+                    Options: null)
+                {
+                    UserDelegatedAuth = new UserDelegatedAuthOptions(
+                        Enabled: true,
+                        Provider: "EntraId",
+                        DatabaseAudience: "https://database.windows.net/")
+                };
+
+                RuntimeConfig runtimeConfig = new(
+                    Schema: "UnitTestSchema",
+                    DataSource: dataSource,
+                    Runtime: new(
+                        Rest: new(),
+                        GraphQL: new(),
+                        Mcp: new(),
+                        Host: new(Cors: null, Authentication: null),
+                        Cache: new(Enabled: false)
+                    ),
+                    Entities: new(new Dictionary<string, Entity>()));
+
+                MockFileSystem fileSystem = new();
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+                // Act & Assert - validation should succeed and not throw when all env vars are set
+                configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+            });
+        }
+
+        /// <summary>
+        /// Missing or blank credentials fail both startup validation and validate-only mode without exposing their values.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("test-client-id", "test-tenant-id", null, null)]
+        [DataRow("test-client-id", "test-tenant-id", null, "")]
+        [DataRow("test-client-id", "test-tenant-id", null, " \t ")]
+        [DataRow("test-client-id", "test-tenant-id", "", null)]
+        [DataRow("test-client-id", "test-tenant-id", "", "")]
+        [DataRow("test-client-id", "test-tenant-id", "", " \t ")]
+        [DataRow("test-client-id", "test-tenant-id", " \t ", null)]
+        [DataRow("test-client-id", "test-tenant-id", " \t ", "")]
+        [DataRow("test-client-id", "test-tenant-id", " \t ", " \t ")]
+        [DataRow(null, "test-tenant-id", "test-client-secret", null)]
+        [DataRow("", "test-tenant-id", "test-client-secret", null)]
+        [DataRow(" \t ", "test-tenant-id", "test-client-secret", null)]
+        [DataRow("test-client-id", null, "test-client-secret", null)]
+        [DataRow("test-client-id", "", "test-client-secret", null)]
+        [DataRow("test-client-id", " \t ", "test-client-secret", null)]
+        [DataRow(null, "test-tenant-id", null, "test-managed-identity-client-id")]
+        [DataRow("", "test-tenant-id", null, "test-managed-identity-client-id")]
+        [DataRow(" \t ", "test-tenant-id", null, "test-managed-identity-client-id")]
+        [DataRow("test-client-id", null, null, "test-managed-identity-client-id")]
+        [DataRow("test-client-id", "", null, "test-managed-identity-client-id")]
+        [DataRow("test-client-id", " \t ", null, "test-managed-identity-client-id")]
+        public void ValidateUserDelegatedAuth_MissingCredentialEnvironment_FailsBothValidationModes(
+            string clientId,
+            string tenantId,
+            string clientSecret,
+            string managedIdentityClientId)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                AssertUserDelegatedAuthCredentialValidationError(OBO_MISSING_CREDENTIALS_ERROR_MESSAGE);
+            }, clientId: clientId, tenantId: tenantId, clientSecret: clientSecret,
+                managedIdentityClientId: managedIdentityClientId, azureClientId: "startup-managed-identity-client-id");
+        }
+
+        /// <summary>
+        /// Two configured credentials are always ambiguous, including when common identifiers are missing.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("test-client-id", "test-tenant-id")]
+        [DataRow(null, "test-tenant-id")]
+        [DataRow("test-client-id", null)]
+        [DataRow(null, null)]
+        [DataRow(" \t ", " \t ")]
+        public void ValidateUserDelegatedAuth_ConflictingCredentials_FailsBothValidationModes(
+            string clientId, string tenantId)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                AssertUserDelegatedAuthCredentialValidationError(OBO_CREDENTIAL_CONFLICT_ERROR_MESSAGE);
+            }, clientId: clientId, tenantId: tenantId,
+                managedIdentityClientId: "test-managed-identity-client-id");
+        }
+
+        [DataTestMethod]
+        [DataRow(null, "test-client-secret", "test-managed-identity-client-id")]
+        [DataRow(false, "test-client-secret", "test-managed-identity-client-id")]
+        [DataRow(null, null, null)]
+        [DataRow(false, null, null)]
+        [DataRow(null, " \t ", " \t ")]
+        [DataRow(false, " \t ", " \t ")]
+        public void ValidateUserDelegatedAuth_NotEnabled_IgnoresInvalidCredentialEnvironment(
+            bool? enabled, string clientSecret, string managedIdentityClientId)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                RuntimeConfig runtimeConfig = CreateUserDelegatedAuthRuntimeConfig(
+                    databaseType: DatabaseType.PostgreSQL, enabled: enabled, databaseAudience: null, cacheEnabled: true);
+                MockFileSystem fileSystem = new();
+
+                foreach (bool isValidateOnly in new[] { false, true })
+                {
+                    RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly);
+                    configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+                    Assert.AreEqual(0, configValidator.ConfigValidationExceptions.Count);
+                }
+            }, clientId: null, tenantId: null,
+                clientSecret: clientSecret, managedIdentityClientId: managedIdentityClientId);
+        }
+
+        [DataTestMethod]
+        [DataRow(DatabaseType.PostgreSQL, "https://database.windows.net/", RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG)]
+        [DataRow(DatabaseType.MySQL, "https://database.windows.net/", RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG)]
+        [DataRow(DatabaseType.DWSQL, "https://database.windows.net/", RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG)]
+        [DataRow(DatabaseType.CosmosDB_NoSQL, "https://database.windows.net/", RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG)]
+        [DataRow(DatabaseType.MSSQL, null, RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG)]
+        [DataRow(DatabaseType.MSSQL, "", RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG)]
+        [DataRow(DatabaseType.MSSQL, " \t ", RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG)]
+        public void ValidateUserDelegatedAuth_WorkloadIdentity_PreservesDataSourceRestrictions(
+            DatabaseType databaseType, string databaseAudience, string expectedMessage)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                RuntimeConfig runtimeConfig = CreateUserDelegatedAuthRuntimeConfig(databaseType: databaseType, databaseAudience: databaseAudience);
+                MockFileSystem fileSystem = new();
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+                DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object));
+
+                AssertUserDelegatedAuthConfigError(exception, expectedMessage);
+            }, clientSecret: null, managedIdentityClientId: "test-managed-identity-client-id");
+        }
+
+        /// <summary>
+        /// An environment error must not escape validate-only mode or prevent later configuration errors from being recorded.
+        /// </summary>
+        [TestMethod]
+        public void ValidateUserDelegatedAuth_ValidateOnly_AccumulatesCredentialAndConfigurationErrors()
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                RuntimeConfig runtimeConfig = CreateUserDelegatedAuthRuntimeConfig(
+                    databaseType: DatabaseType.PostgreSQL, databaseAudience: null, cacheEnabled: true);
+                MockFileSystem fileSystem = new();
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly: true);
+
+                configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+
+                string[] expectedMessages =
+                {
+                    RuntimeConfigValidator.USER_DELEGATED_AUTH_DATABASE_TYPE_ERR_MSG,
+                    RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG,
+                    OBO_CREDENTIAL_CONFLICT_ERROR_MESSAGE,
+                    RuntimeConfigValidator.USER_DELEGATED_AUTH_CACHING_ERR_MSG
+                };
+                CollectionAssert.AreEqual(expectedMessages, configValidator.ConfigValidationExceptions.Select(exception => exception.Message).ToArray());
+                foreach (Exception exception in configValidator.ConfigValidationExceptions)
+                {
+                    Assert.IsInstanceOfType(exception, typeof(DataApiBuilderException));
+                    AssertUserDelegatedAuthConfigError((DataApiBuilderException)exception, exception.Message);
+                }
+            }, managedIdentityClientId: "test-managed-identity-client-id");
+        }
+
+        /// <summary>
+        /// Global errors are recorded once even when several data sources enable OBO, while each source's audience is validated.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void ValidateUserDelegatedAuth_ValidateOnly_RecordsGlobalErrorsOnceAcrossDataSources(bool cacheEnabled)
+        {
+            WithUserDelegatedAuthEnvironment(() =>
+            {
+                RuntimeConfig delegatedConfig = CreateUserDelegatedAuthRuntimeConfig(databaseAudience: null, cacheEnabled: cacheEnabled);
+                DataSource disabledDataSource = CreateUserDelegatedAuthRuntimeConfig(
+                    databaseType: DatabaseType.PostgreSQL, enabled: false, databaseAudience: null).DataSource;
+                RuntimeConfig runtimeConfig = new(
+                    Schema: "UnitTestSchema",
+                    DataSource: disabledDataSource,
+                    Runtime: delegatedConfig.Runtime,
+                    Entities: delegatedConfig.Entities,
+                    DefaultDataSourceName: "disabled",
+                    DataSourceNameToDataSource: new()
+                    {
+                        ["disabled"] = disabledDataSource,
+                        ["first-delegated"] = delegatedConfig.DataSource,
+                        ["second-delegated"] = delegatedConfig.DataSource with { }
+                    },
+                    EntityNameToDataSourceName: new());
+                MockFileSystem fileSystem = new();
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly: true);
+
+                configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+
+                List<string> expectedMessages = new()
+                {
+                    RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG,
+                    RuntimeConfigValidator.USER_DELEGATED_AUTH_MISSING_AUDIENCE_ERR_MSG,
+                    OBO_CREDENTIAL_CONFLICT_ERROR_MESSAGE
+                };
+                if (cacheEnabled)
+                {
+                    expectedMessages.Add(RuntimeConfigValidator.USER_DELEGATED_AUTH_CACHING_ERR_MSG);
+                }
+
+                CollectionAssert.AreEquivalent(expectedMessages, configValidator.ConfigValidationExceptions.Select(exception => exception.Message).ToArray());
+                foreach (Exception exception in configValidator.ConfigValidationExceptions)
+                {
+                    Assert.IsInstanceOfType(exception, typeof(DataApiBuilderException));
+                    AssertUserDelegatedAuthConfigError((DataApiBuilderException)exception, exception.Message);
+                }
+            }, managedIdentityClientId: "test-managed-identity-client-id");
+        }
+
         /// <summary>
         /// Validates that the runtime base-route is well-formatted and does not contain any reserved characeters and
         /// can only be configured when authentication provider is Static Web Apps.
@@ -2282,7 +3070,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         /// This test checks that the final config used by runtime engine doesn't lose the directory information
         /// if provided by the user.
         /// It also validates that if config file is provided by the user, it will be used directly irrespective of
-        /// environment variable being set or not. 
+        /// environment variable being set or not.
         /// When user doesn't provide a config file, we check if environment variable is set and if it is, we use
         /// the config file specified by the environment variable, else we use the default config file.
         /// <param name="userProvidedConfigFilePath"></param>
@@ -2530,12 +3318,881 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             }
         }
 
-        private static RuntimeConfigValidator InitializeRuntimeConfigValidator()
+        /// <summary>
+        /// Validates that embeddings validation is skipped when embeddings are null or disabled.
+        /// No exception should be thrown.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(true, DisplayName = "Embeddings is null - validation skipped.")]
+        [DataRow(false, DisplayName = "Embeddings is disabled - validation skipped.")]
+        public void ValidateEmbeddingsOptions_SkipsValidation_WhenNullOrDisabled(bool isNull)
+        {
+            EmbeddingsOptions embeddingsOptions = isNull
+                ? null
+                : new EmbeddingsOptions(
+                    Provider: EmbeddingProviderType.OpenAI,
+                    BaseUrl: "",
+                    ApiKey: "",
+                    Enabled: false);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+            // Should not throw any exception.
+            configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+        }
+
+        /// <summary>
+        /// Validates that embeddings base-url is required and must be a valid HTTP or HTTPS URL.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, true, "Embeddings 'base-url' cannot be null or empty when embeddings are enabled.",
+            DisplayName = "Embeddings base-url is null.")]
+        [DataRow("", true, "Embeddings 'base-url' cannot be null or empty when embeddings are enabled.",
+            DisplayName = "Embeddings base-url is empty.")]
+        [DataRow("   ", true, "Embeddings 'base-url' cannot be null or empty when embeddings are enabled.",
+            DisplayName = "Embeddings base-url is whitespace.")]
+        [DataRow("not-a-url", true, "Embeddings 'base-url' must be a valid HTTP or HTTPS URL. Got: not-a-url",
+            DisplayName = "Embeddings base-url is not a valid URL.")]
+        [DataRow("ftp://example.com", true, "Embeddings 'base-url' must be a valid HTTP or HTTPS URL. Got: ftp://example.com",
+            DisplayName = "Embeddings base-url is FTP, not HTTP/HTTPS.")]
+        [DataRow("https://api.openai.com", false, null,
+            DisplayName = "Embeddings base-url is valid HTTPS URL.")]
+        [DataRow("http://localhost:8080", false, null,
+            DisplayName = "Embeddings base-url is valid HTTP URL.")]
+        public void ValidateEmbeddingsOptions_BaseUrl(string baseUrl, bool exceptionExpected, string expectedErrorMessage)
+        {
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: baseUrl,
+                ApiKey: "test-api-key",
+                Enabled: true);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual(expectedErrorMessage, ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that embeddings api-key is required when embeddings are enabled.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, true, DisplayName = "Embeddings api-key is null.")]
+        [DataRow("", true, DisplayName = "Embeddings api-key is empty.")]
+        [DataRow("   ", true, DisplayName = "Embeddings api-key is whitespace.")]
+        [DataRow("sk-valid-key", false, DisplayName = "Embeddings api-key is valid.")]
+        public void ValidateEmbeddingsOptions_ApiKey(string apiKey, bool exceptionExpected)
+        {
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: apiKey,
+                Enabled: true);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual("Embeddings 'api-key' cannot be null or empty when embeddings are enabled.", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that for Azure OpenAI provider, model (deployment name) is required.
+        /// For OpenAI provider, model is not required.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(EmbeddingProviderType.AzureOpenAI, null, true,
+            DisplayName = "AzureOpenAI with null model fails.")]
+        [DataRow(EmbeddingProviderType.AzureOpenAI, "", true,
+            DisplayName = "AzureOpenAI with empty model fails.")]
+        [DataRow(EmbeddingProviderType.AzureOpenAI, "   ", true,
+            DisplayName = "AzureOpenAI with whitespace model fails.")]
+        [DataRow(EmbeddingProviderType.AzureOpenAI, "my-deployment", false,
+            DisplayName = "AzureOpenAI with valid model passes.")]
+        [DataRow(EmbeddingProviderType.OpenAI, null, false,
+            DisplayName = "OpenAI with null model passes.")]
+        [DataRow(EmbeddingProviderType.OpenAI, "", false,
+            DisplayName = "OpenAI with empty model passes.")]
+        public void ValidateEmbeddingsOptions_ModelRequiredForAzureOpenAI(
+            EmbeddingProviderType provider, string model, bool exceptionExpected)
+        {
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: provider,
+                BaseUrl: "https://myinstance.openai.azure.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Model: model);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual("Embeddings 'model' (deployment name) is required when using the Azure OpenAI provider.", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that timeout-ms must be positive if provided.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(0, true, DisplayName = "Embeddings timeout-ms is zero.")]
+        [DataRow(-1, true, DisplayName = "Embeddings timeout-ms is negative.")]
+        [DataRow(-100, true, DisplayName = "Embeddings timeout-ms is large negative.")]
+        [DataRow(1, false, DisplayName = "Embeddings timeout-ms is 1 (valid).")]
+        [DataRow(30000, false, DisplayName = "Embeddings timeout-ms is 30000 (valid).")]
+        [DataRow(null, false, DisplayName = "Embeddings timeout-ms is null (valid, uses default).")]
+        public void ValidateEmbeddingsOptions_TimeoutMs(int? timeoutMs, bool exceptionExpected)
+        {
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                TimeoutMs: timeoutMs);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual($"Embeddings 'timeout-ms' must be a positive integer. Got: {timeoutMs}", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that dimensions must be positive if provided.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(0, true, DisplayName = "Embeddings dimensions is zero.")]
+        [DataRow(-1, true, DisplayName = "Embeddings dimensions is negative.")]
+        [DataRow(-512, true, DisplayName = "Embeddings dimensions is large negative.")]
+        [DataRow(1, false, DisplayName = "Embeddings dimensions is 1 (valid).")]
+        [DataRow(1536, false, DisplayName = "Embeddings dimensions is 1536 (valid).")]
+        [DataRow(null, false, DisplayName = "Embeddings dimensions is null (valid, uses model default).")]
+        public void ValidateEmbeddingsOptions_Dimensions(int? dimensions, bool exceptionExpected)
+        {
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Dimensions: dimensions);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual($"Embeddings 'dimensions' must be a positive integer. Got: {dimensions}", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates endpoint roles behavior:
+        /// - Production mode requires explicitly configured roles (even though null defaults to ['authenticated'])
+        /// - Development mode allows default roles  
+        /// - Empty roles array is not allowed in either mode
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(HostMode.Production, null, true,
+            DisplayName = "Production mode with null roles fails (requires explicit config).")]
+        [DataRow(HostMode.Production, new string[0], true,
+            DisplayName = "Production mode with empty roles fails.")]
+        [DataRow(HostMode.Production, new string[] { "authenticated" }, false,
+            DisplayName = "Production mode with explicit roles passes.")]
+        [DataRow(HostMode.Development, null, false,
+            DisplayName = "Development mode with null roles uses default ['authenticated'].")]
+        [DataRow(HostMode.Development, new string[0], true,
+            DisplayName = "Development mode with empty roles fails.")]
+        public void ValidateEmbeddingsOptions_EndpointRolesInProductionMode(
+            HostMode hostMode,
+            string[] roles,
+            bool exceptionExpected)
+        {
+            EmbeddingsEndpointOptions endpointOptions = new(
+                enabled: true,
+                roles: roles);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Endpoint: endpointOptions);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null, Mode: hostMode),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+
+                // Production with null gets caught first, empty array gets caught second
+                string expectedMessage = (hostMode == HostMode.Production && roles is null)
+                    ? "Embeddings endpoint 'roles' must be explicitly configured in production mode."
+                    : "Embeddings endpoint 'roles' cannot be empty when endpoint is enabled.";
+
+                Assert.AreEqual(expectedMessage, ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that health check threshold-ms must be positive when health check is enabled.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(0, true, DisplayName = "Health check threshold-ms is zero.")]
+        [DataRow(-1, true, DisplayName = "Health check threshold-ms is negative.")]
+        [DataRow(-500, true, DisplayName = "Health check threshold-ms is large negative.")]
+        [DataRow(1, false, DisplayName = "Health check threshold-ms is 1 (valid).")]
+        [DataRow(5000, false, DisplayName = "Health check threshold-ms is 5000 (valid).")]
+        public void ValidateEmbeddingsOptions_HealthCheckThresholdMs(int thresholdMs, bool exceptionExpected)
+        {
+            EmbeddingsHealthCheckConfig healthConfig = new(
+                enabled: true,
+                thresholdMs: thresholdMs,
+                testText: "health check");
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Health: healthConfig);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual($"Embeddings health check 'threshold-ms' must be a positive integer. Got: {thresholdMs}", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that health check test-text cannot be null or empty when health check is enabled.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, false, DisplayName = "Health check test-text is null (uses default).")]
+        [DataRow("", true, DisplayName = "Health check test-text is empty.")]
+        [DataRow("   ", true, DisplayName = "Health check test-text is whitespace.")]
+        [DataRow("health check", false, DisplayName = "Health check test-text is valid.")]
+        public void ValidateEmbeddingsOptions_HealthCheckTestText(string testText, bool exceptionExpected)
+        {
+            EmbeddingsHealthCheckConfig healthConfig = new(
+                enabled: true,
+                thresholdMs: 5000,
+                testText: testText);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Health: healthConfig);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual("Embeddings health check 'test-text' cannot be null or empty when health check is enabled.", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that health check expected-dimensions must be positive if provided.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(0, true, DisplayName = "Health check expected-dimensions is zero.")]
+        [DataRow(-1, true, DisplayName = "Health check expected-dimensions is negative.")]
+        [DataRow(-256, true, DisplayName = "Health check expected-dimensions is large negative.")]
+        [DataRow(1, false, DisplayName = "Health check expected-dimensions is 1 (valid).")]
+        [DataRow(1536, false, DisplayName = "Health check expected-dimensions is 1536 (valid).")]
+        [DataRow(null, false, DisplayName = "Health check expected-dimensions is null (valid, skips validation).")]
+        public void ValidateEmbeddingsOptions_HealthCheckExpectedDimensions(int? expectedDimensions, bool exceptionExpected)
+        {
+            EmbeddingsHealthCheckConfig healthConfig = new(
+                enabled: true,
+                thresholdMs: 5000,
+                testText: "health check",
+                expectedDimensions: expectedDimensions);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Health: healthConfig);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            if (exceptionExpected)
+            {
+                DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                    () => configValidator.ValidateEmbeddingsOptions(runtimeConfig));
+                Assert.AreEqual($"Embeddings health check 'expected-dimensions' must be a positive integer. Got: {expectedDimensions}", ex.Message);
+                Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+            }
+            else
+            {
+                configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+            }
+        }
+
+        /// <summary>
+        /// Validates that a fully valid embeddings configuration passes all validation checks.
+        /// </summary>
+        [TestMethod]
+        public void ValidateEmbeddingsOptions_FullyValidConfig_Passes()
+        {
+            EmbeddingsEndpointOptions endpointOptions = new(
+                enabled: true,
+                roles: new[] { "authenticated" });
+
+            EmbeddingsHealthCheckConfig healthConfig = new(
+                enabled: true,
+                thresholdMs: 5000,
+                testText: "test embedding",
+                expectedDimensions: 1536);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.AzureOpenAI,
+                BaseUrl: "https://myinstance.openai.azure.com",
+                ApiKey: "my-api-key",
+                Enabled: true,
+                Model: "text-embedding-ada-002",
+                TimeoutMs: 15000,
+                Dimensions: 1536,
+                Endpoint: endpointOptions,
+                Health: healthConfig);
+
+            RuntimeCacheLevel2Options level2Options = new(
+                Enabled: true,
+                Provider: "redis",
+                ConnectionString: "localhost:6379");
+
+            RuntimeCacheOptions cacheOptions = new(Enabled: true, TtlSeconds: 5)
+            {
+                Level2 = level2Options
+            };
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null, Mode: HostMode.Production),
+                    Cache: cacheOptions,
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            // Should not throw any exception.
+            configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+        }
+
+        /// <summary>
+        /// Validates that health check validation is skipped when health check is disabled.
+        /// Even invalid values should not cause an exception.
+        /// </summary>
+        [TestMethod]
+        public void ValidateEmbeddingsOptions_HealthCheckDisabled_SkipsValidation()
+        {
+            EmbeddingsHealthCheckConfig healthConfig = new(
+                enabled: false,
+                thresholdMs: -100,
+                testText: "",
+                expectedDimensions: -50);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Health: healthConfig);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(null, null),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            // Should not throw any exception since health check is disabled.
+            configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+        }
+
+        /// <summary>
+        /// Validates that endpoint validation is skipped when endpoint is disabled.
+        /// Even invalid values should not cause an exception.
+        /// </summary>
+        [TestMethod]
+        public void ValidateEmbeddingsOptions_EndpointDisabled_SkipsValidation()
+        {
+            EmbeddingsEndpointOptions endpointOptions = new(
+                enabled: false,
+                roles: null);
+
+            EmbeddingsOptions embeddingsOptions = new(
+                Provider: EmbeddingProviderType.OpenAI,
+                BaseUrl: "https://api.openai.com",
+                ApiKey: "test-api-key",
+                Enabled: true,
+                Endpoint: endpointOptions);
+
+            RuntimeConfig runtimeConfig = new(
+                Schema: "UnitTestSchema",
+                DataSource: new DataSource(DatabaseType: DatabaseType.MSSQL, "", Options: null),
+                Runtime: new(
+                    Rest: new(Path: "/api"),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null, Mode: HostMode.Production),
+                    Embeddings: embeddingsOptions
+                ),
+                Entities: new(new Dictionary<string, Entity>())
+            );
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+
+            // Should not throw even though the path conflicts with REST and roles are null in production mode,
+            // because the endpoint is disabled.
+            configValidator.ValidateEmbeddingsOptions(runtimeConfig);
+        }
+
+        private static RuntimeConfigValidator InitializeRuntimeConfigValidator(bool isValidateOnly = false)
         {
             MockFileSystem fileSystem = new();
             FileSystemRuntimeConfigLoader loader = new(fileSystem);
             RuntimeConfigProvider provider = new(loader);
-            return new(provider, fileSystem, new Mock<ILogger<RuntimeConfigValidator>>().Object);
+            return new(provider, fileSystem, new Mock<ILogger<RuntimeConfigValidator>>().Object, isValidateOnly);
+        }
+
+        private static RuntimeConfig CreateUserDelegatedAuthRuntimeConfig(
+            DatabaseType databaseType = DatabaseType.MSSQL,
+            bool? enabled = true,
+            string databaseAudience = "https://database.windows.net/",
+            bool cacheEnabled = false)
+        {
+            DataSource dataSource = new(
+                DatabaseType: databaseType,
+                ConnectionString: databaseType == DatabaseType.PostgreSQL ? "Host=test;Database=test;" : "Server=test;Database=test;",
+                Options: databaseType == DatabaseType.CosmosDB_NoSQL
+                    ? new()
+                    {
+                        [new HyphenatedNamingPolicy().ConvertName(nameof(CosmosDbNoSQLDataSourceOptions.GraphQLSchema))] = "type Query { value: String }"
+                    }
+                    : null)
+            {
+                UserDelegatedAuth = enabled.HasValue
+                    ? new(Enabled: enabled.Value, Provider: "EntraId", DatabaseAudience: databaseAudience)
+                    : null
+            };
+
+            return new(
+                Schema: "UnitTestSchema",
+                DataSource: dataSource,
+                Runtime: new(
+                    Rest: new(),
+                    GraphQL: new(),
+                    Mcp: new(),
+                    Host: new(Cors: null, Authentication: null),
+                    Cache: new(Enabled: cacheEnabled)),
+                Entities: new(new Dictionary<string, Entity>()));
+        }
+
+        private static void AssertUserDelegatedAuthCredentialValidationError(string expectedMessage)
+        {
+            RuntimeConfig runtimeConfig = CreateUserDelegatedAuthRuntimeConfig();
+            MockFileSystem fileSystem = new();
+
+            foreach (bool isValidateOnly in new[] { false, true })
+            {
+                RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly);
+                DataApiBuilderException exception;
+
+                if (isValidateOnly)
+                {
+                    configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object);
+                    Assert.AreEqual(1, configValidator.ConfigValidationExceptions.Count);
+                    Assert.IsInstanceOfType(configValidator.ConfigValidationExceptions[0], typeof(DataApiBuilderException));
+                    exception = (DataApiBuilderException)configValidator.ConfigValidationExceptions[0];
+                }
+                else
+                {
+                    exception = Assert.ThrowsException<DataApiBuilderException>(
+                        () => configValidator.ValidateDataSourceInConfig(runtimeConfig, fileSystem, new Mock<ILogger>().Object));
+                }
+
+                AssertUserDelegatedAuthConfigError(exception, expectedMessage);
+            }
+        }
+
+        private static void AssertUserDelegatedAuthConfigError(DataApiBuilderException exception, string expectedMessage)
+        {
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, exception.SubStatusCode);
+
+            Assert.AreEqual(expectedMessage, exception.Message);
+
+            string exceptionDetails = exception.ToString();
+            foreach (string variableName in new[]
+            {
+                UserDelegatedAuthOptions.DAB_OBO_CLIENT_ID_ENV_VAR,
+                UserDelegatedAuthOptions.DAB_OBO_TENANT_ID_ENV_VAR,
+                UserDelegatedAuthOptions.DAB_OBO_CLIENT_SECRET_ENV_VAR,
+                UserDelegatedAuthOptions.DAB_OBO_MANAGED_IDENTITY_CLIENT_ID_ENV_VAR,
+                "AZURE_CLIENT_ID"
+            })
+            {
+                string value = Environment.GetEnvironmentVariable(variableName);
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    Assert.IsFalse(exceptionDetails.Contains(value, StringComparison.Ordinal),
+                        "Configuration exceptions must not expose credential environment values.");
+                }
+            }
+        }
+
+        private static void WithUserDelegatedAuthEnvironment(
+            Action action,
+            string clientId = "test-client-id",
+            string tenantId = "test-tenant-id",
+            string clientSecret = "test-client-secret",
+            string managedIdentityClientId = null,
+            string azureClientId = null)
+        {
+            Dictionary<string, string> environmentVariables = new()
+            {
+                [UserDelegatedAuthOptions.DAB_OBO_CLIENT_ID_ENV_VAR] = clientId,
+                [UserDelegatedAuthOptions.DAB_OBO_TENANT_ID_ENV_VAR] = tenantId,
+                [UserDelegatedAuthOptions.DAB_OBO_CLIENT_SECRET_ENV_VAR] = clientSecret,
+                [UserDelegatedAuthOptions.DAB_OBO_MANAGED_IDENTITY_CLIENT_ID_ENV_VAR] = managedIdentityClientId,
+                ["AZURE_CLIENT_ID"] = azureClientId
+            };
+            Dictionary<string, string> originalValues = environmentVariables.Keys.ToDictionary(
+                name => name, name => Environment.GetEnvironmentVariable(name));
+
+            try
+            {
+                foreach (KeyValuePair<string, string> variable in environmentVariables)
+                {
+                    Environment.SetEnvironmentVariable(variable.Key, variable.Value);
+                }
+
+                action();
+            }
+            finally
+            {
+                foreach (KeyValuePair<string, string> variable in originalValues)
+                {
+                    Environment.SetEnvironmentVariable(variable.Key, variable.Value);
+                }
+            }
+        }
+
+        private static Entity GetSampleEntityUsingSourceAndRelationshipMap(
+            string source,
+            Dictionary<string, EntityRelationship> relationshipMap,
+            EntityGraphQLOptions graphQLDetails,
+            EntityRestOptions restDetails = null
+            )
+        {
+            EntityAction actionForRole = new(
+                Action: EntityActionOperation.Create,
+                Fields: null,
+                Policy: null);
+            EntityPermission permissionForEntity = new(
+                Role: "anonymous",
+                Actions: new[] { actionForRole });
+            Entity sampleEntity = new(
+                Source: new(source, EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: restDetails ?? new(Enabled: false),
+                GraphQL: graphQLDetails,
+                Permissions: new[] { permissionForEntity },
+                Relationships: relationshipMap,
+                Mappings: null
+                );
+            return sampleEntity;
+        }
+
+        /// <summary>
+        /// Returns Dictionary containing pair of string and entity.
+        /// It creates two sample entities and forms relationship between them.
+        /// </summary>
+        /// <param name="sourceEntity">Name of the source entity.</param>
+        /// <param name="targetEntity">Name of the target entity.</param>
+        /// <param name="sourceFields">List of strings representing the source field names.</param>
+        /// <param name="targetFields">List of strings representing the target field names.</param>
+        /// <param name="linkingObject">Name of the linking object.</param>
+        /// <param name="linkingSourceFields">List of strings representing the linking source field names.</param>
+        /// <param name="linkingTargetFields">List of strings representing the linking target field names.</param>
+        private static Dictionary<string, Entity> GetSampleEntityMap(
+            string sourceEntity,
+            string targetEntity,
+            string[] sourceFields,
+            string[] targetFields,
+            string linkingObject,
+            string[] linkingSourceFields,
+            string[] linkingTargetFields
+        )
+        {
+            Dictionary<string, EntityRelationship> relationshipMap = new();
+            // Creating relationship between source and target entity.
+            EntityRelationship sampleRelationship = new(
+                Cardinality: Cardinality.One,
+                TargetEntity: targetEntity,
+                SourceFields: sourceFields,
+                TargetFields: targetFields,
+                LinkingObject: linkingObject,
+                LinkingSourceFields: linkingSourceFields,
+                LinkingTargetFields: linkingTargetFields
+            );
+            relationshipMap.Add("rname1", sampleRelationship);
+            Entity sampleEntity1 = GetSampleEntityUsingSourceAndRelationshipMap(
+                source: "TEST_SOURCE1",
+                relationshipMap: relationshipMap,
+                graphQLDetails: new("rname1", "rname1s", true)
+            );
+            sampleRelationship = new(
+                Cardinality: Cardinality.One,
+                TargetEntity: sourceEntity,
+                SourceFields: targetFields,
+                TargetFields: sourceFields,
+                LinkingObject: linkingObject,
+                LinkingSourceFields: linkingTargetFields,
+                LinkingTargetFields: linkingSourceFields
+            );
+            relationshipMap = new()
+            {
+                { "rname2", sampleRelationship }
+            };
+            Entity sampleEntity2 = GetSampleEntityUsingSourceAndRelationshipMap(
+                source: "TEST_SOURCE2",
+                relationshipMap: relationshipMap,
+                graphQLDetails: new("rname2", "rname2s", true)
+            );
+            Dictionary<string, Entity> entityMap = new()
+            {
+                { sourceEntity, sampleEntity1 },
+                { targetEntity, sampleEntity2 }
+            };
+            return entityMap;
+        }
+
+        private static ForeignKeyDefinition CreateForeignKey(RelationShipPair pair)
+        {
+            return new ForeignKeyDefinition
+            {
+                Pair = pair,
+                ReferencingColumns = new() { "referencing_id" },
+                ReferencedColumns = new() { "referenced_id" }
+            };
         }
     }
 }

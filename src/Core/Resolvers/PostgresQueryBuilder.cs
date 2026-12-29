@@ -110,49 +110,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         public string Build(SqlExecuteStructure structure)
         {
-            return $"SELECT * FROM {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}({BuildProcedureParameterList(structure.ProcedureParameters)})";
-        }
-        private string BuildProcedureParameterList(Dictionary<string, object> parameters)
-        {
-            if (parameters == null || parameters.Count == 0)
-            {
-                return "";
-            }
-
-            List<string> parameterList = new();
-            foreach (KeyValuePair<string, object> param in parameters)
-            {
-                parameterList.Add($"{QuoteIdentifier(param.Key)} := {FormatParameterValue(param.Value)}");
-            }
-
-            return string.Join(", ", parameterList);
-        }
-
-        private static string FormatParameterValue(object value)
-        {
-            if (value == null)
-            {
-                return "NULL";
-            }
-
-            if (value is string || value is char)
-            {
-                // Handle string values, escaping single quotes
-                return $"'{value.ToString()!.Replace("'", "''")}'";
-            }
-
-            if (value is bool boolValue)
-            {
-                return boolValue ? "TRUE" : "FALSE";
-            }
-
-            if (value is DateTime dateTimeValue)
-            {
-                return $"'{dateTimeValue:yyyy-MM-dd HH:mm:ss}'";
-            }
-
-            // Handle numeric and other types
-            return value.ToString()!;
+            string arguments = string.Join(", ", structure.ProcedureParameters.Select(
+                parameter => $"{QuoteIdentifier(parameter.Key)} := {parameter.Value}"));
+            return $"SELECT * FROM {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}({arguments})";
         }
 
         public string Build(SqlUpsertQueryStructure structure)

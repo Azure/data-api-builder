@@ -58,7 +58,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 queryString: null,
                 entityNameOrPath: "Notebook",
                 sqlQuery: $"SELECT id, notebookname, color, ownername FROM notebooks WHERE id = {id}",
-                operationType: ifMatch ? EntityActionOperation.Update : EntityActionOperation.Upsert,
+                operationType: EntityActionOperation.Upsert,
                 headers: ifMatch ? new HeaderDictionary { ["If-Match"] = "*" } : null,
                 requestBody: "{}",
                 expectedStatusCode: status,

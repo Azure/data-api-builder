@@ -1700,6 +1700,69 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Find
             );
         }
 
+        /// <summary>
+        /// Verifies string functions nested inside a comparison are rejected.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("(not startswith(title, 'Awesome')) eq true", DisplayName = "Negated function")]
+        [DataRow("(contains(title, 'Awesome') and id eq 1) eq true", DisplayName = "Function inside and")]
+        [DataRow("(id eq 1 or endswith(title, 'book')) ne false", DisplayName = "Function inside or")]
+        public async Task FindTestWithStringFunctionInsideComparison(string filter)
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: string.Empty,
+                queryString: $"?$filter={filter}",
+                entityNameOrPath: _integrationEntityName,
+                sqlQuery: string.Empty,
+                exceptionExpected: true,
+                expectedErrorMessage: "$filter query parameter is not well formed.",
+                expectedStatusCode: HttpStatusCode.BadRequest,
+                expectedSubStatusCode: "BadRequest"
+            );
+        }
+
+        /// <summary>
+        /// Verifies a string function in $filter is forbidden when the role can't read the column.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("contains(categoryName, 'ale')", DisplayName = "contains")]
+        [DataRow("startswith(categoryName, 'Tal')", DisplayName = "startswith")]
+        [DataRow("endswith(categoryName, 'les')", DisplayName = "endswith")]
+        [DataRow("categoryid eq 2 and not contains(categoryName, 'x')", DisplayName = "Nested contains")]
+        public async Task FindTestWithStringFunctionOnForbiddenColumn(string filter)
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: string.Empty,
+                queryString: $"?$select=categoryid&$filter={filter}",
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: string.Empty,
+                exceptionExpected: true,
+                expectedErrorMessage: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                expectedStatusCode: HttpStatusCode.Forbidden,
+                expectedSubStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed.ToString(),
+                clientRoleHeader: "test_role_with_excluded_fields"
+            );
+        }
+
+        /// <summary>
+        /// Verifies the filters from <see cref="FindTestWithStringFunctionOnForbiddenColumn"/> succeed for a role that can read the column.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("contains(categoryName, 'ale')", DisplayName = "contains")]
+        [DataRow("startswith(categoryName, 'Tal')", DisplayName = "startswith")]
+        [DataRow("endswith(categoryName, 'les')", DisplayName = "endswith")]
+        [DataRow("categoryid eq 2 and not contains(categoryName, 'x')", DisplayName = "Nested contains")]
+        public virtual async Task FindTestWithStringFunctionOnAllowedColumn(string filter)
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: string.Empty,
+                queryString: $"?$select=categoryid&$filter={filter}",
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: GetQuery("FindTestWithStringFunctionOnAllowedColumn"),
+                clientRoleHeader: "authenticated"
+            );
+        }
+
         [TestMethod]
         public virtual async Task FindTestWithInvalidFieldsInQueryStringOnViews()
         {

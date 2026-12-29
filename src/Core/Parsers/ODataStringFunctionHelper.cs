@@ -52,17 +52,29 @@ namespace Azure.DataApiBuilder.Core.Parsers
 
         /// <summary>
         /// String functions are only supported as conditions in their own right. Comparing their
-        /// result, as in <c>startswith(title, 'A') eq true</c>, is rejected rather than translated.
+        /// result, as in <c>startswith(title, 'A') eq true</c> or
+        /// <c>(not startswith(title, 'A')) eq true</c>, is rejected rather than translated.
         /// </summary>
         /// <param name="nodeIn">The binary operator node.</param>
-        /// <exception cref="NotSupportedException">A function call is an operand of a comparison.</exception>
+        /// <exception cref="NotSupportedException">A comparison operand contains a function call.</exception>
         public static void ThrowIfFunctionIsCompared(BinaryOperatorNode nodeIn)
         {
             if (nodeIn.OperatorKind is not (BinaryOperatorKind.And or BinaryOperatorKind.Or) &&
-                (Unwrap(nodeIn.Left) is SingleValueFunctionCallNode || Unwrap(nodeIn.Right) is SingleValueFunctionCallNode))
+                (ContainsFunctionCall(nodeIn.Left) || ContainsFunctionCall(nodeIn.Right)))
             {
-                throw new NotSupportedException("A function call cannot be an operand of a comparison; use it directly as a condition.");
+                throw new NotSupportedException("A function call cannot be used inside a comparison; use it directly as a condition.");
             }
+        }
+
+        private static bool ContainsFunctionCall(QueryNode node)
+        {
+            return Unwrap(node) switch
+            {
+                SingleValueFunctionCallNode => true,
+                UnaryOperatorNode unary => ContainsFunctionCall(unary.Operand),
+                BinaryOperatorNode binary => ContainsFunctionCall(binary.Left) || ContainsFunctionCall(binary.Right),
+                _ => false
+            };
         }
 
         /// <summary>

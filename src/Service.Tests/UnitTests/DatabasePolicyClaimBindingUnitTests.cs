@@ -520,6 +520,32 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
+        /// Verifies MySQL uses its own escape character in both the pattern and the predicate.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("contains", @"%50!%!_![x!]!!\%", DisplayName = "contains")]
+        [DataRow("startswith", @"50!%!_![x!]!!\%", DisplayName = "startswith")]
+        [DataRow("endswith", @"%50!%!_![x!]!!\", DisplayName = "endswith")]
+        public void StringFunctionClaim_UsesExplicitEscapeCharacterForMySql(string function, string expectedPattern)
+        {
+            (AuthorizationResolver resolver, DefaultHttpContext context) = CreateAuthorizationContext(
+                $"{function}(@item.textCol, @claims.value)",
+                new Claim("value", @"50%_[x]!\", ClaimValueTypes.String));
+            Mock<ISqlMetadataProvider> metadataProvider = CreateMetadataProvider(DatabaseType.MySQL);
+
+            TestSqlQueryStructure sqlStructure = new(metadataProvider.Object, resolver);
+            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(
+                OPERATION,
+                sqlStructure,
+                context,
+                resolver,
+                metadataProvider.Object);
+
+            Assert.AreEqual("(`textCol` LIKE @param0 ESCAPE '!')", sqlStructure.GetDbPolicyForOperation(OPERATION));
+            AssertParameterValues(sqlStructure, expectedPattern);
+        }
+
+        /// <summary>
         /// Verifies the SQL Server read path adds ESCAPE to GraphQL LIKE predicates without
         /// adding a second one to policy and $filter predicates that already have it.
         /// </summary>
@@ -574,6 +600,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [DataRow("contains(@item.textCol, '')", "value", DisplayName = "Empty constant")]
         [DataRow("tolower(@item.textCol) eq @claims.value", "value", DisplayName = "Unsupported function")]
         [DataRow("contains(@item.textCol, @claims.value) eq true", "value", DisplayName = "Function compared to a value")]
+        [DataRow("(not contains(@item.textCol, @claims.value)) eq true", "value", DisplayName = "Negated function compared to a value")]
+        [DataRow("true eq (not contains(@item.textCol, @claims.value))", "value", DisplayName = "Value compared to a negated function")]
+        [DataRow("(contains(@item.textCol, @claims.value) and @item.intCol eq 1) eq true", "value", DisplayName = "Function inside and compared to a value")]
+        [DataRow("(@item.intCol eq 1 or not contains(@item.textCol, @claims.value)) ne false", "value", DisplayName = "Negated function inside or compared to a value")]
         public void UnsupportedStringFunctionPolicy_FailsClosed(string policy, string? claimValue)
         {
             Claim claim = claimValue is null
@@ -602,6 +632,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [DataRow("contains(@item.textCol, @claims.value)", null, DisplayName = "Null claim")]
         [DataRow("contains(@item.textCol, @claims.value)", "", DisplayName = "Empty claim")]
         [DataRow("contains(@item.textCol, @claims.value) eq true", "value", DisplayName = "Function compared to a value")]
+        [DataRow("(not contains(@item.textCol, @claims.value)) eq true", "value", DisplayName = "Negated function compared to a value")]
+        [DataRow("true eq (not contains(@item.textCol, @claims.value))", "value", DisplayName = "Value compared to a negated function")]
+        [DataRow("(contains(@item.textCol, @claims.value) and @item.intCol eq 1) eq true", "value", DisplayName = "Function inside and compared to a value")]
+        [DataRow("(@item.intCol eq 1 or not contains(@item.textCol, @claims.value)) ne false", "value", DisplayName = "Negated function inside or compared to a value")]
         public void UnsupportedStringFunctionPolicy_FailsAuthorizationForCosmos(string policy, string? claimValue)
         {
             Claim claim = claimValue is null
@@ -737,8 +771,13 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 .Returns(new Dictionary<string, Entity>());
             metadataProvider.Setup(provider => provider.GetSourceDefinition(ENTITY_NAME)).Returns(sourceDefinition);
             metadataProvider.Setup(provider => provider.GetDatabaseType()).Returns(databaseType);
-            metadataProvider.Setup(provider => provider.GetQueryBuilder()).Returns(
-                databaseType is DatabaseType.DWSQL ? new DwSqlQueryBuilder() : new MsSqlQueryBuilder());
+            IQueryBuilder queryBuilder = databaseType switch
+            {
+                DatabaseType.DWSQL => new DwSqlQueryBuilder(),
+                DatabaseType.MySQL => new MySqlQueryBuilder(),
+                _ => new MsSqlQueryBuilder()
+            };
+            metadataProvider.Setup(provider => provider.GetQueryBuilder()).Returns(queryBuilder);
 
             string? exposedName;
             metadataProvider

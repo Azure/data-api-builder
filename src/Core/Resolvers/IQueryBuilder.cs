@@ -92,7 +92,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         public string QuoteTableNameAsDBConnectionParam(string param);
 
         /// <summary>
-        /// Builds a LIKE predicate for a pattern whose wildcards are escaped with a backslash.
+        /// The character that escapes wildcards in patterns passed to <see cref="BuildLikePredicate"/>.
+        /// </summary>
+        char LikeEscapeCharacter => '\\';
+
+        /// <summary>
+        /// Builds a LIKE predicate for a pattern whose wildcards are escaped with <see cref="LikeEscapeCharacter"/>.
         /// </summary>
         string BuildLikePredicate(string column, string pattern) => $"{column} LIKE {pattern}";
 

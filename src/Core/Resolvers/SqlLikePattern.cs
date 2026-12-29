@@ -14,13 +14,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
     }
 
     /// <summary>
-    /// Builds LIKE patterns with wildcards escaped by a backslash.
+    /// Builds LIKE patterns with escaped wildcards.
     /// </summary>
     internal static class SqlLikePattern
     {
-        public static string Create(LikeMatch match, string value)
+        public static string Create(LikeMatch match, string value, char escapeCharacter = '\\')
         {
-            string escaped = Escape(value);
+            string escaped = Escape(value, escapeCharacter);
             return match switch
             {
                 LikeMatch.Contains => $"%{escaped}%",
@@ -30,13 +30,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             };
         }
 
-        public static string Escape(string input)
+        public static string Escape(string input, char escapeCharacter)
         {
-            input = input.Replace(@"\", @"\\");
-            input = input.Replace(@"%", @"\%");
-            input = input.Replace(@"[", @"\[");
-            input = input.Replace(@"]", @"\]");
-            input = input.Replace(@"_", @"\_");
+            input = input.Replace($"{escapeCharacter}", $"{escapeCharacter}{escapeCharacter}");
+            input = input.Replace("%", $"{escapeCharacter}%");
+            input = input.Replace("[", $"{escapeCharacter}[");
+            input = input.Replace("]", $"{escapeCharacter}]");
+            input = input.Replace("_", $"{escapeCharacter}_");
             return input;
         }
     }

@@ -117,7 +117,8 @@ namespace Azure.DataApiBuilder.Core.Parsers
             (LikeMatch match, SingleValuePropertyAccessNode field, string value) = ODataStringFunctionHelper.GetFieldAndValue(nodeIn);
             IQueryBuilder queryBuilder = _metadataProvider.GetQueryBuilder();
             string backingColumnName = GetBackingColumn(field);
-            string param = _struct.MakeDbConnectionParam(SqlLikePattern.Create(match, value), backingColumnName, lengthOverride: true);
+            string pattern = SqlLikePattern.Create(match, value, queryBuilder.LikeEscapeCharacter);
+            string param = _struct.MakeDbConnectionParam(pattern, backingColumnName, lengthOverride: true);
             return $"({queryBuilder.BuildLikePredicate(queryBuilder.QuoteIdentifier(backingColumnName), param)})";
         }
 

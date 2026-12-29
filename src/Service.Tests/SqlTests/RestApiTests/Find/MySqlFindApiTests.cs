@@ -969,6 +969,17 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Find
                 "
             },
             {
+                "FindTestWithStringFunctionOnAllowedColumn",
+                @"
+                    SELECT JSON_ARRAYAGG(JSON_OBJECT('categoryid', categoryid)) AS data
+                    FROM (
+                        SELECT categoryid
+                        FROM " + _Composite_NonAutoGenPK_TableName + @"
+                        WHERE categoryName = 'Tales'
+                    ) AS subq
+                "
+            },
+            {
                 "FindWithSelectFieldsWithoutPKOnTableWithCompositePK",
                 @"
                     SELECT JSON_ARRAYAGG(JSON_OBJECT('categoryName', categoryName)) AS data

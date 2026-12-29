@@ -33,6 +33,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return _builder.QuoteIdentifier(ident);
         }
 
+        /// <summary>
+        /// Not a backslash, whose meaning in MySQL depends on the NO_BACKSLASH_ESCAPES SQL mode.
+        /// </summary>
+        public char LikeEscapeCharacter => '!';
+
+        /// <inheritdoc />
+        public string BuildLikePredicate(string column, string pattern)
+        {
+            return $"{column} LIKE {pattern} ESCAPE '{LikeEscapeCharacter}'";
+        }
+
         /// <inheritdoc />
         public string Build(SqlQueryStructure structure)
         {

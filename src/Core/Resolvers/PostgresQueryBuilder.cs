@@ -328,48 +328,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             return string.Join(", ", builtColumns);
         }
+        /// <inheritdoc/>
         public string BuildStoredProcedureResultDetailsQuery(string databaseObjectName)
         {
-            // Parse schema and procedure name from the fully qualified name (schema.procedure)
-            string schemaName;
-            string procedureName;
-            string[] parts = databaseObjectName.Split('.');
-            if (parts.Length == 2)
-            {
-                schemaName = parts[0];
-                procedureName = parts[1];
-            }
-            else
-            {
-                schemaName = "public";
-                procedureName = databaseObjectName;
-            }
-
-            // Escape single quotes to prevent SQL injection
-            schemaName = schemaName.Replace("'", "''");
-            procedureName = procedureName.Replace("'", "''");
-
-            string query = $@"
-    SELECT
-        p.parameter_name AS name,
-        p.data_type AS system_type_name,
-        CASE
-            WHEN p.parameter_mode = 'IN' THEN FALSE
-            ELSE TRUE
-        END AS is_nullable
-    FROM
-        information_schema.parameters p
-    JOIN
-        information_schema.routines r
-        ON p.specific_name = r.specific_name
-    WHERE
-        r.routine_schema = '{schemaName}'
-        AND p.parameter_mode = 'OUT'
-        AND r.routine_name = '{procedureName}'
-    ORDER BY
-        p.ordinal_position";
-
-            return query;
+            throw new NotImplementedException();
         }
 
         /// <inheritdoc/>

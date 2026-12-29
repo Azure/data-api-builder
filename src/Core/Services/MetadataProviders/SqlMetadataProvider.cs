@@ -602,7 +602,8 @@ namespace Azure.DataApiBuilder.Core.Services
             string entityName,
             string schemaName,
             string storedProcedureSourceName,
-            StoredProcedureDefinition storedProcedureDefinition)
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
         {
             throw new NotImplementedException("FillSchemaForFunctionAsync must be implemented in a database-specific provider.");
         }
@@ -1342,12 +1343,13 @@ namespace Azure.DataApiBuilder.Core.Services
                         GetStoredProcedureDefinition(entityName),
                         cancellationToken);
 
-                    if (GetDatabaseType() == DatabaseType.MSSQL || GetDatabaseType() == DatabaseType.DWSQL || GetDatabaseType() == DatabaseType.PostgreSQL)
+                    if (GetDatabaseType() == DatabaseType.MSSQL || GetDatabaseType() == DatabaseType.DWSQL)
                     {
                         await PopulateResultSetDefinitionsForStoredProcedureAsync(
                             GetSchemaName(entityName),
                             GetDatabaseObjectName(entityName),
-                            GetStoredProcedureDefinition(entityName));
+                            GetStoredProcedureDefinition(entityName),
+                            cancellationToken);
                     }
                 }
                 else if (entitySourceType is EntitySourceType.Function)
@@ -1357,16 +1359,8 @@ namespace Azure.DataApiBuilder.Core.Services
                         entityName,
                         GetSchemaName(entityName),
                         GetDatabaseObjectName(entityName),
-                        GetStoredProcedureDefinition(entityName));
-
-                    if (GetDatabaseType() == DatabaseType.MSSQL || GetDatabaseType() == DatabaseType.DWSQL)
-                    {
-                        await PopulateResultSetDefinitionsForStoredProcedureAsync(
-                            GetSchemaName(entityName),
-                            GetDatabaseObjectName(entityName),
-                            GetStoredProcedureDefinition(entityName),
-                            cancellationToken);
-                    }
+                        GetStoredProcedureDefinition(entityName),
+                        cancellationToken);
                 }
                 else if (entitySourceType is EntitySourceType.Table)
                 {

@@ -70,18 +70,6 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             return "public";
         }
-        /// <inheritdoc/>
-        protected override Task FillSchemaForStoredProcedureAsync(
-            Entity procedureEntity,
-            string entityName,
-            string schemaName,
-            string storedProcedureSourceName,
-            StoredProcedureDefinition storedProcedureDefinition)
-        {
-            // PostgreSQL does not support stored procedures in the same way as other databases.
-            // Function support is handled via FillSchemaForFunctionAsync.
-            return Task.CompletedTask;
-        }
 
         /// <inheritdoc/>
         protected override async Task FillSchemaForFunctionAsync(
@@ -89,35 +77,43 @@ namespace Azure.DataApiBuilder.Core.Services
             string entityName,
             string schemaName,
             string storedProcedureSourceName,
-            StoredProcedureDefinition storedProcedureDefinition)
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
         {
             using NpgsqlConnection conn = new(ConnectionString);
 
             try
             {
-                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
-                await conn.OpenAsync();
+                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName, cancellationToken);
+                await conn.OpenAsync(cancellationToken);
 
-                // Retrieve function metadata from PostgreSQL information schema
-                string procedureMetadataQuery = @"
-                    SELECT routine_name
+                string functionMetadataQuery = @"
+                    SELECT specific_name
                     FROM information_schema.routines
-                    WHERE routine_schema = @schemaName AND routine_name = @procedureName";
+                    WHERE routine_schema = @schemaName AND routine_name = @functionName
+                      AND routine_type = 'FUNCTION'";
 
-                using (NpgsqlCommand procedureCommand = new(procedureMetadataQuery, conn))
+                string specificName;
+                using (NpgsqlCommand functionCommand = new(functionMetadataQuery, conn))
                 {
-                    procedureCommand.Parameters.AddWithValue("@schemaName", schemaName);
-                    procedureCommand.Parameters.AddWithValue("@procedureName", storedProcedureSourceName);
+                    functionCommand.Parameters.AddWithValue("@schemaName", schemaName);
+                    functionCommand.Parameters.AddWithValue("@functionName", storedProcedureSourceName);
 
-                    using NpgsqlDataReader reader = await procedureCommand.ExecuteReaderAsync();
-                    using DataTable procedureMetadata = new();
-                    procedureMetadata.Load(reader);
-
-                    if (procedureMetadata.Rows.Count == 0)
+                    using NpgsqlDataReader reader = await functionCommand.ExecuteReaderAsync(cancellationToken);
+                    if (!await reader.ReadAsync(cancellationToken))
                     {
                         throw new DataApiBuilderException(
                             message: $"No function definition found for the given database object {storedProcedureSourceName}",
                             statusCode: System.Net.HttpStatusCode.ServiceUnavailable,
+                            subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+                    }
+
+                    specificName = reader.GetString(0);
+                    if (await reader.ReadAsync(cancellationToken))
+                    {
+                        throw new DataApiBuilderException(
+                            message: $"The PostgreSQL function {schemaName}.{storedProcedureSourceName} is overloaded; configure a uniquely named function.",
+                            statusCode: HttpStatusCode.ServiceUnavailable,
                             subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
                     }
                 }
@@ -129,25 +125,29 @@ namespace Azure.DataApiBuilder.Core.Services
                         p.data_type
                     FROM
                         information_schema.parameters p
-                    JOIN
-                        information_schema.routines r ON p.specific_name = r.specific_name
                     WHERE
-                        p.parameter_mode = 'IN' AND
-                        r.routine_schema = @schemaName AND r.routine_name = @functionName";
+                        p.parameter_mode IN ('IN', 'INOUT') AND
+                        p.specific_catalog = current_database() AND
+                        p.specific_schema = @schemaName AND p.specific_name = @specificName
+                    ORDER BY p.ordinal_position";
 
                 using (NpgsqlCommand parameterCommand = new(parameterMetadataQuery, conn))
                 {
                     parameterCommand.Parameters.AddWithValue("@schemaName", schemaName);
-                    parameterCommand.Parameters.AddWithValue("@functionName", storedProcedureSourceName);
+                    parameterCommand.Parameters.AddWithValue("@specificName", specificName);
 
-                    using NpgsqlDataReader reader = await parameterCommand.ExecuteReaderAsync();
-                    using DataTable parameterMetadata = new();
-                    parameterMetadata.Load(reader);
-
-                    // For each row/parameter, add an entry to StoredProcedureDefinition.Parameters dictionary
-                    foreach (DataRow row in parameterMetadata.Rows)
+                    using NpgsqlDataReader reader = await parameterCommand.ExecuteReaderAsync(cancellationToken);
+                    while (await reader.ReadAsync(cancellationToken))
                     {
-                        string sqlType = (string)row["data_type"];
+                        if (reader.IsDBNull(0))
+                        {
+                            throw new DataApiBuilderException(
+                                message: $"The PostgreSQL function {schemaName}.{storedProcedureSourceName} has an unnamed input parameter; all input parameters must be named.",
+                                statusCode: HttpStatusCode.ServiceUnavailable,
+                                subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+                        }
+
+                        string sqlType = reader.GetString(1);
                         Type systemType = SqlToCLRType(sqlType);
                         ParameterDefinition paramDefinition = new()
                         {
@@ -155,7 +155,7 @@ namespace Azure.DataApiBuilder.Core.Services
                             DbType = TypeHelper.GetDbTypeFromSystemType(systemType)
                         };
 
-                        storedProcedureDefinition.Parameters.TryAdd((string)row["parameter_name"], paramDefinition);
+                        storedProcedureDefinition.Parameters.Add(reader.GetString(0), paramDefinition);
                     }
                 }
             }
@@ -163,7 +163,7 @@ namespace Azure.DataApiBuilder.Core.Services
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 string message = $"Cannot obtain Schema for entity {entityName} " +
                                  $"with underlying database object source: {schemaName}.{storedProcedureSourceName} " +

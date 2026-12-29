@@ -206,16 +206,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     $"SELECT {MakeUpsertSelections(structure)} WHERE @existed = 0;";
             }
 
-            internal string BuildReplacementLookup(SqlUpsertQueryStructure structure, bool currentRead = false)
-            {
-                string tableName = QuoteIdentifier(structure.DatabaseObject.Name);
-                string pkPredicates = Build(structure.Predicates);
-                string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
-                // After a concurrent insert, a locking read sees the winner despite our earlier snapshot.
-                string lockClause = currentRead ? " LOCK IN SHARE MODE" : string.Empty;
-                return $"SELECT EXISTS(SELECT 1 FROM {tableName} WHERE {pkPredicates}{lockClause}) AS {QuoteIdentifier(ROW_EXISTED_BEFORE_UPSERT)}; " +
-                    $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {updatePredicates}{lockClause};";
-            }
+        }
+
+        internal string BuildReplacementLookup(SqlUpsertQueryStructure structure, bool currentRead = false)
+        {
+            string tableName = QuoteIdentifier(structure.DatabaseObject.Name);
+            string pkPredicates = Build(structure.Predicates);
+            string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
+            // After a concurrent insert, a locking read sees the winner despite our earlier snapshot.
+            string lockClause = currentRead ? " LOCK IN SHARE MODE" : string.Empty;
+            return $"SELECT EXISTS(SELECT 1 FROM {tableName} WHERE {pkPredicates}{lockClause}) AS {QuoteIdentifier(ROW_EXISTED_BEFORE_UPSERT)}; " +
+                $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {updatePredicates}{lockClause};";
         }
 
         /// <inheritdoc />

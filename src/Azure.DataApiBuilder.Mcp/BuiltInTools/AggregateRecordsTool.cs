@@ -130,7 +130,7 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                         },
                         ""after"": {
                             ""type"": ""string"",
-                            ""description"": ""Opaque cursor from a previous endCursor for next-page retrieval. Requires groupby and first. Do not construct manually.""
+                            ""description"": ""Opaque cursor from a previous endCursor for next-page retrieval. Requires groupby. Send it with the same inputs as the previous call, including first if that call set it. Do not construct manually.""
                         }
                     },
                     ""required"": [""entity"", ""function""]
@@ -552,7 +552,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
 
         /// <summary>
         /// Validates that parameters requiring groupby (first, after) are only used when groupby is present.
-        /// Also validates that 'after' requires 'first'.
+        /// 'after' does not require 'first': with groupby, an omitted 'first' uses the default page size (#3981),
+        /// so a follow-up request can pass the returned endCursor with the same inputs as the first request.
         /// Note: 'orderby' without groupby is silently ignored rather than rejected (see #3279).
         /// </summary>
         internal static CallToolResult? ValidateGroupByDependencies(
@@ -581,12 +582,6 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
                         "The 'after' parameter requires 'groupby' to be specified. Pagination applies to grouped aggregation results.", logger);
                 }
-            }
-
-            if (!string.IsNullOrEmpty(after) && !first.HasValue)
-            {
-                return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments",
-                    "The 'after' parameter requires 'first' to be specified. Provide 'first' to enable pagination.", logger);
             }
 
             return null;

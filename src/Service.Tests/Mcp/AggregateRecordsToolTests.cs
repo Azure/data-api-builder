@@ -544,7 +544,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"first\":0}", "InvalidArguments", DisplayName = "Page size must be positive")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"first\":1}", "InvalidArguments", DisplayName = "Page size requires group-by")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"after\":\"MA==\"}", "InvalidArguments", DisplayName = "Cursor requires page size")]
-        [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"after\":\"MA==\"}", "InvalidArguments", DisplayName = "Grouped cursor still requires page size")]
+        [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"after\":\"MA==\"}", "EntityNotFound", DisplayName = "Grouped cursor without page size reaches metadata resolution")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"having\":{\"in\":[]}}", "InvalidArguments", DisplayName = "Having in-list cannot be empty")]
         public async Task AggregateRecords_AdditionalArgumentEdges_ReturnExpectedError(string json, string expectedError)
         {
@@ -682,6 +682,48 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 CreateConfig(pagination: pagination));
 
             Assert.AreEqual(expectedFirst, parsed.First);
+        }
+
+        /// <summary>
+        /// The follow-up request for the next page sends the same inputs plus the returned endCursor
+        /// as 'after'. When the first request omitted 'first', the follow-up does too, so it must
+        /// page with the default page size from the cursor's offset instead of being rejected.
+        /// </summary>
+        [TestMethod]
+        public void GroupByCursorWithoutFirst_ContinuesWithDefaultPageSize()
+        {
+            string after = Convert.ToBase64String(Encoding.UTF8.GetBytes("100"));
+            AggregateRecordsTool.AggregateArguments args = ParseValidArguments(
+                $"{{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"],\"after\":\"{after}\"}}",
+                CreateConfig());
+
+            Assert.AreEqual(100, args.First);
+            Assert.AreEqual(after, args.After);
+
+            SqlQueryStructure structure = CreateUninitializedQueryStructure();
+            Mock<IQueryBuilder> builder = new();
+            builder.Setup(x => x.QuoteIdentifier(It.IsAny<string>()))
+                .Returns((string value) => $"[{value}]");
+            InvokePrivate<string>(
+                "ApplyOrderByAndPagination",
+                "SELECT TOP 101 [title], sum([price]) AS [sum_price] FROM [books] GROUP BY [title] FOR JSON PATH",
+                args, structure, builder.Object, "price", "sum_price");
+
+            Assert.AreEqual(100, structure.Parameters["@param0"].Value);
+            Assert.AreEqual(101, structure.Parameters["@param1"].Value);
+
+            JsonArray rows = new();
+            for (int i = 101; i <= 120; i++)
+            {
+                rows.Add(new JsonObject { ["title"] = $"C{i}", ["sum_price"] = i });
+            }
+
+            CallToolResult result = InvokePrivateResponseBuilder(
+                "BuildPaginatedResponse", rows, args.First!.Value, args.After, "Book", null);
+            JsonElement page = ParseContent(result).GetProperty("result");
+
+            Assert.AreEqual(20, page.GetProperty("items").GetArrayLength());
+            Assert.IsFalse(page.GetProperty("hasNextPage").GetBoolean());
         }
 
         [TestMethod]
@@ -961,7 +1003,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [DataTestMethod]
         [DataRow(0, true, 1, null, false, "first", DisplayName = "Page size without group-by is rejected")]
         [DataRow(0, true, null, "MA==", false, "after", DisplayName = "Cursor without group-by is rejected")]
-        [DataRow(1, true, null, "MA==", false, "first", DisplayName = "Cursor without page size is rejected")]
+        [DataRow(1, true, null, "MA==", true, null, DisplayName = "Grouped cursor without page size is allowed")]
         [DataRow(0, true, null, null, true, null, DisplayName = "Order-by without group-by is ignored")]
         public void ValidateGroupByDependencies_HandlesEveryDependency(
             int groupbyCount,

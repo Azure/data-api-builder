@@ -1685,7 +1685,7 @@ namespace Cli
                     AuthenticationOptions AuthOptions;
                     if (updatedHostOptions?.Authentication == null || updatedHostOptions.Authentication?.Jwt == null)
                     {
-                        jwtOptions = new(Audience: (string)updatedValue, null);
+                        jwtOptions = new() { Audience = (string)updatedValue };
                     }
                     else
                     {
@@ -1713,7 +1713,7 @@ namespace Cli
                     AuthenticationOptions AuthOptions;
                     if (updatedHostOptions?.Authentication == null || updatedHostOptions.Authentication?.Jwt == null)
                     {
-                        jwtOptions = new(null, Issuer: (string)updatedValue);
+                        jwtOptions = new() { Issuer = (string)updatedValue };
                     }
                     else
                     {

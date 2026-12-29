@@ -103,12 +103,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     builder.SslMode = SslMode.VerifyFull;
                 }
 
-                ConnectionStringBuilders.TryAdd(dataSourceName, builder);
-
                 PostgreSqlOptions? sessionOptions = dataSource.GetTypedOptions<PostgreSqlOptions>();
-                _dataSourceToSessionContextUsage[dataSourceName] =
-                    sessionOptions is not null && sessionOptions.SetSessionContext;
+                bool setSessionContext = sessionOptions?.SetSessionContext == true;
+                if (setSessionContext)
+                {
+                    // The claim and data commands must share a physical connection, and Npgsql
+                    // must reset that connection before it serves another request from the pool.
+                    builder.Multiplexing = false;
+                    builder.NoResetOnClose = false;
+                }
 
+                ConnectionStringBuilders.TryAdd(dataSourceName, builder);
+                _dataSourceToSessionContextUsage[dataSourceName] = setSessionContext;
                 _dataSourceAccessTokenUsage[dataSourceName] = ShouldManagedIdentityAccessBeAttempted(builder);
             }
         }

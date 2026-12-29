@@ -3,9 +3,11 @@
 
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Service.Services;
 using HotChocolate;
+using HotChocolate.Execution.Processing;
 using HotChocolate.Resolvers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
@@ -72,7 +74,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     Path connectionPath = P("work_order_by_pk", "logs");
                     Assert.AreSame(rootMetadata, ResolveObjectMetadata(connectionPath, contextData));
                     StoreMetadata(connectionPath, logsConnection, contextData);
-                    Assert.AreSame(logsConnection, ResolveObjectMetadata(P("work_order_by_pk", "logs", "items"), contextData));
+                    Assert.AreSame(logsConnection, ResolveListMetadata(P("work_order_by_pk", "logs", "items"), contextData));
                     StoreMetadata(P("work_order_by_pk", "logs", "items"), logsMetadata, contextData);
                 }
 
@@ -81,7 +83,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     Path connectionPath = P("work_order_by_pk", "children");
                     Assert.AreSame(rootMetadata, ResolveObjectMetadata(connectionPath, contextData));
                     StoreMetadata(connectionPath, childrenConnection, contextData);
-                    Assert.AreSame(childrenConnection, ResolveObjectMetadata(P("work_order_by_pk", "children", "items"), contextData));
+                    Assert.AreSame(childrenConnection, ResolveListMetadata(P("work_order_by_pk", "children", "items"), contextData));
                     StoreMetadata(P("work_order_by_pk", "children", "items"), childrenMetadata, contextData);
                 }
 
@@ -107,7 +109,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
                 // Resolving the nested specs connection and its items field stays consistent.
                 StoreMetadata(specsObjectPath, specsConnection!, contextData);
-                Assert.AreSame(specsConnection, ResolveObjectMetadata(P("work_order_by_pk", "children", "items", 0, "specs", "items"), contextData), $"logsFirst={logsFirst}");
+                Assert.AreSame(specsConnection, ResolveListMetadata(P("work_order_by_pk", "children", "items", 0, "specs", "items"), contextData), $"logsFirst={logsFirst}");
 
                 // Both sibling list metadata entries remain distinct and populated.
                 Assert.AreSame(logsMetadata, ResolveObjectMetadata(P("work_order_by_pk", "logs", "items", 0, "child"), contextData), $"logsFirst={logsFirst}");
@@ -131,6 +133,21 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             context.SetupGet(x => x.Path).Returns(path);
             context.SetupGet(x => x.ContextData).Returns(contextData);
             return (IMetadata)Invoke("GetMetadataObjectField", context.Object)!;
+        }
+
+        private static IMetadata ResolveListMetadata(Path path, IDictionary<string, object?> contextData)
+        {
+            // GetMetadata checks context.Selection.ResponseName for the "items" list field.
+            // Selection is sealed, so build an uninitialized instance and set its response name.
+            Selection selection = (Selection)RuntimeHelpers.GetUninitializedObject(typeof(Selection));
+            typeof(Selection)
+                .GetField("<ResponseName>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(selection, "items");
+            Mock<IResolverContext> context = new();
+            context.SetupGet(x => x.Path).Returns(path);
+            context.SetupGet(x => x.ContextData).Returns(contextData);
+            context.SetupGet(x => x.Selection).Returns(selection);
+            return (IMetadata)Invoke("GetMetadata", context.Object)!;
         }
 
         private static object? Invoke(string methodName, params object?[] args)

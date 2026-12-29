@@ -9,9 +9,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
+using Azure.DataApiBuilder.Mcp.BuiltInTools;
 using Azure.DataApiBuilder.Mcp.Core;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -85,7 +88,45 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(1, CountOutputLines(stdoutCapture));
         }
 
-        private static McpStdioServer CreateServer(string? description, out StringWriter stdoutCapture)
+        [TestMethod]
+        public async Task RunAsync_ToolsList_AdvertisesReadOnlyTools()
+        {
+            McpToolRegistry registry = new();
+            registry.RegisterTool(new AggregateRecordsTool());
+            registry.RegisterTool(new DescribeEntitiesTool());
+            registry.RegisterTool(new ReadRecordsTool());
+            registry.RegisterTool(new CreateRecordTool());
+
+            using StringReader input = new("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""");
+            McpStdioServer server = CreateServer(null, out StringWriter stdoutCapture, registry, input);
+            await server.RunAsync(CancellationToken.None);
+
+            using JsonDocument response = JsonDocument.Parse(ExtractSingleOutputLine(stdoutCapture));
+            HashSet<string> expectedReadOnlyTools = new() { "aggregate_records", "describe_entities", "read_records" };
+            JsonElement tools = response.RootElement.GetProperty("result").GetProperty("tools");
+            Assert.AreEqual(4, tools.GetArrayLength());
+            foreach (JsonElement tool in tools.EnumerateArray())
+            {
+                string name = tool.GetProperty("name").GetString()!;
+                if (name == "create_record")
+                {
+                    Assert.IsFalse(tool.TryGetProperty("annotations", out _));
+                }
+                else
+                {
+                    Assert.IsTrue(expectedReadOnlyTools.Remove(name), $"Unexpected tool: {name}");
+                    Assert.IsTrue(tool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), name);
+                }
+            }
+
+            Assert.AreEqual(0, expectedReadOnlyTools.Count);
+        }
+
+        private static McpStdioServer CreateServer(
+            string? description,
+            out StringWriter stdoutCapture,
+            McpToolRegistry? registry = null,
+            TextReader? input = null)
         {
             stdoutCapture = new StringWriter();
             McpStdoutWriter stdoutWriter = new(stdoutCapture);
@@ -108,7 +149,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 .AddSingleton(runtimeConfigProvider)
                 .BuildServiceProvider();
 
-            return new McpStdioServer(new McpToolRegistry(), serviceProvider);
+            return new McpStdioServer(registry ?? new McpToolRegistry(), serviceProvider, input);
         }
 
         private static JsonElement InvokeHandleInitialize(McpStdioServer server, StringWriter stdoutCapture, string initializeRequestJson)

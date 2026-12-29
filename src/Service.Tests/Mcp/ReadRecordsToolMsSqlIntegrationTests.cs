@@ -241,6 +241,28 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         /// <summary>
+        /// The orderby items are plain OData expressions rather than parts of a URL, so a percent-encoded
+        /// space must not be decoded into the separator between a field and its direction.
+        /// </summary>
+        [TestMethod]
+        public async Task ReadRecords_OrderByWithPercentEncodedSpace_IsNotUrlDecoded()
+        {
+            CallToolResult encodedResult = await ExecuteReadAsync("Book", select: "id", orderby: new[] { "id%20desc" });
+
+            AssertError(encodedResult);
+            JsonElement error = ParseResultRoot(encodedResult).GetProperty("error");
+            Assert.AreEqual("BadRequest", error.GetProperty("type").GetString());
+            StringAssert.Contains(error.GetProperty("message").GetString(), "id%20desc");
+
+            CallToolResult result = await ExecuteReadAsync("Book", select: "id", orderby: new[] { "id desc" });
+
+            AssertSuccess(result, "ReadRecords with a space between the field and its direction should succeed.");
+            List<int> ids = GetRecordsArray(ParseResultRoot(result)).EnumerateArray().Select(r => r.GetProperty("id").GetInt32()).ToList();
+            Assert.IsTrue(ids.Count > 1, "Expected multiple records for ordering test.");
+            CollectionAssert.AreEqual(ids.OrderByDescending(id => id).ToList(), ids, "Records should be in descending order.");
+        }
+
+        /// <summary>
         /// Reads the first page with first=2, extracts the after cursor, then reads the second page
         /// and verifies it returns different records.
         /// </summary>

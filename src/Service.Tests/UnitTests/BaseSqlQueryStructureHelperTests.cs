@@ -5,7 +5,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Text.Json;
 using Azure.DataApiBuilder.Auth;
+using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Resolvers;
@@ -98,6 +100,65 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     string formatted = TestSqlQueryStructure.Stringify(number);
                     Assert.AreEqual(number, InvokeParse(formatted, number.GetType()));
                     Assert.AreEqual(number, structure.ParseTypedWithContext(number, "amount", number.GetType()));
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        [DataRow("en-US")]
+        public void SqlExecuteStructure_OmittedLegacyNumericDefaultsAreCultureIndependent(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                const string json = """
+                    {
+                      "object": "dbo.books",
+                      "type": "stored-procedure",
+                      "parameters": {
+                        "single": 1.25,
+                        "double": -1234.5,
+                        "decimal": 1234.5
+                      }
+                    }
+                    """;
+                EntitySource source = JsonSerializer.Deserialize<EntitySource>(json, RuntimeConfigLoader.GetSerializationOptions())!;
+                var (_, metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                StoredProcedureDefinition definition = (StoredProcedureDefinition)metadata.Object.GetSourceDefinition("Book");
+                Dictionary<string, object> expected = new()
+                {
+                    ["single"] = 1.25f,
+                    ["double"] = -1234.5d,
+                    ["decimal"] = 1234.5m
+                };
+
+                foreach (ParameterMetadata parameter in source.Parameters!)
+                {
+                    definition.Parameters[parameter.Name] = new ParameterDefinition
+                    {
+                        Name = parameter.Name,
+                        SystemType = expected[parameter.Name].GetType(),
+                        HasConfigDefault = parameter.Default is not null,
+                        ConfigDefaultValue = parameter.Default
+                    };
+                }
+
+                metadata.Setup(x => x.GetStoredProcedureDefinition("Book")).Returns(definition);
+                SqlExecuteStructure structure = new(
+                    "Book", metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, new Dictionary<string, object?>());
+
+                Assert.AreEqual(expected.Count, structure.ProcedureParameters.Count);
+                foreach ((string name, object value) in expected)
+                {
+                    string parameterName = (string)structure.ProcedureParameters[name];
+                    Assert.AreEqual(value, structure.Parameters[parameterName].Value);
                 }
             }
             finally

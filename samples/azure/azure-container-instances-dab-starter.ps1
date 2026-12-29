@@ -69,7 +69,7 @@
 
 .PARAMETER DabConfigFile
     [Optional] Path to the DAB configuration JSON file. Default: src/Service.Tests/dab-config.MsSql.json
-    The script will replace the connection string placeholder with actual SQL Server credentials.
+    The script will reference a secret-backed environment variable for the SQL connection string.
     Use a custom config file if you need different entity mappings or security settings.
 
 .EXAMPLE
@@ -316,7 +316,7 @@ $acrImageTag = "latest"
 # Convert SecureString to plain text with proper memory management
 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SqlAdminPassword)
 try {
-    $sqlAdminPasswordPlain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    $sqlAdminPasswordPlain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
 }
 finally {
     [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
@@ -343,6 +343,8 @@ if ($confirmation -ne 'y') {
     exit 0
 }
 
+. (Join-Path $PSScriptRoot 'dab-starter-temp.ps1')
+$deploymentDirectory = $null
 try {
     # Create Resource Group
     Write-Step "Creating resource group..."
@@ -487,12 +489,18 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
             Write-Host "Command: sqlcmd -S $sqlServer -U $sqlAdminUser -P *** -d $sqlDbName -i $sqlScriptPath -I" -ForegroundColor Yellow
     }
 
-    # Prepare DAB config with actual connection string
+    # Keep the SQL credentials out of the config file and blob.
     Write-Step "Preparing DAB configuration..."
-    $dabConfigPath = Join-Path $env:TEMP "dab-config.json"
-    $connectionString = "Server=$sqlServer,1433;Persist Security Info=False;User ID=$sqlAdminUser;Password=$sqlAdminPasswordPlain;Initial Catalog=$sqlDbName;MultipleActiveResultSets=False;Connection Timeout=30;TrustServerCertificate=True;"
-    
-    Update-DabConfigFile -SourceConfigPath $DabConfigFile -ConnectionString $connectionString -OutputPath $dabConfigPath
+    $deploymentDirectory = New-DabStarterTempDirectory
+    $dabConfigPath = Join-Path $deploymentDirectory 'dab-config.json'
+    $connection = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    $connection.DataSource = "$sqlServer,1433"
+    $connection.UserID = $sqlAdminUser
+    $connection.Password = $sqlAdminPasswordPlain
+    $connection.InitialCatalog = $sqlDbName
+    $connection.Encrypt = $true
+
+    Update-DabConfigFile -SourceConfigPath $DabConfigFile -ConnectionString "@env('DAB_CONNECTION_STRING')" -OutputPath $dabConfigPath
 
     # Upload config to Azure Storage Account for container to download
     Write-Step "Creating storage account for config file..."
@@ -539,8 +547,12 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
         --name "dab-config.json" `
         --permissions r `
         --expiry $expiryDate `
-        --full-uri -o tsv
-    
+        --https-only `
+        --full-uri --only-show-errors -o tsv
+    if ($LASTEXITCODE -ne 0 -or $configUrl -isnot [string] -or $configUrl -notmatch '^https://') {
+        throw "SAS URL generation failed"
+    }
+
     Write-Success "Generated SAS URL for config download"
     
     # Deploy Container Instance with command to download config
@@ -551,6 +563,11 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
     $armTemplate = @{
         '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#'
         contentVersion = '1.0.0.0'
+        parameters = @{
+            acrPassword = @{ type = 'secureString' }
+            dabConfigUrl = @{ type = 'secureString' }
+            dabConnectionString = @{ type = 'secureString' }
+        }
         resources = @(
             @{
                 type = 'Microsoft.ContainerInstance/containerGroups'
@@ -582,7 +599,11 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
                                     }
                                     @{
                                         name = 'CONFIG_URL'
-                                        value = $configUrl
+                                        secureValue = "[parameters('dabConfigUrl')]"
+                                    }
+                                    @{
+                                        name = 'DAB_CONNECTION_STRING'
+                                        secureValue = "[parameters('dabConnectionString')]"
                                     }
                                 )
                                 command = @('/bin/sh', '-c', 'curl -o /App/dab-config.json "$CONFIG_URL" && dotnet Azure.DataApiBuilder.Service.dll --ConfigFileName /App/dab-config.json')
@@ -593,7 +614,7 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
                         @{
                             server = $acrLoginServer
                             username = $acrName
-                            password = $acrPassword
+                            password = "[parameters('acrPassword')]"
                         }
                     )
                     ipAddress = @{
@@ -613,14 +634,23 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
         )
     }
     
-    $armTemplatePath = Join-Path $env:TEMP "aci-deployment-template.json"
+    $armTemplatePath = Join-Path $deploymentDirectory 'aci-deployment-template.json'
     $armTemplate | ConvertTo-Json -Depth 10 | Set-Content -Path $armTemplatePath -Encoding UTF8
-    
+    $armParametersPath = Join-Path $deploymentDirectory 'aci-deployment-parameters.json'
+    @{
+        '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+        contentVersion = '1.0.0.0'
+        parameters = @{
+            acrPassword = @{ value = $acrPassword }
+            dabConfigUrl = @{ value = $configUrl }
+            dabConnectionString = @{ value = $connection.ConnectionString }
+        }
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $armParametersPath -Encoding UTF8
+
     az deployment group create `
         --resource-group $ResourceGroup `
-        --template-file $armTemplatePath | Out-Null
-    
-    Remove-Item $armTemplatePath -ErrorAction SilentlyContinue
+        --template-file $armTemplatePath `
+        --parameters "@$armParametersPath" | Out-Null
     
     Write-Success "Container Instance deployed"
     
@@ -651,7 +681,6 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
     Write-Host "  Server:             $sqlServer"
     Write-Host "  Database:           $sqlDbName"
     Write-Host "  Admin User:         $sqlAdminUser"
-    Write-Host "  Admin Password:     ********** (saved to file earlier)"
     Write-Host ""
     Write-Host "Container Resources:" -ForegroundColor Cyan
     Write-Host "  CPU:                $ContainerCpu cores"
@@ -666,8 +695,6 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
     Write-Host ""
     Write-Host "  # View container logs"
     Write-Host "  az container logs --resource-group $ResourceGroup --name $aciName"
-    Write-Host ""
-    Write-Host "Configuration file generated at: $dabConfigPath" -ForegroundColor Yellow
     Write-Host ""
     Write-Host "To delete all resources, run:" -ForegroundColor Yellow
     Write-Host "  az group delete --name $ResourceGroup --yes --no-wait"
@@ -691,4 +718,7 @@ catch {
     }
     
     exit 1
+}
+finally {
+    Remove-DabStarterTempDirectory -Directory $deploymentDirectory -FileNames 'dab-config.json', 'aci-deployment-template.json', 'aci-deployment-parameters.json'
 }

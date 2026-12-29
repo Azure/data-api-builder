@@ -84,7 +84,7 @@ Both starter scripts automatically:
 4. **Build & Deploy** - Build DAB Docker image from repository root and push to ACR
 5. **Configure Security** - Set up SQL firewall rules (Azure services + your public IP)
 6. **Load Test Data** - Import sample database schema and data from `src/Service.Tests/DatabaseSchema-MsSql.sql` using sqlcmd
-7. **Generate Config** - Create a working DAB configuration file with connection string and upload to blob storage (Container Apps) or embed in deployment (Container Instances)
+7. **Generate Config** - Upload a DAB configuration file to blob storage. The file references a connection string provided to the container as a secret.
 8. **Deploy Container** - Start container with proper startup command and environment variables
 9. **Verify Deployment** - Wait for resources to be ready and display status
 10. **Provide Endpoints** - Display all connection details, URLs, and example curl commands
@@ -239,7 +239,7 @@ $password = ConvertTo-SecureString "<YourSecurePassword>" -AsPlainText -Force
 Once deployed, you'll receive a summary with:
 
 - **App URLs**: REST API, GraphQL, and health check endpoints
-- **Database credentials**: Server, database, username, password
+- **Database connection details**: Server, database, and username. The supplied password is not displayed.
 - **Sample commands**: Ready-to-use curl commands to test your API
 - **Cleanup command**: How to delete all resources
 
@@ -259,7 +259,6 @@ Database Connection:
   Server:             mydab-sql-xyz789.database.windows.net
   Database:           dabdb
   Username:           sqladmin
-  Password:           <stored in secure file>
 
 Container Configuration:
   Image:              mydabacr123.azurecr.io/dab:latest

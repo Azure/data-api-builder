@@ -79,7 +79,7 @@
 
 .PARAMETER DabConfigFile
     [Optional] Path to the DAB configuration JSON file. Default: src/Service.Tests/dab-config.MsSql.json
-    The script will replace the connection string placeholder with actual SQL Server credentials.
+    The script will reference a secret-backed environment variable for the SQL connection string.
     Use a custom config file if you need different entity mappings or security settings.
 
 .EXAMPLE
@@ -357,7 +357,7 @@ $acrImageTag = "latest"
 # Convert SecureString to plain text with proper memory management
 $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($SqlAdminPassword)
 try {
-    $sqlAdminPasswordPlain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    $sqlAdminPasswordPlain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
 }
 finally {
     [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
@@ -385,6 +385,8 @@ if ($confirmation -ne 'y') {
     exit 0
 }
 
+. (Join-Path $PSScriptRoot 'dab-starter-temp.ps1')
+$deploymentDirectory = $null
 try {
     # Create Resource Group
     Write-Step "Creating resource group..."
@@ -529,12 +531,18 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
             Write-Host "Command: sqlcmd -S $sqlServer -U $sqlAdminUser -P *** -d $sqlDbName -i $sqlScriptPath -I" -ForegroundColor Yellow
     }
 
-    # Prepare DAB config with actual connection string
+    # Keep the SQL credentials out of the config file and blob.
     Write-Step "Preparing DAB configuration..."
-    $dabConfigPath = Join-Path $env:TEMP "dab-config.json"
-    $connectionString = "Server=$sqlServer,1433;Persist Security Info=False;User ID=$sqlAdminUser;Password=$sqlAdminPasswordPlain;Initial Catalog=$sqlDbName;MultipleActiveResultSets=False;Connection Timeout=30;TrustServerCertificate=True;"
-    
-    Update-DabConfigFile -SourceConfigPath $DabConfigFile -ConnectionString $connectionString -OutputPath $dabConfigPath
+    $deploymentDirectory = New-DabStarterTempDirectory
+    $dabConfigPath = Join-Path $deploymentDirectory 'dab-config.json'
+    $connection = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    $connection.DataSource = "$sqlServer,1433"
+    $connection.UserID = $sqlAdminUser
+    $connection.Password = $sqlAdminPasswordPlain
+    $connection.InitialCatalog = $sqlDbName
+    $connection.Encrypt = $true
+
+    Update-DabConfigFile -SourceConfigPath $DabConfigFile -ConnectionString "@env('DAB_CONNECTION_STRING')" -OutputPath $dabConfigPath
 
     # Upload config to Azure Storage Account for container to download
     Write-Step "Creating storage account for config file..."
@@ -574,22 +582,16 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
     
     # Generate SAS URL for the blob (valid for 1 year)
     $expiryDate = (Get-Date).AddYears(1).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $ErrorActionPreference = "Continue"
-    $sasOutput = az storage blob generate-sas `
+    $configUrl = az storage blob generate-sas `
         --account-name $storageAccountName `
         --account-key $storageKey `
         --container-name "config" `
         --name "dab-config.json" `
         --permissions r `
         --expiry $expiryDate `
-        --full-uri -o tsv 2>&1
-    $ErrorActionPreference = "Stop"
-    
-    # Filter out Python warnings and get only the URL
-    $configUrl = ($sasOutput | Where-Object { $_ -notmatch 'UserWarning' -and $_ -notmatch 'pkg_resources' -and $_ -notmatch 'Lib\\site-packages' -and $_.Length -gt 0 }) -join ''
-    
-    if (-not $configUrl -or $configUrl -notmatch '^https://') {
-        Write-ErrorMessage "Failed to generate valid SAS URL"
+        --https-only `
+        --full-uri --only-show-errors -o tsv
+    if ($LASTEXITCODE -ne 0 -or $configUrl -isnot [string] -or $configUrl -notmatch '^https://') {
         throw "SAS URL generation failed"
     }
     
@@ -609,7 +611,7 @@ $output = sqlcmd -S $sqlServer -U $sqlAdminUser -P $sqlAdminPasswordPlain -d $sq
     
     # Create complete YAML configuration file for container app
     # Using YAML ensures command, args, and env vars are properly formatted
-    $containerYamlPath = Join-Path $env:TEMP "container-app.yaml"
+    $containerYamlPath = Join-Path $deploymentDirectory 'container-app.yaml'
     $containerYaml = @"
 location: $Location
 properties:
@@ -625,7 +627,11 @@ properties:
       passwordSecretRef: acr-password
     secrets:
     - name: acr-password
-      value: $acrPassword
+      value: $(ConvertTo-Json -InputObject $acrPassword -Compress)
+    - name: dab-connection-string
+      value: $(ConvertTo-Json -InputObject $connection.ConnectionString -Compress)
+    - name: dab-config-url
+      value: $(ConvertTo-Json -InputObject $configUrl -Compress)
   template:
     containers:
     - name: $acaName
@@ -639,7 +645,9 @@ properties:
       - name: ASPNETCORE_URLS
         value: http://+:$ContainerPort
       - name: CONFIG_URL
-        value: $configUrl
+        secretRef: dab-config-url
+      - name: DAB_CONNECTION_STRING
+        secretRef: dab-connection-string
       resources:
         cpu: $ContainerCpu
         memory: ${ContainerMemory}Gi
@@ -685,7 +693,6 @@ properties:
     Write-Host "  Server:             $sqlServer"
     Write-Host "  Database:           $sqlDbName"
     Write-Host "  Admin User:         $sqlAdminUser"
-    Write-Host "  Admin Password:     ********** (saved to file earlier)"
     Write-Host ""
     Write-Host "Container Resources:" -ForegroundColor Cyan
     Write-Host "  Min Replicas:       $MinReplicas"
@@ -708,8 +715,6 @@ properties:
     Write-Host "  Blob Container:     config"
     Write-Host "  Config File:        dab-config.json"
     Write-Host ""
-    Write-Host "Configuration file generated at: $dabConfigPath" -ForegroundColor Yellow
-    Write-Host ""
     Write-Host "To delete all resources, run:" -ForegroundColor Yellow
     Write-Host "  az group delete --name $ResourceGroup --yes --no-wait"
     Write-Host ""
@@ -730,4 +735,7 @@ catch {
     }
     
     exit 1
+}
+finally {
+    Remove-DabStarterTempDirectory -Directory $deploymentDirectory -FileNames 'dab-config.json', 'container-app.yaml'
 }

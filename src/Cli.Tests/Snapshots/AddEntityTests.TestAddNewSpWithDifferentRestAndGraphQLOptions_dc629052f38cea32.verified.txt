@@ -18,9 +18,10 @@
         AllowCredentials: false
       },
       Authentication: {
-        Provider: AppService
+        Provider: Unauthenticated
       }
-    }
+    },
+    IsEmbeddingsConfigured: false
   },
   Entities: [
     {

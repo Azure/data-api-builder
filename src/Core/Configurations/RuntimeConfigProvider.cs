@@ -8,6 +8,9 @@ using System.Net;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.NamingPolicies;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Config.Telemetry;
+using Azure.DataApiBuilder.Core.Telemetry.Product;
+using Azure.DataApiBuilder.Product;
 using Azure.DataApiBuilder.Service.Exceptions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
@@ -25,11 +28,22 @@ namespace Azure.DataApiBuilder.Core.Configurations;
 /// should not load the config directly, or maintain a reference to it, so that we can do hot-reloading by replacing
 /// the config that is available from this type.
 /// </remarks>
-public class RuntimeConfigProvider
+public class RuntimeConfigProvider : IDisposable
 {
     public delegate Task<bool> RuntimeConfigLoadedHandler(RuntimeConfigProvider sender, RuntimeConfig config);
 
     public List<RuntimeConfigLoadedHandler> RuntimeConfigLoadedHandlers { get; } = new List<RuntimeConfigLoadedHandler>();
+
+    // One engine-owned instance; never a process-global or customer telemetry provider.
+    internal EngineTelemetrySession? ProductTelemetry
+    {
+        get;
+        set
+        {
+            field = value;
+            _configLoader.TelemetryCaptureEnabled = () => value?.IsEnabled == true;
+        }
+    }
 
     /// <summary>
     /// Indicates whether the config was loaded after the runtime was initialized.
@@ -46,6 +60,7 @@ public class RuntimeConfigProvider
     private RuntimeConfigLoader _configLoader;
     private DabChangeToken _changeToken = new();
     private readonly IDisposable _changeTokenRegistration;
+    private bool _disposed;
 
     public RuntimeConfigProvider(RuntimeConfigLoader runtimeConfigLoader)
     {
@@ -89,6 +104,12 @@ public class RuntimeConfigProvider
     /// </summary>
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _changeTokenRegistration.Dispose();
     }
 
@@ -175,41 +196,80 @@ public class RuntimeConfigProvider
     /// <param name="schema">The GraphQL Schema. Can be left null for SQL configurations.</param>
     /// <param name="accessToken">The string representation of a managed identity access token</param>
     /// <returns>true if the initialization succeeded, false otherwise.</returns>
-    public async Task<bool> Initialize(
+    public Task<bool> Initialize(
         string configuration,
         string? schema,
         string? accessToken)
     {
-        if (string.IsNullOrEmpty(configuration))
+        if (ProductTelemetry?.IsEnabled == true)
         {
-            throw new ArgumentException($"'{nameof(configuration)}' cannot be null or empty.", nameof(configuration));
+            return ObserveInitializationAsync(() => InitializeCoreAsync(configuration, schema, accessToken));
         }
 
-        if (RuntimeConfigLoader.TryParseConfig(
-                configuration,
-                out RuntimeConfig? runtimeConfig,
-                replacementSettings: null))
+        // Disabled nested providers must not annotate the caller's enabled attempt. The
+        // async core captures this masked context, while its caller is restored immediately.
+        using IDisposable? failureScope = TelemetryFailureContext.Enter(null);
+        return InitializeCoreAsync(configuration, schema, accessToken);
+    }
+
+    private async Task<bool> InitializeCoreAsync(string configuration, string? schema, string? accessToken)
+    {
+        using IDisposable? capture = TelemetryConfigurationPresence.BeginCapture(_configLoader.TelemetryCaptureEnabled);
+        TelemetryFailureStage stage = TelemetryFailureStage.Parsing;
+        try
         {
-            _configLoader.RuntimeConfig = runtimeConfig;
-
-            if (string.IsNullOrEmpty(runtimeConfig.DataSource.ConnectionString))
+            if (string.IsNullOrEmpty(configuration))
             {
-                throw new ArgumentException($"'{nameof(runtimeConfig.DataSource.ConnectionString)}' cannot be null or empty.", nameof(runtimeConfig.DataSource.ConnectionString));
+                throw new ArgumentException($"'{nameof(configuration)}' cannot be null or empty.", nameof(configuration));
             }
 
-            if (runtimeConfig.DataSource.DatabaseType == DatabaseType.CosmosDB_NoSQL)
+            if (RuntimeConfigLoader.TryParseConfig(
+                    configuration,
+                    out RuntimeConfig? runtimeConfig,
+                    out _,
+                    replacementSettings: null))
             {
-                _configLoader.RuntimeConfig = HandleCosmosNoSqlConfiguration(schema, runtimeConfig, runtimeConfig.DataSource.ConnectionString);
+                stage = TelemetryFailureStage.Validation;
+                _configLoader.RuntimeConfig = runtimeConfig;
+
+                if (string.IsNullOrEmpty(runtimeConfig.DataSource?.ConnectionString))
+                {
+                    throw new ArgumentException($"'{nameof(runtimeConfig.DataSource.ConnectionString)}' cannot be null or empty.", nameof(runtimeConfig.DataSource.ConnectionString));
+                }
+
+                if (runtimeConfig.DataSource.DatabaseType == DatabaseType.CosmosDB_NoSQL)
+                {
+                    _configLoader.RuntimeConfig = HandleCosmosNoSqlConfiguration(schema, runtimeConfig, runtimeConfig.DataSource.ConnectionString);
+                }
+
+                // Hosted / late-config (V2) parses with telemetry injection skipped; embed it into every
+                // data source's connection string so hosted connection pools carry the usage snapshot.
+                _configLoader.RuntimeConfig = EmbedTelemetryInDataSourceConnectionStrings(_configLoader.RuntimeConfig, skipDataSourceName: null);
+
+                // Flush the telemetry Debug log(s) buffered during embedding. The startup-time flush has
+                // already run by the time this late-config path executes, so without flushing here the
+                // buffered telemetry logs would never be emitted.
+                _configLoader.FlushLogBuffer();
+
+                ManagedIdentityAccessToken[_configLoader.RuntimeConfig.DefaultDataSourceName] = accessToken;
+            }
+            else
+            {
+                TelemetryFailureContext.Current?.RecordFailure(TelemetryFailureStage.Parsing);
             }
 
-            ManagedIdentityAccessToken[_configLoader.RuntimeConfig.DefaultDataSourceName] = accessToken;
+            stage = TelemetryFailureStage.Initialization;
+            bool configLoadSucceeded = await InvokeConfigLoadedHandlersAsync();
+
+            IsLateConfigured = true;
+
+            return configLoadSucceeded;
         }
-
-        bool configLoadSucceeded = await InvokeConfigLoadedHandlersAsync();
-
-        IsLateConfigured = true;
-
-        return configLoadSucceeded;
+        catch (Exception)
+        {
+            TelemetryFailureContext.Current?.RecordFailure(stage);
+            throw;
+        }
     }
 
     /// <summary>
@@ -250,39 +310,157 @@ public class RuntimeConfigProvider
     /// <param name="connectionString">The connection string to the database.</param>
     /// <param name="accessToken">The string representation of a managed identity access token</param>
     /// <returns>true if the initialization succeeded, false otherwise.</returns>
-    public async Task<bool> Initialize(
+    public Task<bool> Initialize(
         string jsonConfig,
         string? graphQLSchema,
         string connectionString,
         string? accessToken,
         DeserializationVariableReplacementSettings? replacementSettings)
     {
-        if (string.IsNullOrEmpty(connectionString))
+        if (ProductTelemetry?.IsEnabled == true)
         {
-            throw new ArgumentException($"'{nameof(connectionString)}' cannot be null or empty.", nameof(connectionString));
+            return ObserveInitializationAsync(() => InitializeCoreAsync(jsonConfig, graphQLSchema, connectionString, accessToken, replacementSettings));
         }
 
-        if (string.IsNullOrEmpty(jsonConfig))
-        {
-            throw new ArgumentException($"'{nameof(jsonConfig)}' cannot be null or empty.", nameof(jsonConfig));
-        }
+        using IDisposable? failureScope = TelemetryFailureContext.Enter(null);
+        return InitializeCoreAsync(jsonConfig, graphQLSchema, connectionString, accessToken, replacementSettings);
+    }
 
-        IsLateConfigured = true;
-
-        if (RuntimeConfigLoader.TryParseConfig(jsonConfig, out RuntimeConfig? runtimeConfig, replacementSettings))
+    private async Task<bool> InitializeCoreAsync(string jsonConfig, string? graphQLSchema, string connectionString,
+        string? accessToken, DeserializationVariableReplacementSettings? replacementSettings)
+    {
+        using IDisposable? capture = TelemetryConfigurationPresence.BeginCapture(_configLoader.TelemetryCaptureEnabled);
+        TelemetryFailureStage stage = TelemetryFailureStage.Validation;
+        try
         {
-            _configLoader.RuntimeConfig = runtimeConfig.DataSource.DatabaseType switch
+            if (string.IsNullOrEmpty(connectionString))
             {
-                DatabaseType.CosmosDB_NoSQL => HandleCosmosNoSqlConfiguration(graphQLSchema, runtimeConfig, connectionString),
-                _ => runtimeConfig with { DataSource = runtimeConfig.DataSource with { ConnectionString = connectionString } }
-            };
-            ManagedIdentityAccessToken[_configLoader.RuntimeConfig.DefaultDataSourceName] = accessToken;
-            _configLoader.RuntimeConfig.UpdateDataSourceNameToDataSource(_configLoader.RuntimeConfig.DefaultDataSourceName, _configLoader.RuntimeConfig.DataSource);
+                throw new ArgumentException($"'{nameof(connectionString)}' cannot be null or empty.", nameof(connectionString));
+            }
 
-            return await InvokeConfigLoadedHandlersAsync();
+            stage = TelemetryFailureStage.Parsing;
+            if (string.IsNullOrEmpty(jsonConfig))
+            {
+                throw new ArgumentException($"'{nameof(jsonConfig)}' cannot be null or empty.", nameof(jsonConfig));
+            }
+
+            IsLateConfigured = true;
+
+            if (RuntimeConfigLoader.TryParseConfig(jsonConfig, out RuntimeConfig? runtimeConfig, out _, replacementSettings))
+            {
+                stage = TelemetryFailureStage.Validation;
+                // Late configuration injects a connection string into the parsed config's data source.
+                // A config with no data source (e.g. a root config that delegates to data-source-files)
+                // is not meaningful here. Return false to preserve pre-existing behavior — on main, the
+                // RuntimeConfig constructor threw when DataSource was null and TryParseConfig converted
+                // that into a 'false' return. Since DataSource is now nullable, we make the same
+                // determination explicitly rather than NRE'ing in the 'with' expression below.
+                if (runtimeConfig.DataSource is null)
+                {
+                    TelemetryFailureContext.Current?.RecordFailure(stage);
+                    return false;
+                }
+
+                _configLoader.RuntimeConfig = runtimeConfig.DataSource.DatabaseType switch
+                {
+                    DatabaseType.CosmosDB_NoSQL => HandleCosmosNoSqlConfiguration(graphQLSchema, runtimeConfig, connectionString),
+                    // Embed anonymous usage telemetry into the hosted / late-config connection string's
+                    // Application Name (honoring the opt-out switch and the DAB_APP_NAME_ENV host label).
+                    // Hosted deployments take this path, so it is exactly where the dab_hosted label matters.
+                    _ => runtimeConfig with { DataSource = runtimeConfig.DataSource with { ConnectionString = RuntimeConfigLoader.GetConnectionStringWithApplicationName(connectionString, runtimeConfig, runtimeConfig.DataSource) } }
+                };
+                ManagedIdentityAccessToken[_configLoader.RuntimeConfig.DefaultDataSourceName] = accessToken;
+                _configLoader.RuntimeConfig.UpdateDataSourceNameToDataSource(_configLoader.RuntimeConfig.DefaultDataSourceName, _configLoader.RuntimeConfig.DataSource!);
+
+                // The default data source was supplemented with the separately-supplied connection string
+                // above. Embed telemetry into any additional (child / multi-database) data sources too, so
+                // every hosted connection pool carries the usage snapshot.
+                _configLoader.RuntimeConfig = EmbedTelemetryInDataSourceConnectionStrings(_configLoader.RuntimeConfig, skipDataSourceName: _configLoader.RuntimeConfig.DefaultDataSourceName);
+
+                // Flush the telemetry Debug log(s) buffered during embedding. The startup-time flush has
+                // already run by the time this late-config path executes, so without flushing here the
+                // buffered telemetry logs would never be emitted.
+                _configLoader.FlushLogBuffer();
+
+                stage = TelemetryFailureStage.Initialization;
+                return await InvokeConfigLoadedHandlersAsync();
+            }
+
+            TelemetryFailureContext.Current?.RecordFailure(TelemetryFailureStage.Parsing);
+            return false;
+        }
+        catch (Exception)
+        {
+            TelemetryFailureContext.Current?.RecordFailure(stage);
+            throw;
+        }
+    }
+
+    private async Task<bool> ObserveInitializationAsync(Func<Task<bool>> initialize)
+    {
+        TelemetryFailureContext failure = new();
+        using IDisposable? failureScope = TelemetryFailureContext.Enter(failure);
+        bool accepted = false;
+        try
+        {
+            bool initialized = await initialize();
+            // The existing V2 API can report true with no parsed model (no handlers ran).
+            // Match the controller's acceptance condition without changing that public API.
+            if (initialized && !failure.HasFailure && TryGetLoadedConfig(out RuntimeConfig? acceptedConfig))
+            {
+                // Publish telemetry only after every loaded-config handler has accepted it.
+                // Startup's own success is not sufficient while another handler is pending.
+                accepted = true;
+                ProductTelemetry?.AcceptConfiguration(acceptedConfig, "late_configuration", ConfigFilePath);
+            }
+
+            return initialized;
+        }
+        finally
+        {
+            if (!accepted)
+            {
+                // Nested boundaries annotate failures before they are converted to false;
+                // unclassified/custom initialization failures use the closed fallback.
+                failure.RecordFailure(TelemetryFailureStage.Initialization);
+                ProductTelemetry?.ConfigurationChangeFailed(failure.FailureStage);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Embeds anonymous usage telemetry into the <c>Application Name</c> of each data source's
+    /// connection string. Hosted / late-config initialization parses with env-var replacement disabled,
+    /// so the loader's telemetry injection is skipped; this re-applies it so every hosted connection
+    /// pool — single- or multi-database — carries the usage snapshot. Engines without telemetry support
+    /// (e.g. MySQL, Cosmos) are left unchanged by the underlying dispatcher.
+    /// </summary>
+    /// <param name="config">The runtime config whose data-source connection strings are updated.</param>
+    /// <param name="skipDataSourceName">An optional data source to skip (e.g. the default, already
+    /// supplemented with a separately-supplied connection string); pass <c>null</c> to process all.</param>
+    /// <returns>The config with telemetry embedded (and its default data source kept in sync).</returns>
+    private static RuntimeConfig EmbedTelemetryInDataSourceConnectionStrings(RuntimeConfig config, string? skipDataSourceName)
+    {
+        foreach ((string dataSourceName, DataSource dataSource) in config.GetDataSourceNamesToDataSourcesIterator().ToList())
+        {
+            if (skipDataSourceName is not null && string.Equals(dataSourceName, skipDataSourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            DataSource updatedDataSource = dataSource with
+            {
+                ConnectionString = RuntimeConfigLoader.GetConnectionStringWithApplicationName(dataSource.ConnectionString, config, dataSource)
+            };
+            config.UpdateDataSourceNameToDataSource(dataSourceName, updatedDataSource);
+
+            if (string.Equals(dataSourceName, config.DefaultDataSourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                config = config with { DataSource = updatedDataSource };
+            }
         }
 
-        return false;
+        return config;
     }
 
     /// <summary>
@@ -305,7 +483,7 @@ public class RuntimeConfigProvider
         // Only used in hot reload to validate the configuration file
         if (_configLoader.DoesConfigNeedValidation())
         {
-            Console.WriteLine("Validating hot-reloaded configuration file.");
+            BootstrapLogger.Instance.LogInformation("Validating hot-reloaded configuration file.");
             IFileSystem fileSystem = new FileSystem();
             ILoggerFactory loggerFactory = new LoggerFactory();
             ILogger<RuntimeConfigValidator> logger = loggerFactory.CreateLogger<RuntimeConfigValidator>();
@@ -332,25 +510,63 @@ public class RuntimeConfigProvider
                     subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
             }
 
-            Console.WriteLine("Validated hot-reloaded configuration file.");
+            BootstrapLogger.Instance.LogInformation("Validated hot-reloaded configuration file.");
         }
     }
 
     private async Task<bool> InvokeConfigLoadedHandlersAsync()
     {
+        TelemetryFailureContext? failure = TelemetryFailureContext.Current;
         List<Task<bool>> configLoadedTasks = new();
+        List<Task>? failureObservers = failure is null ? null : new();
         if (_configLoader.RuntimeConfig is not null)
         {
             foreach (RuntimeConfigLoadedHandler configLoadedHandler in RuntimeConfigLoadedHandlers)
             {
-                configLoadedTasks.Add(configLoadedHandler(this, _configLoader.RuntimeConfig));
+                // Invoke in the existing order before observing the returned task, preserving
+                // synchronous throws and concurrency between already-started handlers.
+                Task<bool> task;
+                try
+                {
+                    task = configLoadedHandler(this, _configLoader.RuntimeConfig);
+                }
+                catch (Exception)
+                {
+                    failure?.RecordFailure(TelemetryFailureStage.Initialization);
+                    throw;
+                }
+
+                configLoadedTasks.Add(task);
+                if (failure is not null && task is not null)
+                {
+                    failureObservers!.Add(task.ContinueWith(static (completed, state) =>
+                    {
+                        if (!completed.IsCompletedSuccessfully || !completed.Result)
+                        {
+                            ((TelemetryFailureContext)state!).RecordFailure(TelemetryFailureStage.Initialization);
+                        }
+                    }, failure, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+                }
             }
         }
 
-        bool[] results = await Task.WhenAll(configLoadedTasks);
-
-        // Verify that all tasks succeeded.
-        return results.All(x => x);
+        // Preserve eager WhenAll argument validation (including invalid null handler tasks)
+        // before entering the observer-drain path.
+        Task<bool[]> joinedHandlers = Task.WhenAll(configLoadedTasks);
+        try
+        {
+            // Join the original tasks: async wrappers can turn faulted cancellation exceptions
+            // into canceled tasks and change which exception WhenAll exposes to callers.
+            bool[] results = await joinedHandlers;
+            return results.All(x => x);
+        }
+        finally
+        {
+            if (failureObservers is not null)
+            {
+                await Task.WhenAll(failureObservers);
+            }
+        }
     }
 
     private static RuntimeConfig HandleCosmosNoSqlConfiguration(string? schema, RuntimeConfig runtimeConfig, string connectionString, string dataSourceName = "")
@@ -410,5 +626,48 @@ public class RuntimeConfigProvider
         runtimeConfig.UpdateDataSourceNameToDataSource(dataSourceName, dataSource);
 
         return runtimeConfig;
+    }
+
+    public void AddMergedEntitiesToConfig(Dictionary<string, Entity> newEntities)
+    {
+        Dictionary<string, Entity> entities = new(_configLoader.RuntimeConfig!.Entities);
+        foreach ((string name, Entity entity) in newEntities)
+        {
+            entities.Add(name, entity);
+        }
+
+        RuntimeConfig newRuntimeConfig = _configLoader.RuntimeConfig! with
+        {
+            Entities = new(entities)
+        };
+        _configLoader.EditRuntimeConfig(newRuntimeConfig);
+    }
+
+    public void RemoveGeneratedAutoentitiesFromConfig()
+    {
+        Dictionary<string, Entity> entities = new(_configLoader.RuntimeConfig!.Entities);
+        List<string> removingEntities = new();
+
+        // Add entities that will be removed to a list first to avoid modifying the collection while iterating over it.
+        foreach ((string name, Entity entity) in entities)
+        {
+            if (entity.IsAutoentity)
+            {
+                removingEntities.Add(name);
+            }
+        }
+
+        // Remove all autoentities from the config.
+        foreach (string name in removingEntities)
+        {
+            entities.Remove(name);
+            _configLoader.RuntimeConfig!.RemoveGeneratedAutoentityNameFromDataSourceName(name);
+        }
+
+        RuntimeConfig newRuntimeConfig = _configLoader.RuntimeConfig! with
+        {
+            Entities = new(entities)
+        };
+        _configLoader.EditRuntimeConfig(newRuntimeConfig);
     }
 }

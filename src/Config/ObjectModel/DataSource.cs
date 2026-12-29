@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using Azure.DataApiBuilder.Config.HealthCheck;
 using Azure.DataApiBuilder.Config.NamingPolicies;
@@ -21,6 +20,13 @@ public record DataSource(
     Dictionary<string, object?>? Options = null,
     DatasourceHealthCheckConfig? Health = null)
 {
+    internal const string POSTGRESQL_COMMAND_TIMEOUT_OPTION = "command-timeout";
+
+    internal int? PostgreSqlCommandTimeout =>
+        Options?.TryGetValue(POSTGRESQL_COMMAND_TIMEOUT_OPTION, out object? value) == true && value is int timeout
+            ? timeout
+            : null;
+
     [JsonIgnore]
     public bool IsDatasourceHealthEnabled =>
         Health is null || Health.Enabled;
@@ -40,6 +46,20 @@ public record DataSource(
             }
         }
     }
+
+    /// <summary>
+    /// Configuration for user-delegated authentication (OBO) against the
+    /// configured database.
+    /// </summary>
+    [JsonPropertyName("user-delegated-auth")]
+    public UserDelegatedAuthOptions? UserDelegatedAuth { get; init; }
+
+    /// <summary>
+    /// Indicates whether user-delegated authentication is enabled for this data source.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsUserDelegatedAuthEnabled =>
+        UserDelegatedAuth is not null && UserDelegatedAuth.Enabled;
 
     /// <summary>
     /// Converts the <c>Options</c> dictionary into a typed options object.
@@ -70,12 +90,6 @@ public record DataSource(
                 SetSessionContext: ReadBoolOption(namingPolicy.ConvertName(nameof(MsSqlOptions.SetSessionContext))));
         }
 
-        if (typeof(TOptionType).IsAssignableFrom(typeof(PostgreSqlOptions)))
-        {
-            return (TOptionType)(object)new PostgreSqlOptions(
-                CommandTimeout: ReadIntOption(namingPolicy.ConvertName("command-timeout")));
-        }
-
         throw new NotSupportedException($"The type {typeof(TOptionType).FullName} is not a supported strongly typed options object");
     }
 
@@ -99,52 +113,6 @@ public record DataSource(
         return false;
     }
 
-    private int? ReadIntOption(string option)
-    {
-        if (Options is not null && Options.TryGetValue(option, out object? value))
-        {
-            if (value is int intValue)
-            {
-                return intValue;
-            }
-            else if (value is string stringValue && int.TryParse(stringValue, out int parsedValue))
-            {
-                return parsedValue;
-            }
-            else if (value is JsonElement jsonElement && jsonElement.ValueKind == JsonValueKind.Number && jsonElement.TryGetInt32(out int jsonValue))
-            {
-                return jsonValue;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Gets the command timeout value from the options.
-    /// </summary>
-    /// <returns>The command timeout in seconds, or 30 (default) if not specified.</returns>
-    public int GetCommandTimeout()
-    {
-        if (Options is not null && Options.TryGetValue("command-timeout", out object? value))
-        {
-            if (value is int intValue)
-            {
-                return intValue;
-            }
-            else if (value is long longValue && longValue <= int.MaxValue && longValue >= int.MinValue)
-            {
-                return (int)longValue;
-            }
-            else if (value is string stringValue && int.TryParse(stringValue, out int parsedValue))
-            {
-                return parsedValue;
-            }
-        }
-
-        return 30; // default command timeout
-    }
-
     [JsonIgnore]
     public string DatabaseTypeNotSupportedMessage => $"The provided database-type value: {DatabaseType} is currently not supported. Please check the configuration file.";
 }
@@ -166,6 +134,79 @@ public record CosmosDbNoSQLDataSourceOptions(string? Database, string? Container
 public record MsSqlOptions(bool SetSessionContext = true) : IDataSourceOptions;
 
 /// <summary>
-/// Options for PostgreSQL database.
+/// Options for user-delegated authentication (OBO) for a data source.
+/// 
+/// When OBO is NOT enabled (default): DAB connects to the database using a single application principal,
+/// either via Managed Identity or credentials supplied in the connection string. All requests execute
+/// under the same database identity regardless of which user made the API call.
+/// 
+/// When OBO IS enabled: DAB exchanges the calling user's JWT for a database access token using the
+/// On-Behalf-Of flow. This allows DAB to connect to the database as the actual user, enabling
+/// Row-Level Security (RLS) filtering based on user identity.
+/// 
+/// OBO requires a Microsoft Entra API App Registration, separate from any Managed Identity used by DAB.
+/// The operator deploying DAB must set the following common environment variables, which DAB reads at startup:
+/// - DAB_OBO_CLIENT_ID: The Application (client) ID of the API App Registration, not a Managed Identity client ID
+/// - DAB_OBO_TENANT_ID: The Directory (tenant) ID where the API App Registration is registered
+/// 
+/// The credential method is process-wide and applies to all data sources with OBO enabled:
+/// - Client secret: Set only DAB_OBO_CLIENT_SECRET to the API App Registration's client secret.
+///   Existing deployments need no changes.
+/// - Managed identity federation: Set only DAB_OBO_MANAGED_IDENTITY_CLIENT_ID to the client ID of a
+///   same-tenant User-Assigned Managed Identity configured as a federated identity credential on the API App Registration.
+///   The Managed Identity client ID is distinct from the API App Registration ID in DAB_OBO_CLIENT_ID.
+/// DAB selects the method from the credential that is set. When OBO is enabled, configuring both or neither
+/// credential is an error. Blank values count as unset. Leave the other method's credential variable unset.
+/// 
+/// The API App Registration acts as a confidential client to exchange the incoming user JWT for a database
+/// access token. The user provides only their JWT; DAB uses the configured credential for the OBO exchange.
+/// Environment variables can be set in the hosting environment (e.g., Azure Container Apps secrets,
+/// Kubernetes secrets, Docker environment variables, or the local shell).
+/// 
+/// Note: DAB-specific prefixes (DAB_OBO_*) are used instead of AZURE_* to avoid conflict with
+/// DefaultAzureCredential, which interprets AZURE_CLIENT_ID as a User-Assigned Managed Identity ID.
+/// At startup (when no user context is available), DAB falls back to Managed Identity for metadata operations.
 /// </summary>
-public record PostgreSqlOptions(int? CommandTimeout = null) : IDataSourceOptions;
+/// <param name="Enabled">Whether user-delegated authentication is enabled.</param>
+/// <param name="Provider">The authentication provider (currently only EntraId is supported).</param>
+/// <param name="DatabaseAudience">Audience used when acquiring database tokens on behalf of the user.</param>
+public record UserDelegatedAuthOptions(
+    [property: JsonPropertyName("enabled")] bool Enabled = false,
+    [property: JsonPropertyName("provider")] string? Provider = null,
+    [property: JsonPropertyName("database-audience")] string? DatabaseAudience = null)
+{
+    /// <summary>
+    /// Default duration, in minutes, to cache tokens for a given delegated identity.
+    /// With a 5-minute early refresh buffer, tokens are refreshed at the 40-minute mark.
+    /// </summary>
+    public const int DEFAULT_TOKEN_CACHE_DURATION_MINUTES = 45;
+
+    /// <summary>
+    /// Environment variable name for the API App Registration client ID, required for either OBO credential method.
+    /// This is not the client ID of the Managed Identity used for federation.
+    /// Uses DAB-specific prefix to avoid conflict with AZURE_CLIENT_ID which is
+    /// interpreted by DefaultAzureCredential/ManagedIdentityCredential as a
+    /// User-Assigned Managed Identity ID.
+    /// </summary>
+    public const string DAB_OBO_CLIENT_ID_ENV_VAR = "DAB_OBO_CLIENT_ID";
+
+    /// <summary>
+    /// Environment variable name for the API App Registration client secret.
+    /// Selects the client-secret OBO method when set; leave unset for managed identity federation.
+    /// </summary>
+    public const string DAB_OBO_CLIENT_SECRET_ENV_VAR = "DAB_OBO_CLIENT_SECRET";
+
+    /// <summary>
+    /// Environment variable name for OBO tenant ID, required for either credential method.
+    /// Uses DAB-specific prefix for consistency with OBO client ID.
+    /// </summary>
+    public const string DAB_OBO_TENANT_ID_ENV_VAR = "DAB_OBO_TENANT_ID";
+
+    /// <summary>
+    /// Environment variable name for the User-Assigned Managed Identity client ID; selects federation when set.
+    /// The identity must be in the API App Registration's tenant and configured as its federated identity credential.
+    /// This is distinct from DAB_OBO_CLIENT_ID; its selection is independent of AZURE_CLIENT_ID and startup metadata access.
+    /// Leave unset for client-secret authentication.
+    /// </summary>
+    public const string DAB_OBO_MANAGED_IDENTITY_CLIENT_ID_ENV_VAR = "DAB_OBO_MANAGED_IDENTITY_CLIENT_ID";
+}

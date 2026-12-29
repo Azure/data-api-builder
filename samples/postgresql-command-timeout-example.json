@@ -2,7 +2,7 @@
   "$schema": "../schemas/dab.draft.schema.json",
   "data-source": {
     "database-type": "postgresql",
-    "connection-string": "Host=localhost;Database=bookstore;Username=postgres;Password=password;",
+    "connection-string": "@env('POSTGRESQL_CONNECTION_STRING')",
     "options": {
       "command-timeout": 60
     }

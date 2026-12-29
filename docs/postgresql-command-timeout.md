@@ -14,7 +14,7 @@ Add the `command-timeout` option to your PostgreSQL data source configuration:
 {
   "data-source": {
     "database-type": "postgresql",
-    "connection-string": "Host=localhost;Database=mydb;Username=user;Password=pass;",
+    "connection-string": "@env('POSTGRESQL_CONNECTION_STRING')",
     "options": {
       "command-timeout": 60
     }
@@ -24,17 +24,12 @@ Add the `command-timeout` option to your PostgreSQL data source configuration:
 
 ### Parameters
 
-- **command-timeout**: Integer value representing the timeout in seconds
-  - **Type**: `integer`
-  - **Minimum**: `0`
-  - **Default**: `30` (if not specified)
-  - **Description**: Sets the wait time (in seconds) before terminating the attempt to execute a command and generating an error
+- **`command-timeout`**: Sets the PostgreSQL command execution timeout in seconds, not the time allowed to open a connection. Specify an integer from `0` to `2147483647`. Use `0` for no timeout.
+- If omitted, the connection string's `Command Timeout` setting is kept. If neither is set, Npgsql uses its 30-second default.
 
 ### Behavior
 
-1. **Override**: The `command-timeout` value from the configuration will override any `CommandTimeout` parameter present in the connection string
-2. **Precedence**: Configuration file setting takes priority over connection string setting
-3. **Scope**: Applies to all PostgreSQL queries executed through Data API Builder
+An explicit `data-source.options.command-timeout` overrides `Command Timeout` in the same PostgreSQL data source's connection string.
 
 ### Example
 
@@ -43,7 +38,7 @@ Add the `command-timeout` option to your PostgreSQL data source configuration:
   "$schema": "schemas/dab.draft.schema.json",
   "data-source": {
     "database-type": "postgresql",
-    "connection-string": "Host=localhost;Database=bookstore;Username=postgres;Password=password;",
+    "connection-string": "@env('POSTGRESQL_CONNECTION_STRING')",
     "options": {
       "command-timeout": 120
     }
@@ -63,18 +58,10 @@ Add the `command-timeout` option to your PostgreSQL data source configuration:
 }
 ```
 
-In this example, all PostgreSQL queries will have a 120-second timeout, regardless of any `CommandTimeout` value in the connection string.
-
-## Implementation Details
-
-The feature is implemented by:
-
-1. **Schema Validation**: The JSON schema validates the `command-timeout` parameter
-2. **Options Parsing**: The `PostgreSqlOptions` class parses the timeout value from various data types (integer, string, JsonElement)
-3. **Connection String Processing**: The timeout is applied to the Npgsql connection string builder during connection string normalization
-4. **Override Logic**: Configuration values take precedence over existing connection string parameters
+Set `POSTGRESQL_CONNECTION_STRING` to the connection string for your database. In this example, the PostgreSQL data source uses a 120-second command timeout regardless of the connection string setting.
 
 ## Related
 
-- See `samples/postgresql-command-timeout-example.json` for a complete working example
-- For other database types, command timeout can be configured directly in the connection string
+- See `samples/postgresql-command-timeout-example.json` for a complete config example.
+- See `samples/connection-string-timeout-example.json` to configure the timeout through Npgsql instead. Add `Command Timeout=120` to the connection string referenced by `POSTGRESQL_CONNECTION_STRING_WITH_TIMEOUT`.
+- The `data-source.options.command-timeout` setting is PostgreSQL-only. For other databases, use a command timeout setting if your driver provides one.

@@ -1,4 +1,4 @@
-﻿{
+{
   DataSource: {
     DatabaseType: MSSQL
   },
@@ -18,13 +18,14 @@
         AllowCredentials: false
       },
       Authentication: {
-        Provider: AppService,
+        Provider: Unauthenticated,
         Jwt: {
           Audience: ,
           Issuer: 
         }
       }
-    }
+    },
+    IsEmbeddingsConfigured: false
   },
   Entities: [
     {

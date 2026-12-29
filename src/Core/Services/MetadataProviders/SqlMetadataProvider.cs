@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Collections.ObjectModel;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
@@ -11,6 +12,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Parsers;
@@ -38,13 +40,16 @@ namespace Azure.DataApiBuilder.Core.Services
 
         private readonly DatabaseType _databaseType;
 
-        // Represents the entities exposed in the runtime config.
-        private IReadOnlyDictionary<string, Entity> _entities;
-
         // Represents the linking entities created by DAB to support multiple mutations for entities having an M:N relationship between them.
         protected Dictionary<string, Entity> _linkingEntities = new();
 
         protected readonly string _dataSourceName;
+
+        // Represents the entities exposed in the runtime config.
+        private IReadOnlyDictionary<string, Entity> Entities => new ReadOnlyDictionary<string, Entity>(_runtimeConfigProvider.GetConfig().Entities.Where(x => string.Equals(_runtimeConfigProvider.GetConfig().GetDataSourceNameFromEntityName(x.Key), _dataSourceName, StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => x.Value));
+
+        // Represents the autoentities exposed in the runtime config.
+        private IReadOnlyDictionary<string, Autoentity> Autoentities => new ReadOnlyDictionary<string, Autoentity>(_runtimeConfigProvider.GetConfig().Autoentities.Where(x => string.Equals(_runtimeConfigProvider.GetConfig().GetDataSourceNameFromAutoentityName(x.Key), _dataSourceName, StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => x.Value));
 
         // Dictionary containing mapping of graphQL stored procedure exposed query/mutation name
         // to their corresponding entity names defined in the config.
@@ -73,9 +78,14 @@ namespace Azure.DataApiBuilder.Core.Services
 
         private RuntimeConfigProvider _runtimeConfigProvider;
 
+        private RuntimeConfigValidator _runtimeConfigValidator;
+
         private Dictionary<string, Dictionary<string, string>> EntityBackingColumnsToExposedNames { get; } = new();
 
         private Dictionary<string, Dictionary<string, string>> EntityExposedNamesToBackingColumnNames { get; } = new();
+
+        // Keyed by schema table, which entities over the same database object share.
+        private readonly Dictionary<DataTable, UnreadableColumns> _unreadableColumnsBySchemaTable = new();
 
         protected IAbstractQueryManagerFactory QueryManagerFactory { get; init; }
 
@@ -104,6 +114,7 @@ namespace Azure.DataApiBuilder.Core.Services
 
         public SqlMetadataProvider(
             RuntimeConfigProvider runtimeConfigProvider,
+            RuntimeConfigValidator runtimeConfigValidator,
             IAbstractQueryManagerFactory engineFactory,
             ILogger<ISqlMetadataProvider> logger,
             string dataSourceName,
@@ -111,23 +122,12 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             RuntimeConfig runtimeConfig = runtimeConfigProvider.GetConfig();
             _runtimeConfigProvider = runtimeConfigProvider;
+            _runtimeConfigValidator = runtimeConfigValidator;
             _dataSourceName = dataSourceName;
             _databaseType = runtimeConfig.GetDataSourceFromDataSourceName(dataSourceName).DatabaseType;
-            _entities = runtimeConfig.Entities.Where(x => string.Equals(runtimeConfig.GetDataSourceNameFromEntityName(x.Key), _dataSourceName, StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => x.Value);
             _logger = logger;
             _isValidateOnly = isValidateOnly;
-            foreach ((string entityName, Entity entityMetatdata) in _entities)
-            {
-                if (runtimeConfig.IsRestEnabled)
-                {
-                    string restPath = entityMetatdata.Rest?.Path ?? entityName;
-                    _logger.LogInformation("[{entity}] REST path: {globalRestPath}/{entityRestPath}", entityName, runtimeConfig.RestPath, restPath);
-                }
-                else
-                {
-                    _logger.LogInformation(message: "REST calls are disabled for the entity: {entity}", entityName);
-                }
-            }
+            LogRestPathsForEntities(runtimeConfig, Entities);
 
             ConnectionString = runtimeConfig.GetDataSourceFromDataSourceName(dataSourceName).ConnectionString;
             EntitiesDataSet = new();
@@ -162,7 +162,7 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             if (!EntityToDatabaseObject.TryGetValue(entityName, out DatabaseObject? databaseObject))
             {
-                throw new DataApiBuilderException(message: $"Table Definition for {entityName} has not been inferred.",
+                throw new DataApiBuilderException(message: $"Database object for entity '{entityName}' has not been inferred.",
                     statusCode: HttpStatusCode.InternalServerError,
                     subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
             }
@@ -180,7 +180,7 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             if (!EntityToDatabaseObject.TryGetValue(entityName, out DatabaseObject? databaseObject))
             {
-                throw new DataApiBuilderException(message: $"Table Definition for {entityName} has not been inferred.",
+                throw new DataApiBuilderException(message: $"Database object for entity '{entityName}' has not been inferred.",
                     statusCode: HttpStatusCode.InternalServerError,
                     subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
             }
@@ -193,7 +193,7 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             if (!EntityToDatabaseObject.TryGetValue(entityName, out DatabaseObject? databaseObject))
             {
-                throw new DataApiBuilderException(message: $"Table Definition for {entityName} has not been inferred.",
+                throw new DataApiBuilderException(message: $"Database object for entity '{entityName}' has not been inferred.",
                     statusCode: HttpStatusCode.InternalServerError,
                     subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
             }
@@ -206,7 +206,7 @@ namespace Azure.DataApiBuilder.Core.Services
         {
             if (!EntityToDatabaseObject.TryGetValue(entityName, out DatabaseObject? databaseObject))
             {
-                throw new DataApiBuilderException(message: $"Stored Procedure Definition for {entityName} has not been inferred.",
+                throw new DataApiBuilderException(message: $"Stored procedure definition for entity '{entityName}' has not been inferred.",
                     statusCode: HttpStatusCode.InternalServerError,
                     subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
             }
@@ -227,7 +227,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 return true;
             }
 
-            if (_entities.TryGetValue(entityName, out Entity? entityDefinition) && entityDefinition.Fields is not null)
+            if (Entities.TryGetValue(entityName, out Entity? entityDefinition) && entityDefinition.Fields is not null)
             {
                 // Find the field by backing name and use its Alias if present.
                 FieldMetadata? matched = entityDefinition
@@ -260,7 +260,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 return true;
             }
 
-            if (_entities.TryGetValue(entityName, out Entity? entityDefinition) && entityDefinition.Fields is not null)
+            if (Entities.TryGetValue(entityName, out Entity? entityDefinition) && entityDefinition.Fields is not null)
             {
                 FieldMetadata? matchedField = entityDefinition.Fields.FirstOrDefault(f =>
                         f.Alias != null && f.Alias.Equals(field, StringComparison.OrdinalIgnoreCase));
@@ -284,12 +284,12 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <inheritdoc />
         public string GetEntityName(string graphQLType)
         {
-            if (_entities.ContainsKey(graphQLType))
+            if (Entities.ContainsKey(graphQLType))
             {
                 return graphQLType;
             }
 
-            foreach ((string entityName, Entity entity) in _entities)
+            foreach ((string entityName, Entity entity) in Entities)
             {
                 if (entity.GraphQL.Singular == graphQLType)
                 {
@@ -306,13 +306,15 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <inheritdoc />
         public async Task InitializeAsync()
         {
-            System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
-            if (GetDatabaseType() == DatabaseType.MSSQL)
-            {
-                await GenerateAutoentitiesIntoEntities();
-            }
+            await InitializeAsync(CancellationToken.None);
+        }
 
-            GenerateDatabaseObjectForEntities();
+        /// <inheritdoc />
+        public async Task InitializeAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            System.Diagnostics.Stopwatch timer = System.Diagnostics.Stopwatch.StartNew();
+
             if (_isValidateOnly)
             {
                 // Currently Validate mode only support single datasource,
@@ -320,17 +322,40 @@ namespace Azure.DataApiBuilder.Core.Services
                 // To enable to check for multiple data-sources just remove this validation and each entity will have its own connection check.
                 try
                 {
-                    await ValidateDatabaseConnection();
+                    await ValidateDatabaseConnection(cancellationToken);
                 }
-                catch (DataApiBuilderException e)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    HandleOrRecordException(e);
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    HandleOrRecordException(e is DataApiBuilderException dabe ? dabe : new DataApiBuilderException(
+                        message: DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE + $" {e.Message}",
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization,
+                        innerException: e));
                     return;
                 }
             }
 
-            await PopulateObjectDefinitionForEntities();
+            if (GetDatabaseType() == DatabaseType.MSSQL)
+            {
+                await GenerateAutoentitiesIntoEntities(Autoentities, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            // Running these entity validations only in development mode to ensure
+            // fast startup of engine in production mode.
+            RuntimeConfig runtimeConfig = _runtimeConfigProvider.GetConfig();
+            _runtimeConfigValidator.ValidateEntityAndAutoentityConfigurations(runtimeConfig);
+
+            GenerateDatabaseObjectForEntities();
+            await PopulateObjectDefinitionForEntities(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             GenerateExposedToBackingColumnMapsForEntities();
+            ValidateReferencesToUnreadableColumns();
+
             // When IsLateConfigured is true we are in a hosted scenario and do not reveal primary key information.
             if (!_runtimeConfigProvider.IsLateConfigured)
             {
@@ -339,6 +364,12 @@ namespace Azure.DataApiBuilder.Core.Services
 
             GenerateRestPathToEntityMap();
             InitODataParser();
+
+            if (_isValidateOnly)
+            {
+                RemoveGeneratedAutoentities();
+            }
+
             timer.Stop();
             _logger.LogTrace($"Done inferring Sql database schema in {timer.ElapsedMilliseconds}ms.");
         }
@@ -381,6 +412,25 @@ namespace Azure.DataApiBuilder.Core.Services
             return false;
         }
 
+        /// <inheritdoc/>
+        public bool TryGetArrayElementSyntaxKind(string entityName, string fieldName, out SyntaxKind fieldKind)
+        {
+            if (TryGetBackingColumn(entityName, fieldName, out string? columnName))
+            {
+                SourceDefinition sourceDefinition = GetSourceDefinition(entityName);
+                ColumnDefinition column = sourceDefinition.Columns[columnName];
+
+                // If the column is an array type, we need to get the syntax kind from the element system type.
+                if (column.IsArrayType && TypeHelper.TryGetSyntaxKindFromSystemType(column.ElementSystemType!, out fieldKind))
+                {
+                    return true;
+                }
+            }
+
+            fieldKind = default;
+            return false;
+        }
+
         /// <summary>
         /// Log Primary key information. Function only called when not
         /// in a hosted scenario. Log relevant information about Primary keys
@@ -389,7 +439,7 @@ namespace Azure.DataApiBuilder.Core.Services
         private void LogPrimaryKeys()
         {
             ColumnDefinition column;
-            foreach ((string entityName, Entity _) in _entities)
+            foreach ((string entityName, Entity _) in Entities)
             {
                 try
                 {
@@ -428,29 +478,47 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <summary>
         /// Verify that the stored procedure exists in the database schema, then populate its database object parameters accordingly
         /// </summary>
+        /// <remarks>
+        /// The cancellation-token signature intentionally replaces the former tokenless protected
+        /// virtual slot. This method owns cancellable database schema I/O, and custom metadata
+        /// provider subclassing is not a documented provider plug-in contract. Direct subclasses
+        /// must update their override and propagate <paramref name="cancellationToken"/>. Retaining
+        /// tokenless dispatch here would allow schema I/O to escape coordinated shutdown cancellation.
+        /// </remarks>
         protected virtual async Task FillSchemaForStoredProcedureAsync(
             Entity procedureEntity,
             string entityName,
             string schemaName,
             string storedProcedureSourceName,
-            StoredProcedureDefinition storedProcedureDefinition)
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
             DataTable procedureMetadata;
             string[] procedureRestrictions = new string[NUMBER_OF_RESTRICTIONS];
 
             try
             {
-                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
-                await conn.OpenAsync();
+                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
+                    conn,
+                    _dataSourceName,
+                    cancellationToken);
+                await conn.OpenAsync(cancellationToken);
 
                 // To restrict the parameters for the current stored procedure, specify its name
                 procedureRestrictions[0] = conn.Database;
                 procedureRestrictions[1] = schemaName;
                 procedureRestrictions[2] = storedProcedureSourceName;
 
-                procedureMetadata = await conn.GetSchemaAsync(collectionName: "Procedures", restrictionValues: procedureRestrictions);
+                procedureMetadata = await conn.GetSchemaAsync(
+                    collectionName: "Procedures",
+                    restrictionValues: procedureRestrictions,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -475,7 +543,10 @@ namespace Azure.DataApiBuilder.Core.Services
             }
 
             // Each row in the procedureParams DataTable corresponds to a single parameter
-            DataTable parameterMetadata = await conn.GetSchemaAsync(collectionName: "ProcedureParameters", restrictionValues: procedureRestrictions);
+            DataTable parameterMetadata = await conn.GetSchemaAsync(
+                collectionName: "ProcedureParameters",
+                restrictionValues: procedureRestrictions,
+                cancellationToken);
 
             // For each row/parameter, add an entry to StoredProcedureDefinition.Parameters dictionary
             foreach (DataRow row in parameterMetadata.Rows)
@@ -539,9 +610,32 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <param name="schemaName">Name of the schema in which the table is present.</param>
         /// <param name="tableName">Name of the table.</param>
         /// <param name="sourceDefinition">Table definition to update.</param>
-        public virtual Task PopulateTriggerMetadataForTable(string entityName, string schemaName, string tableName, SourceDefinition sourceDefinition)
+        public virtual Task PopulateTriggerMetadataForTable(
+            string entityName,
+            string schemaName,
+            string tableName,
+            SourceDefinition sourceDefinition)
         {
             throw new NotImplementedException();
+        }
+
+        /// <summary>
+        /// Updates trigger metadata with cooperative cancellation. Derived implementations that
+        /// only override the established member retain their existing behavior.
+        /// </summary>
+        public virtual Task PopulateTriggerMetadataForTable(
+            string entityName,
+            string schemaName,
+            string tableName,
+            SourceDefinition sourceDefinition,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return PopulateTriggerMetadataForTable(
+                entityName,
+                schemaName,
+                tableName,
+                sourceDefinition);
         }
 
         /// <summary>
@@ -553,7 +647,7 @@ namespace Azure.DataApiBuilder.Core.Services
             RuntimeConfig runtimeConfig = _runtimeConfigProvider.GetConfig();
             string graphQLGlobalPath = runtimeConfig.GraphQLPath;
 
-            foreach ((string entityName, Entity entity) in _entities)
+            foreach ((string entityName, Entity entity) in Entities)
             {
                 try
                 {
@@ -685,7 +779,7 @@ namespace Azure.DataApiBuilder.Core.Services
         private void GenerateDatabaseObjectForEntities()
         {
             Dictionary<string, DatabaseObject> sourceObjects = new();
-            foreach ((string entityName, Entity entity) in _entities)
+            foreach ((string entityName, Entity entity) in Entities)
             {
                 PopulateDatabaseObjectForEntity(entity, entityName, sourceObjects);
             }
@@ -695,9 +789,58 @@ namespace Azure.DataApiBuilder.Core.Services
         /// Creates entities for each table that is found, based on the autoentity configuration.
         /// This method is only called for tables in MsSql.
         /// </summary>
-        protected virtual Task GenerateAutoentitiesIntoEntities()
+        protected virtual Task GenerateAutoentitiesIntoEntities(
+            IReadOnlyDictionary<string, Autoentity>? autoentities)
         {
-            throw new NotSupportedException($"{GetType().Name} does not support Autoentities yet.");
+            throw new NotSupportedException($"{GetType().Name} does not support autoentities yet.");
+        }
+
+        /// <summary>
+        /// Creates autoentities with cooperative cancellation. Derived implementations that only
+        /// override the established member retain their existing behavior.
+        /// </summary>
+        protected virtual Task GenerateAutoentitiesIntoEntities(
+            IReadOnlyDictionary<string, Autoentity>? autoentities,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return GenerateAutoentitiesIntoEntities(autoentities);
+        }
+
+        /// <summary>
+        /// Removes the entities that were generated from the autoentities property.
+        /// This should only be done when we only want to validate the entities.
+        /// </summary>
+        private void RemoveGeneratedAutoentities()
+        {
+            _runtimeConfigProvider.RemoveGeneratedAutoentitiesFromConfig();
+        }
+
+        /// <summary>
+        /// Removes whitespace from the generated entity name and capitalizes the character
+        /// immediately following each removed whitespace (camelCase join).
+        /// For example, "Order Items" becomes "OrderItems" and "dbo_Order Items" becomes "dbo_OrderItems".
+        /// </summary>
+        /// <param name="name">The entity name to process.</param>
+        /// <returns>The entity name with whitespace removed and following characters capitalized.</returns>
+        protected static string RemoveWhitespaceAddCamelCase(string name)
+        {
+            StringBuilder result = new(name.Length);
+            bool capitalizeNext = false;
+
+            foreach (char character in name)
+            {
+                if (char.IsWhiteSpace(character))
+                {
+                    capitalizeNext = true;
+                    continue;
+                }
+
+                result.Append(capitalizeNext ? char.ToUpperInvariant(character) : character);
+                capitalizeNext = false;
+            }
+
+            return result.ToString();
         }
 
         protected void PopulateDatabaseObjectForEntity(
@@ -824,7 +967,7 @@ namespace Azure.DataApiBuilder.Core.Services
             foreach ((string relationshipName, EntityRelationship relationship) in entity.Relationships!)
             {
                 string targetEntityName = relationship.TargetEntity;
-                if (!_entities.TryGetValue(targetEntityName, out Entity? targetEntity))
+                if (!Entities.TryGetValue(targetEntityName, out Entity? targetEntity))
                 {
                     throw new InvalidOperationException($"Target Entity {targetEntityName} should be one of the exposed entities.");
                 }
@@ -987,6 +1130,30 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
+        /// Helper method that logs the REST paths for all entities and shows if the REST calls are enabled/disabled for any entity.
+        /// </summary>
+        /// <param name="runtimeConfig"></param>
+        /// <param name="entities"></param>
+        protected void LogRestPathsForEntities(RuntimeConfig runtimeConfig, IReadOnlyDictionary<string, Entity> entities)
+        {
+            if (!_isValidateOnly)
+            {
+                foreach ((string entityName, Entity entityMetatdata) in entities)
+                {
+                    if (runtimeConfig.IsRestEnabled)
+                    {
+                        string restPath = entityMetatdata.Rest?.Path ?? entityName;
+                        _logger.LogInformation("[{entity}] REST path: {globalRestPath}/{entityRestPath}", entityName, runtimeConfig.RestPath, restPath);
+                    }
+                    else
+                    {
+                        _logger.LogInformation(message: "REST calls are disabled for the entity: {entity}", entityName);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Adds a new foreign key definition for the target entity in the relationship metadata.
         /// The last argument "relationshipData" is modified (hydrated with the new foreign key definition)
         /// as a side effect of executing this function.
@@ -1104,21 +1271,34 @@ namespace Azure.DataApiBuilder.Core.Services
         /// Populates table definition for entities specified as tables or views
         /// Populates procedure definition for entities specified as stored procedures
         /// </summary>
-        private async Task PopulateObjectDefinitionForEntities()
+        private async Task PopulateObjectDefinitionForEntities(
+            CancellationToken cancellationToken)
         {
-            foreach ((string entityName, Entity entity) in _entities)
+            foreach ((string entityName, Entity entity) in Entities)
             {
-                await PopulateObjectDefinitionForEntity(entityName, entity);
+                cancellationToken.ThrowIfCancellationRequested();
+                await PopulateObjectDefinitionForEntity(
+                    entityName,
+                    entity,
+                    cancellationToken);
             }
 
             foreach ((string entityName, Entity entity) in _linkingEntities)
             {
-                await PopulateObjectDefinitionForEntity(entityName, entity);
+                cancellationToken.ThrowIfCancellationRequested();
+                await PopulateObjectDefinitionForEntity(
+                    entityName,
+                    entity,
+                    cancellationToken);
             }
 
             try
             {
-                await PopulateForeignKeyDefinitionAsync();
+                await PopulateForeignKeyDefinitionAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception e)
             {
@@ -1126,10 +1306,14 @@ namespace Azure.DataApiBuilder.Core.Services
             }
         }
 
-        private async Task PopulateObjectDefinitionForEntity(string entityName, Entity entity)
+        private async Task PopulateObjectDefinitionForEntity(
+            string entityName,
+            Entity entity,
+            CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 EntitySourceType entitySourceType = GetEntitySourceType(entityName, entity);
                 if (entitySourceType is EntitySourceType.StoredProcedure)
                 {
@@ -1138,14 +1322,16 @@ namespace Azure.DataApiBuilder.Core.Services
                         entityName,
                         GetSchemaName(entityName),
                         GetDatabaseObjectName(entityName),
-                        GetStoredProcedureDefinition(entityName));
+                        GetStoredProcedureDefinition(entityName),
+                        cancellationToken);
 
                     if (GetDatabaseType() == DatabaseType.MSSQL || GetDatabaseType() == DatabaseType.DWSQL)
                     {
                         await PopulateResultSetDefinitionsForStoredProcedureAsync(
                             GetSchemaName(entityName),
                             GetDatabaseObjectName(entityName),
-                            GetStoredProcedureDefinition(entityName));
+                            GetStoredProcedureDefinition(entityName),
+                            cancellationToken);
                     }
                 }
                 else if (entitySourceType is EntitySourceType.Table)
@@ -1173,7 +1359,8 @@ namespace Azure.DataApiBuilder.Core.Services
                         DataTable dataTable = await GetTableWithSchemaFromDataSetAsync(
                             entityName,
                             GetSchemaName(entityName),
-                            GetDatabaseObjectName(entityName));
+                            GetDatabaseObjectName(entityName),
+                            cancellationToken);
 
                         pkFields = dataTable.PrimaryKey.Select(pk => pk.ColumnName).ToList();
                     }
@@ -1186,7 +1373,8 @@ namespace Azure.DataApiBuilder.Core.Services
                         GetSchemaName(entityName),
                         GetDatabaseObjectName(entityName),
                         GetSourceDefinition(entityName),
-                        pkFields);
+                        pkFields,
+                        cancellationToken);
                 }
                 else
                 {
@@ -1213,7 +1401,8 @@ namespace Azure.DataApiBuilder.Core.Services
                         DataTable dataTable = await GetTableWithSchemaFromDataSetAsync(
                             entityName,
                             GetSchemaName(entityName),
-                            GetDatabaseObjectName(entityName));
+                            GetDatabaseObjectName(entityName),
+                            cancellationToken);
 
                         pkFields = dataTable.PrimaryKey.Select(pk => pk.ColumnName).ToList();
                     }
@@ -1224,13 +1413,26 @@ namespace Azure.DataApiBuilder.Core.Services
                         GetSchemaName(entityName),
                         GetDatabaseObjectName(entityName),
                         viewDefinition,
-                        pkFields);
+                        pkFields,
+                        cancellationToken);
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception e)
             {
                 HandleOrRecordException(e);
             }
+        }
+
+        /// <summary>
+        /// Builds the query used to discover a stored procedure's result set.
+        /// </summary>
+        protected virtual string BuildStoredProcedureResultDetailsQuery(string schemaName, string storedProcedureName)
+        {
+            return SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery($"{schemaName}.{storedProcedureName}");
         }
 
         /// <summary>
@@ -1240,21 +1442,22 @@ namespace Azure.DataApiBuilder.Core.Services
         private async Task PopulateResultSetDefinitionsForStoredProcedureAsync(
             string schemaName,
             string storedProcedureName,
-            SourceDefinition sourceDefinition)
+            SourceDefinition sourceDefinition,
+            CancellationToken cancellationToken)
         {
             StoredProcedureDefinition storedProcedureDefinition = (StoredProcedureDefinition)sourceDefinition;
             string dbStoredProcedureName = $"{schemaName}.{storedProcedureName}";
             // Generate query to get result set details
             // of the stored procedure.
-            string queryForResultSetDetails = SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery(
-                dbStoredProcedureName);
+            string queryForResultSetDetails = BuildStoredProcedureResultDetailsQuery(schemaName, storedProcedureName);
 
             // Execute the query to get columns' details.
             JsonArray? resultArray = await QueryExecutor.ExecuteQueryAsync(
                 sqltext: queryForResultSetDetails,
                 parameters: null!,
                 dataReaderHandler: QueryExecutor.GetJsonArrayAsync,
-                dataSourceName: _dataSourceName);
+                dataSourceName: _dataSourceName,
+                cancellationToken: cancellationToken);
 
             using JsonDocument sqlResult = JsonDocument.Parse(resultArray!.ToJsonString());
 
@@ -1305,7 +1508,7 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         private void GenerateExposedToBackingColumnMapsForEntities()
         {
-            foreach ((string entityName, Entity _) in _entities)
+            foreach ((string entityName, Entity _) in Entities)
             {
                 GenerateExposedToBackingColumnMapUtil(entityName);
             }
@@ -1330,7 +1533,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 Dictionary<string, string> exposedToBack = new(StringComparer.OrdinalIgnoreCase);
 
                 // Pull definitions.
-                _entities.TryGetValue(entityName, out Entity? entity);
+                Entities.TryGetValue(entityName, out Entity? entity);
                 SourceDefinition sourceDefinition = GetSourceDefinition(entityName);
 
                 // 1) Prefer new-style fields (backing = f.Name, exposed = f.Alias ?? f.Name)
@@ -1414,25 +1617,53 @@ namespace Azure.DataApiBuilder.Core.Services
             string schemaName,
             string tableName,
             SourceDefinition sourceDefinition,
-            List<string> pkFields)
+            List<string> pkFields,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             sourceDefinition.PrimaryKey = [.. pkFields];
 
             if (sourceDefinition.PrimaryKey.Count == 0)
             {
+                UnreadableColumns? unreadableColumns = GetUnreadableColumns(schemaName, tableName);
+                if (unreadableColumns is not null && unreadableColumns.KeyColumns.Count > 0)
+                {
+                    throw new DataApiBuilderException(
+                        message: $"Entity '{entityName}' ({schemaName}.{tableName}) has no usable primary key: key column(s) "
+                            + $"{FormatColumns(unreadableColumns.TypeNameByColumn.Where(column => unreadableColumns.KeyColumns.Contains(column.Key)))} "
+                            + "have a data type that is not supported. Configure source.key-fields with supported columns that identify a row.",
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+                }
+
                 throw new DataApiBuilderException(
                        message: $"Primary key not configured on the given database object {tableName}",
                        statusCode: HttpStatusCode.ServiceUnavailable,
                        subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
             }
 
-            _entities.TryGetValue(entityName, out Entity? entity);
+            Entities.TryGetValue(entityName, out Entity? entity);
             if (GetDatabaseType() is DatabaseType.MSSQL && entity is not null && entity.Source.Type is EntitySourceType.Table)
             {
-                await PopulateTriggerMetadataForTable(entityName, schemaName, tableName, sourceDefinition);
+                await PopulateTriggerMetadataForTable(
+                    entityName,
+                    schemaName,
+                    tableName,
+                    sourceDefinition,
+                    cancellationToken);
             }
 
-            DataTable dataTable = await GetTableWithSchemaFromDataSetAsync(entityName, schemaName, tableName);
+            DataTable dataTable = await GetTableWithSchemaFromDataSetAsync(
+                entityName,
+                schemaName,
+                tableName,
+                cancellationToken);
+
+            if (_unreadableColumnsBySchemaTable.TryGetValue(dataTable, out UnreadableColumns? skippedColumns))
+            {
+                ThrowIfReferencesUnreadableColumn(entityName, skippedColumns, sourceDefinition.PrimaryKey, "the primary key");
+            }
+
             using DataTableReader reader = new(dataTable);
             DataTable schemaTable = reader.GetSchemaTable();
             RuntimeConfig runtimeConfig = _runtimeConfigProvider.GetConfig();
@@ -1445,19 +1676,29 @@ namespace Azure.DataApiBuilder.Core.Services
                     && IsGraphQLReservedName(entity, columnName, graphQLEnabledGlobally: runtimeConfig.IsGraphQLEnabled))
                 {
                     throw new DataApiBuilderException(
-                       message: $"The column '{columnName}' violates GraphQL name restrictions.",
+                       message: $"The column '{columnName}' from '{entityName}' violates GraphQL name restrictions.",
                        statusCode: HttpStatusCode.ServiceUnavailable,
                        subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
                 }
+
+                Type systemType = (Type)columnInfoFromAdapter["DataType"];
+
+                // Detect array types: concrete array types (e.g., int[]) have IsArray=true,
+                // while Npgsql reports abstract System.Array for PostgreSQL array columns.
+                // byte[] is excluded since it maps to the bytea/ByteArray scalar type.
+                bool isArrayType = (systemType.IsArray && systemType != typeof(byte[])) || systemType == typeof(Array);
 
                 ColumnDefinition column = new()
                 {
                     IsNullable = (bool)columnInfoFromAdapter["AllowDBNull"],
                     IsAutoGenerated = (bool)columnInfoFromAdapter["IsAutoIncrement"],
-                    SystemType = (Type)columnInfoFromAdapter["DataType"],
+                    SystemType = systemType,
+                    IsArrayType = isArrayType,
+                    ElementSystemType = isArrayType && systemType.IsArray ? systemType.GetElementType() : null,
                     // An auto-increment column is also considered as a read-only column. For other types of read-only columns,
                     // the flag is populated later via PopulateColumnDefinitionsWithReadOnlyFlag() method.
-                    IsReadOnly = (bool)columnInfoFromAdapter["IsAutoIncrement"]
+                    // Array columns are also treated as read-only until write support for array types is implemented.
+                    IsReadOnly = (bool)columnInfoFromAdapter["IsAutoIncrement"] || isArrayType
                 };
 
                 // Tests may try to add the same column simultaneously
@@ -1467,7 +1708,10 @@ namespace Azure.DataApiBuilder.Core.Services
                 sourceDefinition.Columns.TryAdd(columnName, column);
             }
 
-            DataTable columnsInTable = await GetColumnsAsync(schemaName, tableName);
+            DataTable columnsInTable = await GetColumnsAsync(
+                schemaName,
+                tableName,
+                cancellationToken);
 
             PopulateColumnDefinitionWithHasDefaultAndDbType(
                 sourceDefinition,
@@ -1477,7 +1721,11 @@ namespace Azure.DataApiBuilder.Core.Services
             {
                 // For MySql, database name is equivalent to schema name.
                 string schemaOrDatabaseName = GetDatabaseType() is DatabaseType.MySQL ? GetDatabaseName() : schemaName;
-                await PopulateColumnDefinitionsWithReadOnlyFlag(tableName, schemaOrDatabaseName, sourceDefinition);
+                await PopulateColumnDefinitionsWithReadOnlyFlag(
+                    tableName,
+                    schemaOrDatabaseName,
+                    sourceDefinition,
+                    cancellationToken);
             }
         }
 
@@ -1488,7 +1736,11 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <param name="tableName">Name of the table.</param>
         /// <param name="schemaOrDatabaseName">Name of the schema (for MsSql/PgSql)/database (for MySql) of the table.</param>
         /// <param name="sourceDefinition">Table definition.</param>
-        private async Task PopulateColumnDefinitionsWithReadOnlyFlag(string tableName, string schemaOrDatabaseName, SourceDefinition sourceDefinition)
+        private async Task PopulateColumnDefinitionsWithReadOnlyFlag(
+            string tableName,
+            string schemaOrDatabaseName,
+            SourceDefinition sourceDefinition,
+            CancellationToken cancellationToken)
         {
             string schemaOrDatabaseParamName = $"{BaseQueryStructure.PARAM_NAME_PREFIX}param0";
             string quotedTableName = SqlQueryBuilder.QuoteTableNameAsDBConnectionParam(tableName);
@@ -1504,7 +1756,8 @@ namespace Azure.DataApiBuilder.Core.Services
                 sqltext: queryToGetReadOnlyColumns,
                 parameters: parameters,
                 dataReaderHandler: SummarizeReadOnlyFieldsMetadata,
-                dataSourceName: _dataSourceName);
+                dataSourceName: _dataSourceName,
+                cancellationToken: cancellationToken);
 
             if (readOnlyFields is not null && readOnlyFields.Count > 0)
             {
@@ -1569,7 +1822,8 @@ namespace Azure.DataApiBuilder.Core.Services
         private async Task<DataTable> GetTableWithSchemaFromDataSetAsync(
             string entityName,
             string schemaName,
-            string tableName)
+            string tableName,
+            CancellationToken cancellationToken)
         {
             // Because we have an instance of SqlMetadataProvider for each individual database
             // (note: this means each actual database not each database type), we do not
@@ -1583,7 +1837,15 @@ namespace Azure.DataApiBuilder.Core.Services
             {
                 try
                 {
-                    dataTable = await FillSchemaForTableAsync(schemaName, tableName);
+                    dataTable = await FillSchemaForTableAsync(
+                        entityName,
+                        schemaName,
+                        tableName,
+                        cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex) when (ex is not DataApiBuilderException)
                 {
@@ -1622,19 +1884,33 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
+        /// Creates an unopened connection for metadata discovery and connection validation.
+        /// </summary>
+        /// <returns>A new database connection.</returns>
+        protected virtual ConnectionT CreateConnection() => new();
+
+        /// <summary>
         /// This method attempts to open a database connection using the provided connection string.
         /// If the connection fails to open, it catches the exception and throws a DataApiBuilderException.
         /// It is specifically used to validate the connection string provided in the runtime configuration
         /// for single datasource.
         /// </summary>
-        private async Task ValidateDatabaseConnection()
+        private async Task ValidateDatabaseConnection(
+            CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
-            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
+            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
+                conn,
+                _dataSourceName,
+                cancellationToken);
             try
             {
-                await conn.OpenAsync();
+                await conn.OpenAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1650,13 +1926,15 @@ namespace Azure.DataApiBuilder.Core.Services
 
         /// <summary>
         /// Using a data adapter, obtains the schema of the given table name
-        /// and adds the corresponding entity in the data set.
+        /// and adds the corresponding DataTable to the entities data set.
         /// </summary>
         private async Task<DataTable> FillSchemaForTableAsync(
+            string entityName,
             string schemaName,
-            string tableName)
+            string tableName,
+            CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             // If connection string is set to empty string
             // we throw here to avoid having to sort out
             // complicated db specific exception messages.
@@ -1678,7 +1956,14 @@ namespace Azure.DataApiBuilder.Core.Services
                 // for non-MySql DB types, this will throw an exception
                 // for malformed connection strings
                 conn.ConnectionString = ConnectionString;
-                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
+                await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
+                    conn,
+                    _dataSourceName,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1691,10 +1976,10 @@ namespace Azure.DataApiBuilder.Core.Services
                     innerException: ex);
             }
 
-            await conn.OpenAsync();
+            await conn.OpenAsync(cancellationToken);
 
-            DataAdapterT adapterForTable = new();
-            CommandT selectCommand = new()
+            using DataAdapterT adapterForTable = new();
+            using CommandT selectCommand = new()
             {
                 Connection = conn
             };
@@ -1704,9 +1989,391 @@ namespace Azure.DataApiBuilder.Core.Services
                 = $"SELECT * FROM {tableNameWithSchemaPrefix}";
             adapterForTable.SelectCommand = selectCommand;
 
-            DataTable[] dataTable = adapterForTable.FillSchema(EntitiesDataSet, SchemaType.Source, tableNameWithSchemaPrefix);
+            cancellationToken.ThrowIfCancellationRequested();
+            using CancellationTokenRegistration cancellationRegistration =
+                cancellationToken.Register(
+                    static commandState =>
+                    {
+                        try
+                        {
+                            ((DbCommand)commandState!).Cancel();
+                        }
+                        catch (Exception)
+                        {
+                            // Cancellation is best effort. The provider operation reports its
+                            // own completion or failure to the thread executing FillSchema.
+                        }
+                    },
+                    selectCommand);
+
+            DataTable[] dataTable;
+            try
+            {
+                dataTable = adapterForTable.FillSchema(
+                    EntitiesDataSet,
+                    SchemaType.Source,
+                    tableNameWithSchemaPrefix);
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(
+                    "Schema discovery was canceled during shutdown.",
+                    ex,
+                    cancellationToken);
+            }
+            catch (InvalidOperationException)
+            {
+                // The data adapter rejects the whole object when the provider reports no CLR type for a column.
+                DataTable? schemaWithoutUnreadableColumns = await FillSchemaWithoutUnreadableColumnsAsync(
+                    entityName,
+                    schemaName,
+                    tableName,
+                    selectCommand,
+                    cancellationToken);
+
+                if (schemaWithoutUnreadableColumns is null)
+                {
+                    throw;
+                }
+
+                return schemaWithoutUnreadableColumns;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             return dataTable[0];
         }
+
+        /// <summary>
+        /// Builds the schema the data adapter would have built, minus the columns the provider reports no CLR
+        /// type for, such as SQL Server's geometry, geography and hierarchyid. Returns null when there are none,
+        /// so the caller rethrows the adapter's error.
+        /// </summary>
+        private async Task<DataTable?> FillSchemaWithoutUnreadableColumnsAsync(
+            string entityName,
+            string schemaName,
+            string tableName,
+            DbCommand selectCommand,
+            CancellationToken cancellationToken)
+        {
+            DataTable? readerSchema;
+            try
+            {
+                using DbDataReader reader = await selectCommand.ExecuteReaderAsync(
+                    CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo,
+                    cancellationToken);
+                readerSchema = await reader.GetSchemaTableAsync(cancellationToken);
+            }
+            catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(
+                    "Schema discovery was canceled during shutdown.",
+                    ex,
+                    cancellationToken);
+            }
+
+            DataRow[] columns = readerSchema?.Rows.Cast<DataRow>()
+                .OrderBy(column => Convert.ToInt32(column[SchemaTableColumn.ColumnOrdinal], System.Globalization.CultureInfo.InvariantCulture))
+                .ToArray() ?? [];
+
+            if (!columns.Any(column => column[SchemaTableColumn.DataType] is not Type))
+            {
+                return null;
+            }
+
+            DataTable schemaTable = new(GetTableNameWithSchemaPrefix(schemaName, tableName));
+            Dictionary<string, string> unreadableColumns = new(StringComparer.OrdinalIgnoreCase);
+
+            foreach (DataRow column in columns.Where(column => !IsSchemaFlagSet(column, SchemaTableOptionalColumn.IsHidden)))
+            {
+                string columnName = (string)column[SchemaTableColumn.ColumnName];
+                if (column[SchemaTableColumn.DataType] is Type dataType)
+                {
+                    schemaTable.Columns.Add(CreateColumnAsDataAdapterWould(column, columnName, dataType));
+                }
+                else
+                {
+                    unreadableColumns[columnName] = GetDatabaseTypeName(column);
+                }
+            }
+
+            if (schemaTable.Columns.Count == 0)
+            {
+                throw new DataApiBuilderException(
+                    message: $"Entity '{entityName}' ({schemaName}.{tableName}) cannot be exposed: every column has a data type "
+                        + $"that is not supported: {FormatColumns(unreadableColumns)}.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+            }
+
+            List<DataRow> keyRows = GetKeyAsDataAdapterWould(columns);
+            List<string> unreadableKeyColumns = keyRows
+                .Where(column => column[SchemaTableColumn.DataType] is not Type)
+                .Select(column => (string)column[SchemaTableColumn.ColumnName])
+                .ToList();
+
+            if (keyRows.Count > 0 && unreadableKeyColumns.Count == 0)
+            {
+                DataColumn[] keyColumns = keyRows
+                    .Select(column => schemaTable.Columns[(string)column[SchemaTableColumn.ColumnName]]!)
+                    .ToArray();
+
+                // Like the data adapter, only a key without nullable columns becomes the primary key.
+                if (keyColumns.All(keyColumn => !keyColumn.AllowDBNull))
+                {
+                    schemaTable.PrimaryKey = keyColumns;
+                }
+            }
+
+            EntitiesDataSet.Tables.Add(schemaTable);
+            _unreadableColumnsBySchemaTable[schemaTable] = new UnreadableColumns(unreadableColumns, unreadableKeyColumns);
+
+            if (unreadableColumns.Count > 0)
+            {
+                // Hosted deployments don't log schema details; see LogPrimaryKeys.
+                if (_runtimeConfigProvider.IsLateConfigured)
+                {
+                    _logger.LogWarning(
+                        "Skipped {columnCount} column(s) whose data type is not supported. They are not exposed through REST, GraphQL or MCP.",
+                        unreadableColumns.Count);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Skipped column(s) of {databaseObject} whose data type is not supported: {columns}. They are not exposed through REST, GraphQL or MCP.",
+                        $"{schemaName}.{tableName}",
+                        FormatColumns(unreadableColumns));
+                }
+            }
+
+            return schemaTable;
+        }
+
+        /// <summary>
+        /// Returns the key columns the data adapter would infer: the visible key columns, unless a hidden key
+        /// column of the same object shows that the key is not fully selected.
+        /// </summary>
+        private static List<DataRow> GetKeyAsDataAdapterWould(IEnumerable<DataRow> columns)
+        {
+            List<DataRow> keyColumns = new();
+            string? keyBaseTable = null;
+            bool keySpansBaseTables = false;
+
+            foreach (DataRow column in columns)
+            {
+                if (!IsSchemaFlagSet(column, SchemaTableColumn.IsKey))
+                {
+                    continue;
+                }
+
+                string? baseTable = column[SchemaTableColumn.BaseTableName] as string;
+
+                if (IsSchemaFlagSet(column, SchemaTableOptionalColumn.IsHidden))
+                {
+                    if (keySpansBaseTables || baseTable == keyBaseTable)
+                    {
+                        return new List<DataRow>();
+                    }
+
+                    continue;
+                }
+
+                if (baseTable != keyBaseTable)
+                {
+                    if (keyBaseTable is null)
+                    {
+                        keyBaseTable = baseTable;
+                    }
+                    else
+                    {
+                        keySpansBaseTables = true;
+                    }
+                }
+
+                keyColumns.Add(column);
+            }
+
+            return keyColumns;
+        }
+
+        /// <summary>
+        /// Creates a column with the nullability and auto-increment flags the data adapter derives from a schema row.
+        /// </summary>
+        private static DataColumn CreateColumnAsDataAdapterWould(DataRow column, string columnName, Type dataType)
+        {
+            bool isKey = IsSchemaFlagSet(column, SchemaTableColumn.IsKey);
+            bool isAutoIncrement = IsSchemaFlagSet(column, SchemaTableOptionalColumn.IsAutoIncrement) && IsAutoIncrementType(dataType);
+            bool isUniqueNonKey = IsSchemaFlagSet(column, SchemaTableColumn.IsUnique) && !isKey && !dataType.IsArray;
+            bool isReadOnly = IsSchemaFlagSet(column, SchemaTableOptionalColumn.IsReadOnly);
+            bool allowsNull = !column.Table.Columns.Contains(SchemaTableColumn.AllowDBNull)
+                || column[SchemaTableColumn.AllowDBNull] is not bool allowDbNull
+                || allowDbNull;
+
+            return new DataColumn(columnName, dataType)
+            {
+                AutoIncrement = isAutoIncrement,
+                AllowDBNull = allowsNull || !(isAutoIncrement || !isReadOnly || isKey || isUniqueNonKey)
+            };
+        }
+
+        // Mirrors the internal DataColumn.IsAutoIncrementType; the data adapter marks only these types auto-increment.
+        private static bool IsAutoIncrementType(Type dataType) =>
+            dataType == typeof(int) || dataType == typeof(long) || dataType == typeof(short) || dataType == typeof(decimal)
+            || dataType == typeof(System.Numerics.BigInteger) || dataType == typeof(System.Data.SqlTypes.SqlInt32)
+            || dataType == typeof(System.Data.SqlTypes.SqlInt64) || dataType == typeof(System.Data.SqlTypes.SqlInt16)
+            || dataType == typeof(System.Data.SqlTypes.SqlDecimal);
+
+        private static bool IsSchemaFlagSet(DataRow column, string flag) =>
+            column.Table.Columns.Contains(flag) && column[flag] is bool isSet && isSet;
+
+        // SQL Server qualifies a CLR type's name with its database and schema, e.g. "master.sys.geometry".
+        private static string GetDatabaseTypeName(DataRow column)
+        {
+            string? typeName = column.Table.Columns.Contains("DataTypeName") ? column["DataTypeName"] as string : null;
+            return string.IsNullOrWhiteSpace(typeName) ? "unknown" : typeName[(typeName.LastIndexOf('.') + 1)..];
+        }
+
+        private static string FormatColumns(IEnumerable<KeyValuePair<string, string>> typeNameByColumn) =>
+            string.Join(", ", typeNameByColumn.Select(column => $"{column.Key} ({column.Value})"));
+
+        private UnreadableColumns? GetUnreadableColumns(string schemaName, string tableName)
+        {
+            DataTable? schemaTable = EntitiesDataSet.Tables[GetTableNameWithSchemaPrefix(schemaName, tableName)];
+            return schemaTable is not null && _unreadableColumnsBySchemaTable.TryGetValue(schemaTable, out UnreadableColumns? columns)
+                ? columns
+                : null;
+        }
+
+        private UnreadableColumns? GetUnreadableColumnsForEntity(string entityName) =>
+            EntityToDatabaseObject.TryGetValue(entityName, out DatabaseObject? databaseObject)
+                && databaseObject is not DatabaseStoredProcedure
+                ? GetUnreadableColumns(databaseObject.SchemaName, databaseObject.Name)
+                : null;
+
+        /// <summary>
+        /// Fails initialization when configuration names a column that schema discovery skipped, instead of
+        /// letting every request that uses the reference fail.
+        /// </summary>
+        private void ValidateReferencesToUnreadableColumns()
+        {
+            if (_unreadableColumnsBySchemaTable.Count == 0)
+            {
+                return;
+            }
+
+            foreach ((string entityName, Entity entity) in Entities)
+            {
+                try
+                {
+                    ValidateReferencesToUnreadableColumns(entityName, entity);
+                }
+                catch (Exception e)
+                {
+                    HandleOrRecordException(e);
+                }
+            }
+        }
+
+        private void ValidateReferencesToUnreadableColumns(string entityName, Entity entity)
+        {
+            UnreadableColumns? unreadableColumns = GetUnreadableColumnsForEntity(entityName);
+
+            if (unreadableColumns is not null)
+            {
+                ThrowIfReferencesUnreadableColumn(entityName, unreadableColumns, entity.Mappings?.Keys, "mappings");
+                ThrowIfReferencesUnreadableColumn(entityName, unreadableColumns, entity.Fields?.Select(field => field.Name), "fields");
+
+                foreach (EntityPermission permission in entity.Permissions)
+                {
+                    foreach (EntityAction action in permission.Actions)
+                    {
+                        ThrowIfReferencesUnreadableColumn(
+                            entityName,
+                            unreadableColumns,
+                            action.Fields?.Include,
+                            $"fields.include of role '{permission.Role}'");
+
+                        // Policies name exposed fields, like the OData model they are parsed against.
+                        IEnumerable<string> policyColumns = AuthorizationResolver
+                            .GetFieldReferencesInDatabasePolicy(action.Policy?.Database)
+                            .Select(field => TryGetBackingColumn(entityName, field, out string? backingColumn) ? backingColumn : field);
+                        ThrowIfReferencesUnreadableColumn(
+                            entityName,
+                            unreadableColumns,
+                            policyColumns,
+                            $"the database policy of role '{permission.Role}'");
+                    }
+                }
+            }
+
+            if (entity.Relationships is null)
+            {
+                return;
+            }
+
+            // Relationship fields name backing columns, so they are compared as configured.
+            foreach ((string relationshipName, EntityRelationship relationship) in entity.Relationships)
+            {
+                ThrowIfReferencesUnreadableColumn(
+                    entityName,
+                    unreadableColumns,
+                    relationship.SourceFields,
+                    $"source.fields of relationship '{relationshipName}'");
+                ThrowIfReferencesUnreadableColumn(
+                    entityName,
+                    GetUnreadableColumnsForEntity(relationship.TargetEntity),
+                    relationship.TargetFields,
+                    $"target.fields of relationship '{relationshipName}'");
+
+                if (!string.IsNullOrWhiteSpace(relationship.LinkingObject))
+                {
+                    (string linkingSchemaName, string linkingTableName) = ParseSchemaAndDbTableName(relationship.LinkingObject);
+                    UnreadableColumns? linkingColumns = GetUnreadableColumns(linkingSchemaName, linkingTableName);
+                    ThrowIfReferencesUnreadableColumn(
+                        entityName,
+                        linkingColumns,
+                        relationship.LinkingSourceFields,
+                        $"linking.source.fields of relationship '{relationshipName}'");
+                    ThrowIfReferencesUnreadableColumn(
+                        entityName,
+                        linkingColumns,
+                        relationship.LinkingTargetFields,
+                        $"linking.target.fields of relationship '{relationshipName}'");
+                }
+            }
+        }
+
+        private static void ThrowIfReferencesUnreadableColumn(
+            string entityName,
+            UnreadableColumns? unreadableColumns,
+            IEnumerable<string>? columnNames,
+            string configurationSection)
+        {
+            if (unreadableColumns is null || columnNames is null)
+            {
+                return;
+            }
+
+            foreach (string columnName in columnNames)
+            {
+                if (unreadableColumns.TypeNameByColumn.TryGetValue(columnName, out string? typeName))
+                {
+                    throw new DataApiBuilderException(
+                        message: $"Entity '{entityName}': {configurationSection} references column '{columnName}', whose data type "
+                            + $"'{typeName}' is not supported. Remove the reference or use a supported column.",
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Columns a schema read left out because the data provider reports no CLR type for them.
+        /// </summary>
+        /// <param name="TypeNameByColumn">Each skipped column with its database type name.</param>
+        /// <param name="KeyColumns">Skipped columns that belong to the key the data adapter would have inferred.</param>
+        private sealed record UnreadableColumns(
+            IReadOnlyDictionary<string, string> TypeNameByColumn,
+            IReadOnlyList<string> KeyColumns);
 
         /// <summary>
         /// Gets the correctly formatted table name with schema as prefix, if one exists.
@@ -1741,14 +2408,25 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         /// <returns>A data table where each row corresponds to a
         /// column of the table.</returns>
+        /// <remarks>
+        /// The cancellation-token signature intentionally replaces the former tokenless protected
+        /// virtual slot. This method owns cancellable database schema I/O, and custom metadata
+        /// provider subclassing is not a documented provider plug-in contract. Direct subclasses
+        /// must update their override and propagate <paramref name="cancellationToken"/>. Retaining
+        /// tokenless dispatch here would allow schema I/O to escape coordinated shutdown cancellation.
+        /// </remarks>
         protected virtual async Task<DataTable> GetColumnsAsync(
             string schemaName,
-            string tableName)
+            string tableName,
+            CancellationToken cancellationToken)
         {
-            using ConnectionT conn = new();
+            using ConnectionT conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
-            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
-            await conn.OpenAsync();
+            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
+                conn,
+                _dataSourceName,
+                cancellationToken);
+            await conn.OpenAsync(cancellationToken);
             // We can specify the Catalog, Schema, Table Name, Column Name to get
             // the specified column(s).
             // Hence, we should create a 4 members array.
@@ -1762,7 +2440,10 @@ namespace Azure.DataApiBuilder.Core.Services
 
             // Each row in the columnsInTable DataTable corresponds to
             // a single column of the table.
-            DataTable columnsInTable = await conn.GetSchemaAsync("Columns", columnRestrictions);
+            DataTable columnsInTable = await conn.GetSchemaAsync(
+                "Columns",
+                columnRestrictions,
+                cancellationToken);
 
             return columnsInTable;
         }
@@ -1797,8 +2478,10 @@ namespace Azure.DataApiBuilder.Core.Services
         /// Fills the table definition with information of the foreign keys
         /// for all the tables.
         /// </summary>
-        private async Task PopulateForeignKeyDefinitionAsync()
+        private async Task PopulateForeignKeyDefinitionAsync(
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // For each database object, that has a relationship metadata,
             // build the array storing all the schemaNames(for now the defaultSchemaName)
             // and the array for all tableNames
@@ -1833,7 +2516,8 @@ namespace Azure.DataApiBuilder.Core.Services
                 dataReaderHandler: SummarizeFkMetadata,
                 dataSourceName: _dataSourceName,
                 httpContext: null,
-                args: null);
+                args: null,
+                cancellationToken: cancellationToken);
 
             if (PairToFkDefinition is not null)
             {

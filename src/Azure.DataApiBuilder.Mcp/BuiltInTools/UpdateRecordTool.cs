@@ -13,6 +13,7 @@ using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Utils;
+using Azure.DataApiBuilder.Service.Exceptions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
@@ -37,6 +38,8 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
         /// Gets the type of the tool, which is BuiltIn for this implementation.
         /// </summary>
         public ToolType ToolType { get; } = ToolType.BuiltIn;
+
+        public bool IsEnabled(RuntimeConfig config) => config.McpDmlTools?.UpdateRecord ?? true;
 
         /// <summary>
         /// Gets the metadata for the update_record tool, including its name, description, and input schema.
@@ -137,6 +140,12 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     return McpResponseBuilder.BuildErrorResult(toolName, "EntityNotFound", metadataError, logger);
                 }
 
+                // Validate it's a table or view
+                if (dbObject.SourceType != EntitySourceType.Table && dbObject.SourceType != EntitySourceType.View)
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "InvalidEntity", $"Entity '{entityName}' is not a table or view. For stored procedures, use the execute_entity tool instead.", logger);
+                }
+
                 // 5) Authorization after we have a known entity
                 IHttpContextAccessor httpContextAccessor = serviceProvider.GetRequiredService<IHttpContextAccessor>();
                 HttpContext? httpContext = httpContextAccessor.HttpContext;
@@ -156,6 +165,26 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
                     out string authError))
                 {
                     return McpErrorHelpers.PermissionDenied(toolName, entityName, "update", authError, logger);
+                }
+
+                // Column-level authorization: ensure the caller's effective role is permitted to write
+                // every column present in the request payload (fields.include/fields.exclude enforcement).
+                try
+                {
+                    if (!McpAuthorizationHelper.AreColumnsAuthorizedForOperation(
+                            authResolver,
+                            entityName,
+                            effectiveRole!,
+                            EntityActionOperation.Update,
+                            fields.Keys,
+                            out string columnAuthError))
+                    {
+                        return McpErrorHelpers.PermissionDenied(toolName, entityName, "update", columnAuthError, logger);
+                    }
+                }
+                catch (Azure.DataApiBuilder.Service.Exceptions.DataApiBuilderException dabEx)
+                {
+                    return McpResponseBuilder.BuildErrorResult(toolName, "ValidationFailed", $"Request validation failed: {dabEx.Message}", logger);
                 }
 
                 // 6) Build and validate Upsert (UpdateIncremental) context
@@ -246,6 +275,10 @@ namespace Azure.DataApiBuilder.Mcp.BuiltInTools
             catch (ArgumentException argEx)
             {
                 return McpResponseBuilder.BuildErrorResult(toolName, "InvalidArguments", argEx.Message, logger);
+            }
+            catch (DataApiBuilderException ex) when (ex.SubStatusCode == DataApiBuilderException.SubStatusCodes.DatabaseInputError)
+            {
+                return McpResponseBuilder.BuildErrorResult(toolName, nameof(DataApiBuilderException.SubStatusCodes.DatabaseInputError), ex.Message, logger);
             }
             catch (Exception ex)
             {

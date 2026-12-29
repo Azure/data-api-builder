@@ -1,8 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using System.Net;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Auth;
@@ -15,6 +18,7 @@ using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.Exceptions;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -28,6 +32,7 @@ public class AuthorizationResolver : IAuthorizationResolver
 {
     private readonly RuntimeConfigProvider _runtimeConfigProvider;
     private readonly IMetadataProviderFactory _metadataProviderFactory;
+    private readonly ILogger<IAuthorizationResolver>? _logger;
     public const string WILDCARD = "*";
     public const string CLAIM_PREFIX = "@claims.";
     public const string FIELD_PREFIX = "@item.";
@@ -38,13 +43,22 @@ public class AuthorizationResolver : IAuthorizationResolver
 
     public Dictionary<string, EntityMetadata> EntityPermissionsMap { get; private set; } = new();
 
+    /// <summary>
+    /// Cached set of named roles that are explicitly configured in at least one entity's permissions.
+    /// Used by <see cref="IsNamedRoleExplicitlyConfigured"/> to determine whether a named role
+    /// should use strict directive matching vs. inheritance at the GraphQL @authorize gate.
+    /// </summary>
+    private HashSet<string> _explicitlyConfiguredNamedRoles = new(StringComparer.OrdinalIgnoreCase);
+
     public AuthorizationResolver(
         RuntimeConfigProvider runtimeConfigProvider,
         IMetadataProviderFactory metadataProviderFactory,
-        HotReloadEventHandler<HotReloadEventArgs>? handler = null)
+        HotReloadEventHandler<HotReloadEventArgs>? handler = null,
+        ILogger<IAuthorizationResolver>? logger = null)
     {
         _metadataProviderFactory = metadataProviderFactory;
         _runtimeConfigProvider = runtimeConfigProvider;
+        _logger = logger;
         handler?.Subscribe(DabConfigEvents.AUTHZ_RESOLVER_ON_CONFIG_CHANGED, OnConfigChanged);
 
         if (runtimeConfigProvider.TryGetConfig(out RuntimeConfig? runtimeConfig))
@@ -69,6 +83,7 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// </summary>
     protected void OnConfigChanged(object? sender, HotReloadEventArgs args)
     {
+        args.CancellationToken.ThrowIfCancellationRequested();
         SetEntityPermissionMap(_runtimeConfigProvider.GetConfig());
     }
 
@@ -119,6 +134,7 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <inheritdoc />
     public bool AreRoleAndOperationDefinedForEntity(string entityIdentifier, string roleName, EntityActionOperation operation)
     {
+        roleName = GetEffectiveRoleName(entityIdentifier, roleName);
         if (EntityPermissionsMap.TryGetValue(entityIdentifier, out EntityMetadata? valueOfEntityToRole))
         {
             if (valueOfEntityToRole.RoleToOperationMap.TryGetValue(roleName, out RoleMetadata? valueOfRoleToOperation))
@@ -135,6 +151,7 @@ public class AuthorizationResolver : IAuthorizationResolver
 
     public bool IsStoredProcedureExecutionPermitted(string entityName, string roleName, SupportedHttpVerb httpVerb)
     {
+        roleName = GetEffectiveRoleName(entityName, roleName);
         bool executionPermitted = EntityPermissionsMap.TryGetValue(entityName, out EntityMetadata? entityMetadata)
             && entityMetadata is not null
             && entityMetadata.RoleToOperationMap.TryGetValue(roleName, out _);
@@ -144,6 +161,7 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <inheritdoc />
     public bool AreColumnsAllowedForOperation(string entityName, string roleName, EntityActionOperation operation, IEnumerable<string> columns)
     {
+        roleName = GetEffectiveRoleName(entityName, roleName);
         string dataSourceName = _runtimeConfigProvider.GetConfig().GetDataSourceNameFromEntityName(entityName);
         ISqlMetadataProvider metadataProvider = _metadataProviderFactory.GetMetadataProvider(dataSourceName);
 
@@ -195,21 +213,32 @@ public class AuthorizationResolver : IAuthorizationResolver
     }
 
     /// <inheritdoc />
-    public string ProcessDBPolicy(string entityName, string roleName, EntityActionOperation operation, HttpContext httpContext)
+    public ResolvedDatabasePolicy ResolveDBPolicy(string entityName, string roleName, EntityActionOperation operation, HttpContext httpContext)
     {
         string dBpolicyWithClaimTypes = GetDBPolicyForRequest(entityName, roleName, operation);
 
         if (string.IsNullOrWhiteSpace(dBpolicyWithClaimTypes))
         {
-            return string.Empty;
+            return ResolvedDatabasePolicy.Empty;
         }
 
-        return GetPolicyWithClaimValues(dBpolicyWithClaimTypes, GetAllAuthenticatedUserClaims(httpContext));
+        ResolvedDatabasePolicy resolvedPolicy = GetPolicyWithClaimValues(dBpolicyWithClaimTypes, GetAllAuthenticatedUserClaims(httpContext));
+
+        // A configured (non-empty) database policy that compiles to an empty predicate is a
+        // silent fail-open of row/column level authorization: the query would run unfiltered.
+        // Emit an audit signal and, outside development mode, fail the request.
+        if (string.IsNullOrWhiteSpace(resolvedPolicy.Policy))
+        {
+            AuditDatabasePolicyFailOpen(entityName, roleName, operation, dBpolicyWithClaimTypes);
+        }
+
+        return resolvedPolicy;
     }
 
     /// <inheritdoc />
     public string GetDBPolicyForRequest(string entityName, string roleName, EntityActionOperation operation)
     {
+        roleName = GetEffectiveRoleName(entityName, roleName);
         if (!EntityPermissionsMap[entityName].RoleToOperationMap.TryGetValue(roleName, out RoleMetadata? roleMetadata))
         {
             return string.Empty;
@@ -259,6 +288,9 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <param name="runtimeConfig"></param>
     private void SetEntityPermissionMap(RuntimeConfig runtimeConfig)
     {
+        Dictionary<string, EntityMetadata> newEntityPermissionsMap = new();
+        HashSet<string> newExplicitlyConfiguredNamedRoles = new(StringComparer.OrdinalIgnoreCase);
+
         foreach ((string entityName, Entity entity) in runtimeConfig.Entities)
         {
             EntityMetadata entityToRoleMap = new();
@@ -284,6 +316,7 @@ public class AuthorizationResolver : IAuthorizationResolver
             // this will help in copying over permissions from anonymous role to authenticated role.
             HashSet<string> allowedColumnsForAnonymousRole = new();
             string dataSourceName = runtimeConfig.GetDataSourceNameFromEntityName(entityName);
+            DatabaseType databaseType = runtimeConfig.GetDataSourceFromEntityName(entityName).DatabaseType;
             ISqlMetadataProvider metadataProvider = _metadataProviderFactory.GetMetadataProvider(dataSourceName);
             foreach (EntityPermission permission in entity.Permissions)
             {
@@ -292,6 +325,7 @@ public class AuthorizationResolver : IAuthorizationResolver
                 EntityAction[] entityActions = permission.Actions;
                 foreach (EntityAction entityAction in entityActions)
                 {
+                    RuntimeConfigValidator.ValidateCreatePolicy(databaseType, entity.Source.Type, entityAction, entityName, role);
                     EntityActionOperation operation = entityAction.Action;
                     OperationMetadata operationToColumn = new();
 
@@ -322,6 +356,8 @@ public class AuthorizationResolver : IAuthorizationResolver
 
                         // When a wildcard (*) is defined for Excluded columns, all of the table's
                         // columns must be resolved and placed in the operationToColumn Key/Value store.
+                        // This is especially relevant for delete requests, where the operation may not include
+                        // any columns, but the policy still needs to be evaluated.
                         if (entityAction.Fields.Exclude is null ||
                             (entityAction.Fields.Exclude.Count == 1 && entityAction.Fields.Exclude.Contains(WILDCARD)))
                         {
@@ -384,13 +420,28 @@ public class AuthorizationResolver : IAuthorizationResolver
                 CopyOverPermissionsFromAnonymousToAuthenticatedRole(entityToRoleMap, allowedColumnsForAnonymousRole);
             }
 
-            EntityPermissionsMap[entityName] = entityToRoleMap;
+            newEntityPermissionsMap[entityName] = entityToRoleMap;
+
+            // Collect all named roles (non-system) that are explicitly configured for this entity.
+            foreach (string roleName in entityToRoleMap.RoleToOperationMap.Keys)
+            {
+                if (!roleName.Equals(ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase) &&
+                    !roleName.Equals(ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase))
+                {
+                    newExplicitlyConfiguredNamedRoles.Add(roleName);
+                }
+            }
         }
+
+        EntityPermissionsMap = newEntityPermissionsMap;
+        _explicitlyConfiguredNamedRoles = newExplicitlyConfiguredNamedRoles;
     }
 
     /// <summary>
     /// Helper method to copy over permissions from anonymous role to authenticated role in the case
     /// when anonymous role is defined for an entity in the config but authenticated role is not.
+    /// Uses deep cloning to ensure the authenticated role's RoleMetadata is a separate instance
+    /// from anonymous, preventing shared mutable state between the two roles.
     /// </summary>
     /// <param name="entityToRoleMap">The EntityMetadata for the entity for which we want to copy permissions
     /// from anonymous to authenticated role.</param>
@@ -399,9 +450,10 @@ public class AuthorizationResolver : IAuthorizationResolver
         EntityMetadata entityToRoleMap,
         HashSet<string> allowedColumnsForAnonymousRole)
     {
-        // Using assignment operator overrides the existing value for the key /
-        // adds a new entry for (key,value) pair if absent, to the map.
-        entityToRoleMap.RoleToOperationMap[ROLE_AUTHENTICATED] = entityToRoleMap.RoleToOperationMap[ROLE_ANONYMOUS];
+        // Deep clone the RoleMetadata so that anonymous and authenticated roles
+        // do not share mutable OperationMetadata instances. Without deep cloning,
+        // any future mutation of one role's permissions would silently affect the other.
+        entityToRoleMap.RoleToOperationMap[ROLE_AUTHENTICATED] = entityToRoleMap.RoleToOperationMap[ROLE_ANONYMOUS].DeepClone();
 
         // Copy over OperationToRolesMap for authenticated role from anonymous role.
         Dictionary<EntityActionOperation, OperationMetadata> allowedOperationMap =
@@ -424,6 +476,93 @@ public class AuthorizationResolver : IAuthorizationResolver
                 }
             }
         }
+    }
+
+    /// <inheritdoc />
+    public bool IsRoleAllowedByDirective(string clientRole, IReadOnlyList<string>? directiveRoles)
+    {
+        if (directiveRoles is null || directiveRoles.Count == 0)
+        {
+            return false;
+        }
+
+        // Explicit match — role is directly listed.
+        if (directiveRoles.Any(role => role.Equals(clientRole, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // 'authenticated' inherits from 'anonymous': allow authenticated when anonymous is in the directive.
+        if (clientRole.Equals(ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase) &&
+            directiveRoles.Any(role => role.Equals(ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // For named roles (non-system), only apply inheritance if the role is not explicitly
+        // configured in any entity. Explicitly configured roles have their own permission scopes
+        // and should only pass directives that list them (or a system role they'd inherit from)
+        // explicitly, preventing unintended access to operations outside their configured scope.
+        if (!clientRole.Equals(ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase) &&
+            !clientRole.Equals(ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase) &&
+            !IsNamedRoleExplicitlyConfigured(clientRole) &&
+            (directiveRoles.Any(role => role.Equals(ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase)) ||
+             directiveRoles.Any(role => role.Equals(ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase))))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if the given named role appears in the explicit permissions configuration of
+    /// any entity. Roles that are explicitly configured have their own permission scopes and
+    /// should not inherit permissions from system roles at the GraphQL directive level.
+    /// </summary>
+    private bool IsNamedRoleExplicitlyConfigured(string roleName)
+    {
+        return _explicitlyConfiguredNamedRoles.Contains(roleName);
+    }
+
+    /// <summary>
+    /// Returns the effective role name for permission lookups, implementing role inheritance.
+    /// System roles (anonymous, authenticated) always resolve to themselves.
+    /// For any other named role not explicitly configured for the entity, this method falls back
+    /// to the 'authenticated' role if it is present (which itself may already inherit from 'anonymous').
+    /// Inheritance chain: named-role → authenticated → anonymous → none.
+    /// </summary>
+    /// <param name="entityName">Name of the entity being accessed.</param>
+    /// <param name="roleName">Role name from the request.</param>
+    /// <returns>The role name whose permissions should apply for this request.</returns>
+    private string GetEffectiveRoleName(string entityName, string roleName)
+    {
+        // System roles always resolve to themselves; they do not inherit from other roles.
+        if (roleName.Equals(ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase) ||
+            roleName.Equals(ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase))
+        {
+            return roleName;
+        }
+
+        if (!EntityPermissionsMap.TryGetValue(entityName, out EntityMetadata? entityMetadata))
+        {
+            return roleName;
+        }
+
+        // Named role explicitly configured: use its own permissions.
+        if (entityMetadata.RoleToOperationMap.ContainsKey(roleName))
+        {
+            return roleName;
+        }
+
+        // Named role not configured: inherit from 'authenticated' if present.
+        // Note: 'authenticated' itself may already inherit from 'anonymous' via setup-time copy.
+        if (entityMetadata.RoleToOperationMap.ContainsKey(ROLE_AUTHENTICATED))
+        {
+            return ROLE_AUTHENTICATED;
+        }
+
+        return roleName;
     }
 
     /// <summary>
@@ -474,6 +613,7 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <inheritdoc />
     public IEnumerable<string> GetAllowedExposedColumns(string entityName, string roleName, EntityActionOperation operation)
     {
+        roleName = GetEffectiveRoleName(entityName, roleName);
         return EntityPermissionsMap[entityName].RoleToOperationMap[roleName].OperationToColumnMap[operation].AllowedExposedColumns;
     }
 
@@ -639,26 +779,164 @@ public class AuthorizationResolver : IAuthorizationResolver
     }
 
     /// <summary>
-    /// Helper method to substitute all the claimTypes(denoted with @claims.claimType) in
-    /// the policy string with their corresponding claimValues.
+    /// Replaces all claim references (denoted with @claims.claimType) in the policy
+    /// with OData parameter aliases and returns their typed values separately.
+    /// Claim values must never be inserted into URI text because URI parsing can decode
+    /// percent-encoded syntax after string escaping has already occurred.
     /// </summary>
     /// <param name="policy">The policy to be processed.</param>
     /// <param name="claimsInRequestContext">Dictionary holding all the claims available in the request.</param>
-    /// <returns>Processed policy with claim values substituted for claim types.</returns>
+    /// <returns>Policy text containing aliases and the typed values bound to those aliases.</returns>
     /// <exception cref="DataApiBuilderException"></exception>
-    private static string GetPolicyWithClaimValues(string policy, Dictionary<string, List<Claim>> claimsInRequestContext)
+    private static ResolvedDatabasePolicy GetPolicyWithClaimValues(string policy, Dictionary<string, List<Claim>> claimsInRequestContext)
     {
         // Regex used to extract all claimTypes in policy. It finds all the substrings which are
         // of the form @claims.*** where *** contains characters from a-zA-Z0-9._ .
         string claimCharsRgx = @"@claims\.[a-zA-Z0-9_\.]*";
 
-        // Find all the claimTypes from the policy
+        Dictionary<string, object?> claimValues = new();
+        int claimIndex = 0;
+
+        // Replace claim references with inert OData aliases. The raw values remain out of
+        // the policy URI and are later injected directly into the parsed AST.
         string processedPolicy = Regex.Replace(policy, claimCharsRgx,
-            (claimTypeMatch) => GetClaimValueFromClaim(claimTypeMatch, claimsInRequestContext));
+            (claimTypeMatch) =>
+            {
+                string claimAlias = $"@dabClaim{claimIndex++}";
+                claimValues.Add(claimAlias, GetClaimValueFromClaim(claimTypeMatch, claimsInRequestContext));
+                return claimAlias;
+            });
 
         // Remove occurrences of @item. directives
         processedPolicy = processedPolicy.Replace(FIELD_PREFIX, "");
-        return processedPolicy;
+        return new ResolvedDatabasePolicy(processedPolicy, claimValues);
+    }
+
+    /// <summary>
+    /// Returns the field names a database policy references through "@item.", skipping single-quoted
+    /// literals, in which a doubled quote is an escaped quote.
+    /// </summary>
+    internal static IEnumerable<string> GetFieldReferencesInDatabasePolicy(string? policy)
+    {
+        if (string.IsNullOrEmpty(policy))
+        {
+            yield break;
+        }
+
+        int index = 0;
+        while (index < policy.Length)
+        {
+            if (policy[index] == '\'')
+            {
+                index++;
+                while (index < policy.Length)
+                {
+                    if (policy[index++] != '\'')
+                    {
+                        continue;
+                    }
+
+                    if (index < policy.Length && policy[index] == '\'')
+                    {
+                        index++;
+                        continue;
+                    }
+
+                    break;
+                }
+
+                continue;
+            }
+
+            if (string.CompareOrdinal(policy, index, FIELD_PREFIX, 0, FIELD_PREFIX.Length) != 0)
+            {
+                index++;
+                continue;
+            }
+
+            int fieldStart = index + FIELD_PREFIX.Length;
+            index = fieldStart;
+            while (index < policy.Length && (char.IsAsciiLetterOrDigit(policy[index]) || policy[index] == '_'))
+            {
+                index++;
+            }
+
+            if (index > fieldStart)
+            {
+                yield return policy[fieldStart..index];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Emits a structured audit signal when a configured (non-empty) database authorization
+    /// policy resolves to an empty predicate, which silently removes the intended row/column
+    /// level filter (fail-open). In development mode this is logged as a warning so the request
+    /// can proceed for debugging; in all other host modes it is logged as an error and the
+    /// request is failed to prevent returning unfiltered data.
+    /// </summary>
+    /// <param name="entityName">Entity targeted by the request.</param>
+    /// <param name="roleName">Role resolved from the client role header.</param>
+    /// <param name="operation">Operation the policy applies to.</param>
+    /// <param name="configuredPolicy">The non-empty policy text configured in runtime config.</param>
+    /// <exception cref="DataApiBuilderException">Thrown outside development mode to fail the request.</exception>
+    public void AuditDatabasePolicyFailOpen(
+        string entityName,
+        string roleName,
+        EntityActionOperation operation,
+        string configuredPolicy)
+    {
+        const string reason = "Configured database authorization policy compiled to an empty predicate; " +
+            "the request would run without the intended row/column level filter (fail-open).";
+        string predicateHash = ComputePredicateHash(configuredPolicy);
+        bool isDevelopmentMode = _runtimeConfigProvider.TryGetConfig(out RuntimeConfig? runtimeConfig)
+            && runtimeConfig.IsDevelopmentMode();
+
+        // Structured audit event: entity, role, operation, policy text, reason, predicateHash, dbPolicyApplied.
+        const string auditMessageTemplate = "Database authorization policy fail-open detected. " +
+            "Entity: {Entity}, Role: {Role}, Operation: {Operation}, PolicyText: {PolicyText}, " +
+            "Reason: {Reason}, PredicateHash: {PredicateHash}, DbPolicyApplied: {DbPolicyApplied}";
+
+        if (isDevelopmentMode)
+        {
+            _logger?.LogWarning(
+                auditMessageTemplate,
+                entityName,
+                roleName,
+                operation,
+                configuredPolicy,
+                reason,
+                predicateHash,
+                false);
+            return;
+        }
+
+        _logger?.LogError(
+            auditMessageTemplate,
+            entityName,
+            roleName,
+            operation,
+            configuredPolicy,
+            reason,
+            predicateHash,
+            false);
+
+        throw new DataApiBuilderException(
+            message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+            statusCode: HttpStatusCode.Forbidden,
+            subStatusCode: DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure);
+    }
+
+    /// <summary>
+    /// Produces a stable, non-reversible fingerprint of a policy's text so audit signals can be
+    /// correlated across requests without logging claim values or other sensitive data.
+    /// </summary>
+    /// <param name="policyText">Configured policy text to hash.</param>
+    /// <returns>Uppercase hexadecimal SHA-256 hash of the policy text.</returns>
+    private static string ComputePredicateHash(string policyText)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(policyText));
+        return Convert.ToHexString(hash);
     }
 
     /// <summary>
@@ -666,9 +944,9 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// </summary>
     /// <param name="claimTypeMatch">The claimType present in policy with a prefix of @claims..</param>
     /// <param name="claimsInRequestContext">Dictionary populated with all the user claims.</param>
-    /// <returns>The claim value of the first claim whose claimType matches 'claimTypeMatch'.</returns>
+    /// <returns>The typed value of the first claim whose claimType matches 'claimTypeMatch'.</returns>
     /// <exception cref="DataApiBuilderException"> Throws exception when the user does not possess the given claim.</exception>
-    private static string GetClaimValueFromClaim(Match claimTypeMatch, Dictionary<string, List<Claim>> claimsInRequestContext)
+    private static object? GetClaimValueFromClaim(Match claimTypeMatch, Dictionary<string, List<Claim>> claimsInRequestContext)
     {
         // Gets <claimType> from @claims.<claimType>
         string claimType = claimTypeMatch.Value.ToString().Substring(CLAIM_PREFIX.Length);
@@ -695,13 +973,12 @@ public class AuthorizationResolver : IAuthorizationResolver
     }
 
     /// <summary>
-    /// Using the input parameter claim, returns the primitive literal from claim.Value:
-    /// e.g. @claims.idp (string) resolves as 'azuread'
+    /// Using the input parameter claim, returns the typed primitive value from claim.Value:
+    /// e.g. @claims.idp (string) resolves as azuread
     /// e.g. @claims.iat (int) resolves as 1537231048
     /// e.g. @claims.email_verified (boolean) resolves as true
-    /// To adhere with OData 4.01 ABNF construction rules (Section 7: Literal Data Values)
-    /// - Primitive string literals in URLS must be enclosed within single quotes.
-    /// - Other primitive types are represented as plain values and do not require single quotes.
+    /// Values are returned as CLR primitives so the policy parser can bind them as typed
+    /// OData AST constants without serializing them into URI text.
     /// Note: With many access token issuers, token claims are strings or string representations
     /// of other data types such as dates and GUIDs.
     /// Note: System.Security.Claim.ValueType defaults to ClaimValueTypes.String if the code calling
@@ -714,7 +991,7 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <seealso cref="https://www.iana.org/assignments/jwt/jwt.xhtml#claims"/>
     /// <seealso cref="https://www.rfc-editor.org/rfc/rfc7519.html#section-4"/>
     /// <seealso cref="https://github.com/microsoft/referencesource/blob/dae14279dd0672adead5de00ac8f117dcf74c184/mscorlib/system/security/claims/Claim.cs#L107"/>
-    private static string GetClaimValue(Claim claim)
+    private static object? GetClaimValue(Claim claim)
     {
         /* An example Claim object:
          * claim.Type: "user_email"
@@ -722,36 +999,86 @@ public class AuthorizationResolver : IAuthorizationResolver
          * claim.ValueType: "http://www.w3.org/2001/XMLSchema#string"
          */
 
-        switch (claim.ValueType)
+        try
         {
-            case ClaimValueTypes.String:
-                return $"'{claim.Value}'";
-            case ClaimValueTypes.Boolean:
-            case ClaimValueTypes.Integer:
-            case ClaimValueTypes.Integer32:
-            case ClaimValueTypes.Integer64:
-            case ClaimValueTypes.UInteger32:
-            case ClaimValueTypes.UInteger64:
-            case ClaimValueTypes.Double:
-                return $"{claim.Value}";
-            case JsonClaimValueTypes.JsonNull:
-                return $"null";
-            default:
-                // One of the claims in the request had unsupported data type.
-                throw new DataApiBuilderException(
-                    message: $"The claim value for claim: {claim.Type} belonging to the user has an unsupported data type.",
-                    statusCode: HttpStatusCode.Forbidden,
-                    subStatusCode: DataApiBuilderException.SubStatusCodes.UnsupportedClaimValueType
-                );
+            switch (claim.ValueType)
+            {
+                case ClaimValueTypes.String:
+                    return claim.Value;
+                case ClaimValueTypes.Boolean:
+                    return bool.Parse(claim.Value);
+                case ClaimValueTypes.Integer:
+                    return ParseIntegerClaimValue(claim.Value);
+                case ClaimValueTypes.Integer32:
+                    return int.Parse(claim.Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                case ClaimValueTypes.Integer64:
+                    return long.Parse(claim.Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                case ClaimValueTypes.UInteger32:
+                    return (long)uint.Parse(claim.Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                case ClaimValueTypes.UInteger64:
+                    return (decimal)ulong.Parse(claim.Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                case ClaimValueTypes.Double:
+                    return ParseFiniteDoubleClaimValue(claim.Value);
+                case JsonClaimValueTypes.JsonNull:
+                    return null;
+                default:
+                    // One of the claims in the request had unsupported data type.
+                    throw CreateUnsupportedClaimValueException(claim);
+            }
+        }
+        catch (Exception ex) when (ex is FormatException || ex is OverflowException)
+        {
+            throw CreateUnsupportedClaimValueException(claim, ex);
         }
     }
 
     /// <summary>
-    /// Get list of roles defined for entity within runtime configuration.. This is applicable for GraphQL when creating authorization
-    /// directive on Object type.
+    /// Parses a floating-point claim and rejects values that database providers cannot
+    /// represent consistently, including NaN and positive or negative infinity.
     /// </summary>
-    /// <param name="entityName">Name of entity.</param>
-    /// <returns>Collection of role names.</returns>
+    private static double ParseFiniteDoubleClaimValue(string value)
+    {
+        double parsedValue = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+        if (!double.IsFinite(parsedValue))
+        {
+            throw new FormatException("The floating-point claim value must be finite.");
+        }
+
+        return parsedValue;
+    }
+
+    private static DataApiBuilderException CreateUnsupportedClaimValueException(Claim claim, Exception? innerException = null)
+    {
+        string message = innerException is null
+            ? $"The claim value for claim: {claim.Type} belonging to the user has an unsupported data type."
+            : $"The claim value for claim: {claim.Type} belonging to the user is invalid for its declared data type.";
+
+        return new DataApiBuilderException(
+            message: message,
+            statusCode: HttpStatusCode.Forbidden,
+            subStatusCode: DataApiBuilderException.SubStatusCodes.UnsupportedClaimValueType,
+            innerException: innerException);
+    }
+
+    /// <summary>
+    /// Parses an XML Schema integer claim into the narrowest OData-supported CLR integer type.
+    /// </summary>
+    private static object ParseIntegerClaimValue(string value)
+    {
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intValue))
+        {
+            return intValue;
+        }
+
+        if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long longValue))
+        {
+            return longValue;
+        }
+
+        return decimal.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+    }
+
+    /// <inheritdoc />
     public IEnumerable<string> GetRolesForEntity(string entityName)
     {
         return EntityPermissionsMap[entityName].RoleToOperationMap.Keys;

@@ -8,7 +8,9 @@ using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.Converters;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
+using Azure.DataApiBuilder.Core.Telemetry.Product;
 using Cli.Commands;
+using Cli.Telemetry;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
@@ -22,6 +24,36 @@ namespace Cli
 
         public const string WILDCARD = "*";
         public static readonly string SEPARATOR = ":";
+
+        /// <summary>
+        /// When true, CLI logging to stdout is suppressed to keep the MCP stdio channel clean.
+        /// </summary>
+        public static bool IsMcpStdioMode { get; set; }
+
+        /// <summary>
+        /// When true, the CLI is the source overriding the log level (i.e., <c>--log-level</c> was supplied).
+        /// This allows logs to be written to stderr instead of being completely suppressed.
+        /// </summary>
+        public static bool IsCliOverriding { get; set; }
+
+        /// <summary>
+        /// The log level specified via CLI --log-level flag.
+        /// Only valid when IsCliOverriding is true.
+        /// </summary>
+        public static LogLevel CliLogLevel { get; set; } = LogLevel.Information;
+
+        /// <summary>
+        /// When true, the runtime config is the source overriding the log level
+        /// (i.e., <c>runtime.telemetry.log-level</c> was explicitly set).
+        /// This allows CLI logs to be written to stderr in MCP mode even when no --log-level flag was provided.
+        /// </summary>
+        public static bool IsConfigOverriding { get; set; }
+
+        /// <summary>
+        /// The log level specified via runtime config file's log-level setting.
+        /// Only valid when IsConfigOverriding is true.
+        /// </summary>
+        public static LogLevel ConfigLogLevel { get; set; } = LogLevel.Information;
 
 #pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
         private static ILogger<Utils> _logger;
@@ -175,7 +207,8 @@ namespace Cli
                 uriComponent = uriComponent.Substring(1);
             }
 
-            return !RuntimeConfigValidatorUtil.DoesUriComponentContainReservedChars(uriComponent);
+            // The path may contain multiple '/'-separated segments (e.g. 'api/v2'); validate each segment.
+            return !RuntimeConfigValidatorUtil.DoesUriPathContainReservedChars(uriComponent);
         }
 
         /// <summary>
@@ -309,23 +342,57 @@ namespace Cli
         public static bool TryGetConfigFileBasedOnCliPrecedence(
             FileSystemRuntimeConfigLoader loader,
             string? userProvidedConfigFile,
-            out string runtimeConfigFile)
+            out string runtimeConfigFile,
+            LogBuffer? logBuffer = null)
+            => TryGetConfigFileBasedOnCliPrecedence(loader, userProvidedConfigFile, out runtimeConfigFile, logBuffer, telemetry: null);
+
+        // The loader does not expose its IFileSystem. Callers observe the successful selection
+        // with their own filesystem, after any merge, rather than guessing a canonical root here.
+        internal static bool TryGetConfigFileBasedOnCliPrecedence(
+            FileSystemRuntimeConfigLoader loader,
+            string? userProvidedConfigFile,
+            out string runtimeConfigFile,
+            LogBuffer? logBuffer,
+            CliTelemetrySession? telemetry)
         {
             if (!string.IsNullOrEmpty(userProvidedConfigFile))
             {
                 /// The existence of user provided config file is not checked here.
-                _logger.LogInformation("User provided config file: {userProvidedConfigFile}", userProvidedConfigFile);
+                if (logBuffer is null)
+                {
+                    _logger.LogInformation("User provided config file: {userProvidedConfigFile}", userProvidedConfigFile);
+                }
+                else
+                {
+                    logBuffer.BufferLog(LogLevel.Information, $"User provided config file: {userProvidedConfigFile}");
+                }
+
                 runtimeConfigFile = userProvidedConfigFile;
                 return true;
             }
             else
             {
-                _logger.LogInformation("Config not provided. Trying to get default config based on DAB_ENVIRONMENT...");
-                _logger.LogInformation("Environment variable DAB_ENVIRONMENT is {environment}", Environment.GetEnvironmentVariable("DAB_ENVIRONMENT"));
+                if (logBuffer is null)
+                {
+                    _logger.LogInformation("Config not provided. Trying to get default config based on DAB_ENVIRONMENT...");
+                    _logger.LogInformation("Environment variable DAB_ENVIRONMENT is {environment}", Environment.GetEnvironmentVariable("DAB_ENVIRONMENT"));
+                }
+                else
+                {
+                    logBuffer.BufferLog(LogLevel.Information, "Config not provided. Trying to get default config based on DAB_ENVIRONMENT...");
+                    logBuffer.BufferLog(LogLevel.Information, $"Environment variable DAB_ENVIRONMENT is {Environment.GetEnvironmentVariable("DAB_ENVIRONMENT")}");
+                }
+
                 runtimeConfigFile = loader.GetFileNameForEnvironment(null, considerOverrides: false);
             }
 
-            return !string.IsNullOrEmpty(runtimeConfigFile);
+            bool found = !string.IsNullOrEmpty(runtimeConfigFile);
+            if (!found)
+            {
+                telemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Configuration);
+            }
+
+            return found;
         }
 
         /// <summary>
@@ -516,11 +583,12 @@ namespace Cli
             string? issuer)
         {
             if (Enum.TryParse<EasyAuthType>(authenticationProvider, ignoreCase: true, out _)
-                || AuthenticationOptions.SIMULATOR_AUTHENTICATION == authenticationProvider)
+                || AuthenticationOptions.SIMULATOR_AUTHENTICATION.Equals(authenticationProvider, StringComparison.OrdinalIgnoreCase)
+                || AuthenticationOptions.UNAUTHENTICATED_AUTHENTICATION.Equals(authenticationProvider, StringComparison.OrdinalIgnoreCase))
             {
                 if (!(string.IsNullOrWhiteSpace(audience)) || !(string.IsNullOrWhiteSpace(issuer)))
                 {
-                    _logger.LogWarning("Audience and Issuer can't be set for EasyAuth or Simulator authentication.");
+                    _logger.LogWarning("Audience and Issuer can't be set for EasyAuth, Simulator, or Unauthenticated authentication.");
                     return true;
                 }
             }
@@ -528,7 +596,7 @@ namespace Cli
             {
                 if (string.IsNullOrWhiteSpace(audience) || string.IsNullOrWhiteSpace(issuer))
                 {
-                    _logger.LogError($"Authentication providers other than EasyAuth and Simulator require both Audience and Issuer.");
+                    _logger.LogError($"Authentication providers other than EasyAuth, Simulator, and Unauthenticated require both Audience and Issuer.");
                     return false;
                 }
             }
@@ -562,20 +630,36 @@ namespace Cli
         /// This method will write all the json string in the given file.
         /// </summary>
         public static bool WriteRuntimeConfigToFile(string file, RuntimeConfig runtimeConfig, IFileSystem fileSystem)
+            => WriteRuntimeConfigToFile(file, runtimeConfig, fileSystem, telemetry: null);
+
+        internal static bool WriteRuntimeConfigToFile(string file, RuntimeConfig runtimeConfig, IFileSystem fileSystem,
+            CliTelemetrySession? telemetry)
         {
             try
             {
                 string jsonContent = runtimeConfig.ToJson();
-                return WriteJsonToFile(file, jsonContent, fileSystem);
+                bool written = WriteJsonToFile(file, jsonContent, fileSystem, telemetry);
+                if (written)
+                {
+                    // A proposed provider change is not configured until its write succeeds.
+                    CliTelemetryHosting.ObserveConfigurationDetails(telemetry, fileSystem, file, runtimeConfig, jsonContent);
+                }
+
+                return written;
             }
             catch (Exception e)
             {
+                CliTelemetryHosting.MarkException(telemetry, e);
                 _logger.LogError("Failed to generate the config file, operation failed with exception: {e}.", e);
                 return false;
             }
         }
 
         public static bool WriteJsonToFile(string file, string jsonContent, IFileSystem fileSystem)
+            => WriteJsonToFile(file, jsonContent, fileSystem, telemetry: null);
+
+        internal static bool WriteJsonToFile(string file, string jsonContent, IFileSystem fileSystem,
+            CliTelemetrySession? telemetry)
         {
             try
             {
@@ -583,6 +667,7 @@ namespace Cli
             }
             catch (Exception e)
             {
+                CliTelemetryHosting.MarkException(telemetry, e, CliTelemetryFailureCategory.Storage);
                 _logger.LogError("Failed to generate the config file, operation failed with exception:{e}.", e);
                 return false;
             }
@@ -601,7 +686,7 @@ namespace Cli
         {
             if (!Enum.TryParse(method, ignoreCase: true, out restMethod))
             {
-                _logger.LogError("Invalid REST Method. Supported methods are {restMethods}.", string.Join(", ", Enum.GetNames<SupportedHttpVerb>()));
+                _logger.LogError("Invalid REST Method. Supported methods are {restMethods}.", string.Join(", ", Enum.GetNames<SupportedHttpVerb>().Select(n => n.ToLowerInvariant())));
                 return false;
             }
 
@@ -651,8 +736,8 @@ namespace Cli
             {
                 _logger.LogError(
                     "Invalid GraphQL Operation. Supported operations are {queryName} and {mutationName}.",
-                    GraphQLOperation.Query,
-                    GraphQLOperation.Mutation);
+                    nameof(GraphQLOperation.Query).ToLowerInvariant(),
+                    nameof(GraphQLOperation.Mutation).ToLowerInvariant());
                 return false;
             }
 
@@ -846,50 +931,65 @@ namespace Cli
         /// Constructs the EntityCacheOption for Add/Update.
         /// </summary>
         /// <param name="cacheEnabled">String value that defines if the cache is enabled.</param>
-        /// <param name="cacheTtl">Int that gives time to live in seconds for cache.</param>
-        /// <returns>EntityCacheOption if values are provided for cacheEnabled or cacheTtl, null otherwise.</returns>
-        public static EntityCacheOptions? ConstructCacheOptions(string? cacheEnabled, string? cacheTtl)
+        /// <param name="cacheTtlSeconds">Int that gives time to live in seconds for cache.</param>
+        /// <returns>EntityCacheOption if values are provided for cacheEnabled or cacheTtlSeconds, null otherwise.</returns>
+        public static EntityCacheOptions? ConstructCacheOptions(string? cacheEnabled, string? cacheTtlSeconds, string? cacheLevel = null)
         {
-            if (cacheEnabled is null && cacheTtl is null)
+            if (cacheEnabled is null && cacheTtlSeconds is null && cacheLevel is null)
             {
                 return null;
             }
 
-            EntityCacheOptions cacheOptions = new();
             bool isEnabled = false;
-            bool isCacheTtlUserProvided = false;
             int ttl = EntityCacheOptions.DEFAULT_TTL_SECONDS;
+            EntityCacheLevel? level = null;
 
             if (cacheEnabled is not null && !bool.TryParse(cacheEnabled, out isEnabled))
             {
                 _logger.LogError("Invalid format for --cache.enabled. Accepted values are true/false.");
             }
 
-            if ((cacheTtl is not null && !int.TryParse(cacheTtl, out ttl)) || ttl < 0)
+            if ((cacheTtlSeconds is not null && !int.TryParse(cacheTtlSeconds, out ttl)) || ttl < 0)
             {
-                _logger.LogError("Invalid format for --cache.ttl. Accepted values are any non-negative integer.");
+                _logger.LogError("Invalid format for --cache.ttl-seconds. Accepted values are any non-negative integer.");
             }
 
-            // This is needed so the cacheTtl is correctly written to config.
-            if (cacheTtl is not null)
+            if (cacheLevel is not null && !Enum.TryParse(cacheLevel, ignoreCase: true, out EntityCacheLevel _))
             {
-                isCacheTtlUserProvided = true;
+                _logger.LogError("Invalid format for --cache.level. Accepted values are L1, L1L2.");
+            }
+            else if (cacheLevel is not null)
+            {
+                level = Enum.Parse<EntityCacheLevel>(cacheLevel, ignoreCase: true);
             }
 
-            // Both cacheEnabled and cacheTtl can not be null here, so if either one
-            // is, the other is not, and we return the cacheOptions with just that other
-            // value.
-            if (cacheEnabled is null)
+            // Use the constructor so UserProvided* flags are set automatically
+            // when a non-null value is passed.
+            return new EntityCacheOptions(
+                Enabled: cacheEnabled is not null ? isEnabled : null,
+                TtlSeconds: cacheTtlSeconds is not null ? ttl : null,
+                Level: level);
+        }
+
+        /// <summary>
+        /// Constructs EntityHealthCheckConfig for Add/Update.
+        /// </summary>
+        /// <param name="healthEnabled">String value that defines if health check is enabled for the entity.</param>
+        /// <returns>EntityHealthCheckConfig if a value is provided, null otherwise.</returns>
+        public static EntityHealthCheckConfig? ConstructEntityHealthOptions(string? healthEnabled)
+        {
+            if (healthEnabled is null)
             {
-                return cacheOptions with { TtlSeconds = ttl, UserProvidedTtlOptions = isCacheTtlUserProvided };
+                return null;
             }
 
-            if (cacheTtl is null)
+            if (!bool.TryParse(healthEnabled, out bool isEnabled))
             {
-                return cacheOptions with { Enabled = isEnabled };
+                _logger.LogError("Invalid format for --health.enabled. Accepted values are true/false.");
+                return null;
             }
 
-            return cacheOptions with { Enabled = isEnabled, TtlSeconds = ttl, UserProvidedTtlOptions = isCacheTtlUserProvided };
+            return new EntityHealthCheckConfig(enabled: isEnabled);
         }
 
         /// <summary>
@@ -960,10 +1060,10 @@ namespace Cli
         /// <summary>
         /// Returns ILoggerFactory with CLI custom logger provider.
         /// </summary>
-        public static ILoggerFactory GetLoggerFactoryForCli()
+        public static ILoggerFactory GetLoggerFactoryForCli(LogLevel minimumLogLevel = LogLevel.Information)
         {
             ILoggerFactory loggerFactory = new LoggerFactory();
-            loggerFactory.AddProvider(new CustomLoggerProvider());
+            loggerFactory.AddProvider(new CustomLoggerProvider(minimumLogLevel));
             return loggerFactory;
         }
     }

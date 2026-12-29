@@ -51,12 +51,21 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                 string connectionString = string.Empty;
                 DatasourceHealthCheckConfig? health = null;
                 Dictionary<string, object?>? datasourceOptions = null;
+                UserDelegatedAuthOptions? userDelegatedAuth = null;
 
                 while (reader.Read())
                 {
                     if (reader.TokenType is JsonTokenType.EndObject)
                     {
-                        return new DataSource(databaseType, connectionString, datasourceOptions, health);
+                        if (databaseType != DatabaseType.PostgreSQL && datasourceOptions?.ContainsKey(DataSource.POSTGRESQL_COMMAND_TIMEOUT_OPTION) == true)
+                        {
+                            throw new JsonException("data-source.options.command-timeout is only supported for PostgreSQL.");
+                        }
+
+                        return new DataSource(databaseType, connectionString, datasourceOptions, health)
+                        {
+                            UserDelegatedAuth = userDelegatedAuth
+                        };
                     }
 
                     if (reader.TokenType is JsonTokenType.PropertyName)
@@ -101,7 +110,16 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                                         string optionsSubproperty = reader.GetString()!;
                                         reader.Read();
                                         object? optionsSubpropertyValue;
-                                        if (reader.TokenType is JsonTokenType.String)
+                                        if (optionsSubproperty == DataSource.POSTGRESQL_COMMAND_TIMEOUT_OPTION)
+                                        {
+                                            if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int timeout) || timeout < 0)
+                                            {
+                                                throw new JsonException("data-source.options.command-timeout must be an integer between 0 and 2147483647.");
+                                            }
+
+                                            optionsSubpropertyValue = timeout;
+                                        }
+                                        else if (reader.TokenType is JsonTokenType.String)
                                         {
                                             // Determine whether to resolve the environment variable or keep as-is.
                                             string stringValue = reader.DeserializeString(_replacementSettings)!;
@@ -134,6 +152,20 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                                     }
 
                                     datasourceOptions = optionsDict;
+                                }
+
+                                break;
+                            case "user-delegated-auth":
+                                if (reader.TokenType != JsonTokenType.Null)
+                                {
+                                    try
+                                    {
+                                        userDelegatedAuth = JsonSerializer.Deserialize<UserDelegatedAuthOptions>(ref reader, options);
+                                    }
+                                    catch (Exception e)
+                                    {
+                                        throw new JsonException($"Error while deserializing DataSource user-delegated-auth: {e.Message}");
+                                    }
                                 }
 
                                 break;

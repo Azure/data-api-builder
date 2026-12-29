@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Abstractions.TestingHelpers;
 using System.Net;
 using System.Security.Claims;
@@ -20,13 +21,17 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Moq;
 
 namespace Azure.DataApiBuilder.Service.Tests.Authentication
 {
@@ -50,6 +55,83 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
         private const string LOCAL_ISSUER = "https://goodissuer.com";
         private const string BAD_ISSUER = "https://badactor.com";
         private const string CHALLENGE_HEADER = "WWW-Authenticate";
+        private const string HTTP_ISSUER = "http://localhost:8080";
+
+        [DataTestMethod]
+        [DataRow("\"mode\": \"development\",", true)]
+        [DataRow("\"mode\": \"production\",", false)]
+        [DataRow("", false, DisplayName = "Omitted host mode requires HTTPS")]
+        public void StartupAllowsHttpJwtMetadataOnlyInDevelopment(string modeProperty, bool allowsHttp)
+        {
+            string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".json");
+            try
+            {
+                File.WriteAllText(path, $$"""
+                    {
+                      "$schema": "{{FileSystemRuntimeConfigLoader.SCHEMA}}",
+                      "data-source": { "database-type": "mssql", "connection-string": "" },
+                      "runtime": {
+                        "host": {
+                          {{modeProperty}}
+                          "authentication": {
+                            "provider": "Custom",
+                            "jwt": { "audience": "{{AUDIENCE}}", "issuer": "{{HTTP_ISSUER}}" }
+                          }
+                        }
+                      },
+                      "entities": {}
+                    }
+                    """);
+
+                IConfiguration configuration = new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string> { ["ConfigFileName"] = path })
+                    .Build();
+                ServiceCollection services = new();
+                services.AddLogging();
+                new Startup(configuration, NullLogger<Startup>.Instance).ConfigureServices(services);
+
+                using ServiceProvider serviceProvider = services.BuildServiceProvider();
+                IOptionsMonitor<JwtBearerOptions> options = serviceProvider.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>();
+                if (allowsHttp)
+                {
+                    JwtBearerOptions jwtOptions = options.Get(JwtBearerDefaults.AuthenticationScheme);
+                    Assert.AreEqual(HTTP_ISSUER, jwtOptions.Authority);
+                    Assert.IsFalse(jwtOptions.RequireHttpsMetadata);
+                }
+                else
+                {
+                    InvalidOperationException error = Assert.ThrowsException<InvalidOperationException>(
+                        () => options.Get(JwtBearerDefaults.AuthenticationScheme));
+                    StringAssert.Contains(error.Message, nameof(JwtBearerOptions.RequireHttpsMetadata));
+                }
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(HostMode.Development, false)]
+        [DataRow(HostMode.Production, true)]
+        public void HotReloadConfiguresJwtMetadataPolicyFromSingleSnapshot(HostMode mode, bool requireHttps)
+        {
+            AuthenticationOptions authentication = new(Provider: "Custom", Jwt: new(AUDIENCE, HTTP_ISSUER));
+            RuntimeConfig config = RuntimeConfigAuthHelper.CreateTestConfigWithAuthNProvider(authentication);
+            config.Runtime!.Host!.Mode = mode;
+
+            FileSystemRuntimeConfigLoader loader = new(new MockFileSystem());
+            Mock<RuntimeConfigProvider> provider = new(loader);
+            provider.Setup(p => p.GetConfig()).Returns(config);
+
+            JwtBearerOptions options = new();
+            new ConfigureJwtBearerOptions(provider.Object).Configure(JwtBearerDefaults.AuthenticationScheme, options);
+
+            Assert.AreEqual(HTTP_ISSUER, options.Authority);
+            Assert.AreEqual(AUDIENCE, options.Audience);
+            Assert.AreEqual(requireHttps, options.RequireHttpsMetadata);
+            provider.Verify(p => p.GetConfig(), Times.Once);
+        }
 
         #region Positive Tests
 

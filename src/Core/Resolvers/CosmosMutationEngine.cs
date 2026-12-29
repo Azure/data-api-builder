@@ -494,9 +494,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// Executes the mutation query and returns result as JSON object asynchronously.
         /// </summary>
         /// <param name="context">context of REST mutation request.</param>
-        /// <param name="dataSourceName">Data source the entity belongs to. When empty, the default data source is used.</param>
         /// <returns>JSON object result</returns>
-        public Task<IActionResult?> ExecuteAsync(RestRequestContext context, string dataSourceName = "")
+        public Task<IActionResult?> ExecuteAsync(RestRequestContext context)
         {
             throw new NotImplementedException();
         }

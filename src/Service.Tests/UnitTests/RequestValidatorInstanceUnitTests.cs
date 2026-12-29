@@ -143,8 +143,34 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
         #endregion
 
-        [TestMethod]
-        public void ValidateUpsertRequestContext_MySqlAllowsOmittedNotNullGeneratedColumn()
+        [DataTestMethod]
+        [DataRow(DatabaseType.MSSQL)]
+        [DataRow(DatabaseType.MySQL)]
+        [DataRow(DatabaseType.PostgreSQL)]
+        public void ValidateUpsertRequestContext_OmittedReadOnlyRequiredField_DoesNotThrow(DatabaseType databaseType)
+        {
+            RequestValidator validator = CreateValidator(BuildProviderWithRequiredReadOnlyColumn(databaseType));
+            UpsertRequestContext context = new(ENTITY_NAME, GetTableDbo(), ParsePayload("""{"title":"Book"}"""), EntityActionOperation.Upsert);
+
+            validator.ValidateUpsertRequestContext(context);
+        }
+
+        [DataTestMethod]
+        [DataRow(DatabaseType.MSSQL)]
+        [DataRow(DatabaseType.MySQL)]
+        [DataRow(DatabaseType.PostgreSQL)]
+        public void ValidateUpsertRequestContext_SuppliedReadOnlyFieldInStrictMode_Throws(DatabaseType databaseType)
+        {
+            RequestValidator validator = CreateValidator(BuildProviderWithRequiredReadOnlyColumn(databaseType), requestBodyStrict: true);
+            UpsertRequestContext context = new(ENTITY_NAME, GetTableDbo(), ParsePayload("""{"title":"Book","computed":42}"""), EntityActionOperation.Upsert);
+
+            DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                () => validator.ValidateUpsertRequestContext(context));
+            Assert.AreEqual(HttpStatusCode.BadRequest, ex.StatusCode);
+            StringAssert.Contains(ex.Message, "Field 'computed' cannot be included in the request body.");
+        }
+
+        private static Mock<ISqlMetadataProvider> BuildProviderWithRequiredReadOnlyColumn(DatabaseType databaseType)
         {
             SourceDefinition sourceDefinition = CreateTableSourceDefinition();
             sourceDefinition.Columns.Add("computed", new ColumnDefinition
@@ -154,11 +180,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 IsNullable = false
             });
             Mock<ISqlMetadataProvider> provider = BuildProviderForSourceDefinition(sourceDefinition);
-            provider.Setup(x => x.GetDatabaseType()).Returns(DatabaseType.MySQL);
-            RequestValidator validator = CreateValidator(provider);
-            UpsertRequestContext context = new(ENTITY_NAME, GetTableDbo(), ParsePayload("""{"title":"Book"}"""), EntityActionOperation.Upsert);
-
-            validator.ValidateUpsertRequestContext(context);
+            provider.Setup(x => x.GetDatabaseType()).Returns(databaseType);
+            return provider;
         }
 
         #region ValidateStoredProcedureRequestContext

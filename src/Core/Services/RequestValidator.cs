@@ -448,7 +448,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 }
 
                 bool isReplacementUpdate = upsertRequestCtx.OperationType == EntityActionOperation.Upsert
-                    && !(column.Value.IsReadOnly && sqlMetadataProvider.GetDatabaseType() is DatabaseType.MySQL);
+                    && !column.Value.IsReadOnly;
                 if (isReplacementUpdate
                     && !fieldsInRequestBody.Contains(exposedName)
                     && authorizationResolver is not null

@@ -100,12 +100,6 @@ namespace Cli.Commands
         [Option("graphql.operation", Required = false, HelpText = "GraphQL operation to be supported for stored procedure. Valid operations are: [query, mutation]")]
         public string? GraphQLOperationForStoredProcedure { get; }
 
-        [Option("graphql.subscription.enabled", Required = false, HelpText = "Enable or disable GraphQL subscriptions for the entity.")]
-        public string? GraphQLSubscriptionEnabled { get; }
-
-        [Option("graphql.subscription.events", Required = false, HelpText = "GraphQL subscription events for the entity as a comma separated list. Valid events are: [created, updated, deleted]")]
-        public string? GraphQLSubscriptionEvents { get; }
-
         [Option("fields.include", Required = false, Separator = ',', HelpText = "Fields that are allowed access to permission.")]
         public IEnumerable<string>? FieldsToInclude { get; }
 
@@ -162,5 +156,11 @@ namespace Cli.Commands
 
         [Option("mcp.custom-tool", Required = false, HelpText = "Enable MCP custom tool for this entity. Only valid for stored procedures. Default value is false.")]
         public string? McpCustomTool { get; }
+
+        [Option("graphql.subscription.enabled", Required = false, HelpText = "Enable or disable GraphQL subscriptions for the entity.")]
+        public string? GraphQLSubscriptionEnabled { get; }
+
+        [Option("graphql.subscription.events", Required = false, HelpText = "GraphQL subscription events for the entity as a comma separated list. Valid events are: [created, updated, deleted]")]
+        public string? GraphQLSubscriptionEvents { get; }
     }
 }

@@ -3486,7 +3486,7 @@ namespace Cli
             {
                 foreach (string subscriptionEvent in options.GraphQLSubscriptionEvents.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
                 {
-                    if (!Enum.TryParse(subscriptionEvent, ignoreCase: true, out GraphQLSubscriptionEvent _))
+                    if (!Enum.GetNames<GraphQLSubscriptionEvent>().Contains(subscriptionEvent, StringComparer.OrdinalIgnoreCase))
                     {
                         _logger.LogError(
                             "Invalid GraphQL subscription event '{subscriptionEvent}'. Supported events are Created, Updated, and Deleted.",

@@ -55,6 +55,8 @@ namespace Cli.Commands
             IEnumerable<bool>? fieldsPrimaryKeyCollection,
             string? mcpDmlTools = null,
             string? mcpCustomTool = null,
+            string? graphQLSubscriptionEnabled = null,
+            string? graphQLSubscriptionEvents = null,
             string? config = null)
             : base(entity,
                   sourceType,
@@ -83,7 +85,9 @@ namespace Cli.Commands
                   fieldsPrimaryKeyCollection,
                   mcpDmlTools,
                   mcpCustomTool,
-                  config)
+                  graphQLSubscriptionEnabled,
+                  graphQLSubscriptionEvents,
+                  config: config)
         {
             Source = source;
             Permissions = permissions;

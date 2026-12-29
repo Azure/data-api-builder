@@ -588,6 +588,48 @@ public class EndToEndTests
         return Verify(updatedRuntimeConfig);
     }
 
+    [DataTestMethod]
+    [DataRow("0", false)]
+    [DataRow("1", false)]
+    [DataRow("99", false)]
+    [DataRow("created,2", false)]
+    [DataRow("created,UPDATED,Deleted", true)]
+    [DataRow("", true)]
+    public void TestUpdateSubscriptionEvents(string events, bool valid)
+    {
+        string runtimeConfigJson = AddPropertiesToJson(INITIAL_CONFIG, SINGLE_ENTITY);
+        _fileSystem!.File.WriteAllText(TEST_RUNTIME_CONFIG_FILE, runtimeConfigJson);
+
+        string[] updateArgs = { "update", "MyEntity", "-c", TEST_RUNTIME_CONFIG_FILE, "--graphql.subscription.events", events };
+        int result = Program.Execute(updateArgs, _cliLogger!, _fileSystem!, _runtimeConfigLoader!);
+
+        Assert.AreEqual(valid ? CliReturnCode.SUCCESS : CliReturnCode.GENERAL_ERROR, result);
+        if (valid)
+        {
+            Assert.IsTrue(_runtimeConfigLoader!.TryLoadConfig(TEST_RUNTIME_CONFIG_FILE, out RuntimeConfig? runtimeConfig));
+            GraphQLSubscriptionEvent[] expected = string.IsNullOrEmpty(events)
+                ? Array.Empty<GraphQLSubscriptionEvent>()
+                : new[] { GraphQLSubscriptionEvent.Created, GraphQLSubscriptionEvent.Updated, GraphQLSubscriptionEvent.Deleted };
+            CollectionAssert.AreEqual(expected, runtimeConfig!.Entities["MyEntity"].GraphQL.Subscription!.Events);
+        }
+        else
+        {
+            Assert.AreEqual(runtimeConfigJson, _fileSystem.File.ReadAllText(TEST_RUNTIME_CONFIG_FILE));
+        }
+    }
+
+    [TestMethod]
+    public void TestUpdateSubscriptionEnabled()
+    {
+        string runtimeConfigJson = AddPropertiesToJson(INITIAL_CONFIG, SINGLE_ENTITY);
+        _fileSystem!.File.WriteAllText(TEST_RUNTIME_CONFIG_FILE, runtimeConfigJson);
+
+        string[] updateArgs = { "update", "MyEntity", "-c", TEST_RUNTIME_CONFIG_FILE, "--graphql.subscription.enabled", "false" };
+        Assert.AreEqual(CliReturnCode.SUCCESS, Program.Execute(updateArgs, _cliLogger!, _fileSystem!, _runtimeConfigLoader!));
+        Assert.IsTrue(_runtimeConfigLoader!.TryLoadConfig(TEST_RUNTIME_CONFIG_FILE, out RuntimeConfig? runtimeConfig));
+        Assert.IsFalse(runtimeConfig!.Entities["MyEntity"].GraphQL.Subscription!.Enabled);
+    }
+
     /// <summary>
     /// Validate update command for stored procedures by verifying the config json generated
     /// </summary>

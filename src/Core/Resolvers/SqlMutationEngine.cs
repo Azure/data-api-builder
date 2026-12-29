@@ -162,6 +162,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                 parameters,
                                 sqlMetadataProvider);
 
+                        shouldPublishGraphQLDelete = resultProperties is not null
+                            && resultProperties.TryGetValue(nameof(DbDataReader.RecordsAffected), out object? affected)
+                            && Convert.ToInt32(affected) > 0;
+
                         // If the number of records affected by DELETE were zero,
                         if (resultProperties is not null
                             && resultProperties.TryGetValue(nameof(DbDataReader.RecordsAffected), out object? value)
@@ -184,12 +188,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         }
                         else if (context.Selection.Type.TypeName() == GraphQLUtils.DB_OPERATION_RESULT_TYPE)
                         {
-                            shouldPublishGraphQLDelete = true;
                             result = GetDbOperationResultJsonDocument("success");
-                        }
-                        else
-                        {
-                            shouldPublishGraphQLDelete = true;
                         }
                     }
                     // This code block contains logic for handling multiple create mutation operations.
@@ -274,15 +273,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     transactionScope.Complete();
                 }
 
-                if (mutationOperation is EntityActionOperation.Delete && shouldPublishGraphQLDelete)
+                if (mutationOperation is EntityActionOperation.Delete)
                 {
-                    await PublishGraphQLMutationSubscriptionEventsAsync(
-                        entityName,
-                        mutationOperation,
-                        roleName,
-                        parameters,
-                        result?.Item1?.RootElement ?? default,
-                        sqlMetadataProvider);
+                    if (shouldPublishGraphQLDelete)
+                    {
+                        await PublishGraphQLMutationSubscriptionEventsAsync(
+                            entityName,
+                            mutationOperation,
+                            roleName,
+                            parameters,
+                            result?.Item1?.RootElement ?? default,
+                            sqlMetadataProvider);
+                    }
                 }
                 else if (publishGraphQLResultForSubscriptions && result?.Item1 is not null)
                 {
@@ -394,7 +396,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
         }
 
-        public static JsonElement GetGraphQLDeleteSubscriptionRecord(string entityName, IDictionary<string, object?> parameters, ISqlMetadataProvider sqlMetadataProvider)
+        public static IReadOnlyDictionary<string, object?> GetGraphQLDeleteSubscriptionRecord(string entityName, IDictionary<string, object?> parameters, ISqlMetadataProvider sqlMetadataProvider)
         {
             Dictionary<string, object?> primaryKeyValues = new();
             SourceDefinition sourceDefinition = sqlMetadataProvider.GetSourceDefinition(entityName);
@@ -412,7 +414,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 }
             }
 
-            return JsonSerializer.SerializeToElement(primaryKeyValues);
+            return primaryKeyValues;
         }
 
         public static IEnumerable<JsonElement> GetSubscriptionRecordsFromGraphQLResult(JsonElement result)

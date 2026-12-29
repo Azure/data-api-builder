@@ -6,10 +6,14 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
+using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Services;
 using HotChocolate.Language;
+using HotChocolate.Subscriptions;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 
@@ -18,6 +22,39 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     [TestClass]
     public class GraphQLSubscriptionEventTests
     {
+        [TestMethod]
+        public async Task PublisherDoesNotThrowWhenRecordSerializationFails()
+        {
+            Mock<ITopicEventSender> sender = new();
+            GraphQLSubscriptionEventPublisher publisher = new(
+                sender.Object,
+                Mock.Of<ITopicEventReceiver>(),
+                NullLogger<GraphQLSubscriptionEventPublisher>.Instance);
+            Dictionary<string, object?> record = new();
+            record["self"] = record;
+
+            await publisher.PublishAsync("Actor", GraphQLSubscriptionEvent.Created, "anonymous", record);
+
+            Assert.AreEqual(0, sender.Invocations.Count);
+        }
+
+        [TestMethod]
+        public async Task PublisherDoesNotThrowWhenEnvelopeSerializationFails()
+        {
+            Mock<ITopicEventSender> sender = new();
+            GraphQLSubscriptionEventPublisher publisher = new(
+                sender.Object,
+                Mock.Of<ITopicEventReceiver>(),
+                NullLogger<GraphQLSubscriptionEventPublisher>.Instance);
+            JsonDocument document = JsonDocument.Parse("{}");
+            JsonElement record = document.RootElement;
+            document.Dispose();
+
+            await publisher.PublishAsync("Actor", GraphQLSubscriptionEvent.Created, "anonymous", record);
+
+            Assert.AreEqual(0, sender.Invocations.Count);
+        }
+
         [TestMethod]
         public void CompoundMutationResultPublishesEachRootMutationResult()
         {
@@ -72,10 +109,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 .Setup(provider => provider.TryGetExposedColumnName("Actor", "id", out exposedColumnName))
                 .Returns(true);
 
-            JsonElement record = SqlMutationEngine.GetGraphQLDeleteSubscriptionRecord("Actor", parameters, metadataProvider.Object);
+            IReadOnlyDictionary<string, object?> record = SqlMutationEngine.GetGraphQLDeleteSubscriptionRecord("Actor", parameters, metadataProvider.Object);
 
-            Assert.AreEqual(1, record.GetProperty("Id").GetInt32());
-            Assert.IsFalse(record.TryGetProperty("filter", out _));
+            Assert.AreEqual(1, record["Id"]);
+            Assert.IsFalse(record.ContainsKey("filter"));
         }
     }
 }

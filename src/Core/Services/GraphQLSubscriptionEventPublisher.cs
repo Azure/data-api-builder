@@ -40,23 +40,15 @@ public sealed class GraphQLSubscriptionEventPublisher : IGraphQLSubscriptionEven
     public ValueTask<ISourceStream<JsonElement>> SubscribeAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, CancellationToken cancellationToken) =>
         _receiver.SubscribeAsync<JsonElement>(SubscriptionBuilder.GenerateTopicName(entityName, subscriptionEvent), cancellationToken);
 
-    public Task PublishAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, string actorRole, IReadOnlyDictionary<string, object?> record, CancellationToken cancellationToken = default)
-    {
-        using JsonDocument document = JsonSerializer.SerializeToDocument(record);
-        return PublishAsync(entityName, subscriptionEvent, actorRole, document.RootElement.Clone(), cancellationToken);
-    }
+    public Task PublishAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, string actorRole, IReadOnlyDictionary<string, object?> record, CancellationToken cancellationToken = default) =>
+        PublishAsync(entityName, subscriptionEvent, actorRole, () => JsonSerializer.SerializeToElement(record), cancellationToken);
 
-    public async Task PublishAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, string actorRole, JsonElement record, CancellationToken cancellationToken = default)
+    public Task PublishAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, string actorRole, JsonElement record, CancellationToken cancellationToken = default) =>
+        PublishAsync(entityName, subscriptionEvent, actorRole, () => record, cancellationToken);
+
+    private async Task PublishAsync(string entityName, GraphQLSubscriptionEvent subscriptionEvent, string actorRole, Func<JsonElement> getRecord, CancellationToken cancellationToken)
     {
         Guid eventId = Guid.NewGuid();
-        using JsonDocument payload = JsonSerializer.SerializeToDocument(new
-        {
-            eventId,
-            utcDateTime = DateTimeOffset.UtcNow,
-            actorRole,
-            record
-        });
-
         using Activity? activity = TelemetryTracesHelper.DABActivitySource.StartActivity("graphql.subscription.publish");
         activity?.SetTag("dab.entity", entityName);
         activity?.SetTag("dab.graphql.subscription.event", subscriptionEvent.ToString());
@@ -66,6 +58,14 @@ public sealed class GraphQLSubscriptionEventPublisher : IGraphQLSubscriptionEven
 
         try
         {
+            using JsonDocument payload = JsonSerializer.SerializeToDocument(new
+            {
+                eventId,
+                utcDateTime = DateTimeOffset.UtcNow,
+                actorRole,
+                record = getRecord()
+            });
+
             await _sender.SendAsync(
                 SubscriptionBuilder.GenerateTopicName(entityName, subscriptionEvent),
                 payload.RootElement.Clone(),

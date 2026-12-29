@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using System.Text.Json;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.ObjectModel;
@@ -53,7 +54,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual("value", FindDefault(source, "text"));
             Assert.AreEqual("42", FindDefault(source, "integer"));
             Assert.AreEqual("1.25", FindDefault(source, "decimal"));
-            Assert.AreEqual(double.PositiveInfinity.ToString(), FindDefault(source, "huge"));
+            Assert.AreEqual(double.PositiveInfinity.ToString(CultureInfo.InvariantCulture), FindDefault(source, "huge"));
             Assert.AreEqual("True", FindDefault(source, "truth"));
             Assert.AreEqual("False", FindDefault(source, "falsehood"));
             Assert.AreEqual(string.Empty, FindDefault(source, "nothing"));

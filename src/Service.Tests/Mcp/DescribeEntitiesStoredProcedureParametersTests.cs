@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -51,8 +52,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 });
 
             Assert.AreEqual(2, parameters.GetArrayLength());
-            AssertParameter(parameters, name: "id", expectedRequired: true, expectedDefault: "42", expectedDescription: "Config description");
-            AssertParameter(parameters, name: "tenant", expectedRequired: true, expectedDefault: null, expectedDescription: string.Empty);
+            AssertParameter(parameters, name: "id", expectedRequired: true, expectedDescription: "Config description");
+            AssertParameter(parameters, name: "tenant", expectedRequired: true, expectedDescription: string.Empty);
         }
 
         /// <summary>
@@ -71,7 +72,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 });
 
             Assert.AreEqual(1, parameters.GetArrayLength());
-            AssertParameter(parameters, name: "locale", expectedRequired: false, expectedDefault: expectedDefault, expectedDescription: "Locale override");
+            AssertParameter(parameters, name: "locale", expectedRequired: false, expectedDescription: "Locale override");
         }
 
         // ----------------------------------------------------------------------------------
@@ -151,29 +152,19 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         /// <summary>
-        /// Checks that one parameter in the JSON array has the expected required, default, and description.
+        /// Checks the public parameter metadata without exposing its execution default.
         /// </summary>
-        /// <param name="expectedDefault">Expected default value, or null to assert the JSON value is null.</param>
         private static void AssertParameter(
             JsonElement parameters,
             string name,
             bool expectedRequired,
-            string expectedDefault,
             string expectedDescription)
         {
             JsonElement param = parameters.EnumerateArray().Single(p => p.GetProperty("name").GetString() == name);
 
             Assert.AreEqual(expectedRequired, param.GetProperty("required").GetBoolean(), $"required mismatch for parameter '{name}'.");
 
-            JsonElement defaultElement = param.GetProperty("default");
-            if (expectedDefault is null)
-            {
-                Assert.AreEqual(JsonValueKind.Null, defaultElement.ValueKind, $"default should be JSON null for parameter '{name}'.");
-            }
-            else
-            {
-                Assert.AreEqual(expectedDefault, defaultElement.GetString(), $"default mismatch for parameter '{name}'.");
-            }
+            Assert.IsFalse(param.TryGetProperty("default", out _), "Execution defaults must not appear in discovery.");
 
             Assert.AreEqual(expectedDescription, param.GetProperty("description").GetString(), $"description mismatch for parameter '{name}'.");
         }
@@ -240,17 +231,35 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             RuntimeConfigProvider configProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(config);
             services.AddSingleton(configProvider);
 
+            // Real HttpContext with the X-MS-API-ROLE header and a ClaimsPrincipal carrying the
+            // corresponding role claim. This lets IsValidRoleContext be checked with the exact
+            // production semantic (User.IsInRole(header)) rather than an unconditional test bypass.
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = AuthorizationResolver.ROLE_ANONYMOUS;
+            httpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+                new[] { new Claim(ClaimTypes.Role, AuthorizationResolver.ROLE_ANONYMOUS) },
+                authenticationType: "TestAuth"));
+
             Mock<IAuthorizationResolver> mockAuthResolver = new();
-            mockAuthResolver.Setup(x => x.IsValidRoleContext(It.IsAny<HttpContext>())).Returns(true);
+            mockAuthResolver
+                .Setup(x => x.IsValidRoleContext(It.IsAny<HttpContext>()))
+                .Returns((HttpContext ctx) =>
+                {
+                    string headerValue = ctx.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER].ToString();
+                    return !string.IsNullOrWhiteSpace(headerValue)
+                        && ctx.User is not null
+                        && ctx.User.IsInRole(headerValue);
+                });
+            mockAuthResolver
+                .Setup(x => x.AreRoleAndOperationDefinedForEntity(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<EntityActionOperation>()))
+                .Returns((string entityName, string roleName, EntityActionOperation operation) =>
+                    string.Equals(entityName, TEST_ENTITY_NAME, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(roleName, AuthorizationResolver.ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase)
+                    && operation == EntityActionOperation.Execute);
             services.AddSingleton(mockAuthResolver.Object);
 
-            Mock<HttpContext> mockHttpContext = new();
-            Mock<HttpRequest> mockRequest = new();
-            mockRequest.Setup(x => x.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER]).Returns("anonymous");
-            mockHttpContext.Setup(x => x.Request).Returns(mockRequest.Object);
-
             Mock<IHttpContextAccessor> mockHttpContextAccessor = new();
-            mockHttpContextAccessor.Setup(x => x.HttpContext).Returns(mockHttpContext.Object);
+            mockHttpContextAccessor.Setup(x => x.HttpContext).Returns(httpContext);
             services.AddSingleton(mockHttpContextAccessor.Object);
 
             services.AddLogging();

@@ -15,6 +15,7 @@ using Azure.DataApiBuilder.Core.Resolvers.Factories;
 using Azure.DataApiBuilder.Service.Exceptions;
 using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Microsoft.Data.SqlClient;
+using Microsoft.Data.SqlTypes;
 using Microsoft.Extensions.Logging;
 using static Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLNaming;
 
@@ -31,21 +32,40 @@ namespace Azure.DataApiBuilder.Core.Services
     {
         private RuntimeConfigProvider _runtimeConfigProvider;
 
+        private RuntimeConfig? _childConfig;
+
         public MsSqlMetadataProvider(
             RuntimeConfigProvider runtimeConfigProvider,
             RuntimeConfigValidator runtimeConfigValidator,
             IAbstractQueryManagerFactory queryManagerFactory,
             ILogger<ISqlMetadataProvider> logger,
             string dataSourceName,
-            bool isValidateOnly = false)
+            bool isValidateOnly = false,
+            RuntimeConfig? childConfig = null)
             : base(runtimeConfigProvider, runtimeConfigValidator, queryManagerFactory, logger, dataSourceName, isValidateOnly)
         {
             _runtimeConfigProvider = runtimeConfigProvider;
+            _childConfig = childConfig;
         }
 
         public override string GetDefaultSchemaName()
         {
             return "dbo";
+        }
+
+        /// <inheritdoc/>
+        protected override SqlConnection CreateConnection() => new()
+        {
+            RegisteredApplication = RegisteredApplication.DataApiBuilder
+        };
+
+        /// <inheritdoc/>
+        protected override string BuildStoredProcedureResultDetailsQuery(string schemaName, string storedProcedureName)
+        {
+            // DWSQL executes the name as a batch, so each identifier must be quoted separately.
+            return GetDatabaseType() == DatabaseType.DWSQL
+                ? SqlQueryBuilder.BuildStoredProcedureResultDetailsQuery(GetTableNameWithSchemaPrefix(schemaName, storedProcedureName))
+                : base.BuildStoredProcedureResultDetailsQuery(schemaName, storedProcedureName);
         }
 
         /// <summary>
@@ -59,7 +79,27 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <inheritdoc/>
-        public override async Task PopulateTriggerMetadataForTable(string entityName, string schemaName, string tableName, SourceDefinition sourceDefinition)
+        public override Task PopulateTriggerMetadataForTable(
+            string entityName,
+            string schemaName,
+            string tableName,
+            SourceDefinition sourceDefinition)
+        {
+            return PopulateTriggerMetadataForTable(
+                entityName,
+                schemaName,
+                tableName,
+                sourceDefinition,
+                CancellationToken.None);
+        }
+
+        /// <inheritdoc/>
+        public override async Task PopulateTriggerMetadataForTable(
+            string entityName,
+            string schemaName,
+            string tableName,
+            SourceDefinition sourceDefinition,
+            CancellationToken cancellationToken)
         {
             string enumerateEnabledTriggers = SqlQueryBuilder.BuildFetchEnabledTriggersQuery();
             Dictionary<string, DbConnectionParam> parameters = new()
@@ -72,7 +112,8 @@ namespace Azure.DataApiBuilder.Core.Services
                 sqltext: enumerateEnabledTriggers,
                 parameters: parameters,
                 dataReaderHandler: QueryExecutor.GetJsonArrayAsync,
-                dataSourceName: _dataSourceName);
+                dataSourceName: _dataSourceName,
+                cancellationToken: cancellationToken);
             using JsonDocument sqlResult = JsonDocument.Parse(resultArray!.ToJsonString());
 
             foreach (JsonElement element in sqlResult.RootElement.EnumerateArray())
@@ -120,6 +161,15 @@ namespace Azure.DataApiBuilder.Core.Services
                     columnDefinition.DbType = TypeHelper.GetDbTypeFromSystemType(columnDefinition.SystemType);
 
                     string sqlDbTypeName = (string)columnInfo["DATA_TYPE"];
+
+                    if (columnDefinition.SystemType == typeof(SqlVector<Single>))
+                    {
+                        sqlDbTypeName = "vector";   // Currently the "DATA_TYPE" column returns "varbinary" for vector type columns. This is a known issue https://learn.microsoft.com/en-us/sql/t-sql/data-types/vector-data-type?view=sql-server-ver17&tabs=csharp#known-issues
+                        columnDefinition.IsArrayType = true;
+                        columnDefinition.ElementSystemType = typeof(Single);
+                        columnDefinition.SystemType = columnDefinition.ElementSystemType.MakeArrayType();
+                    }
+
                     if (Enum.TryParse(sqlDbTypeName, ignoreCase: true, out SqlDbType sqlDbType))
                     {
                         // The DbType enum in .NET does not distinguish between VarChar and NVarChar. Both are mapped to DbType.String.
@@ -148,12 +198,16 @@ namespace Azure.DataApiBuilder.Core.Services
             string entityName,
             string schemaName,
             string storedProcedureSourceName,
-            StoredProcedureDefinition storedProcedureDefinition)
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
         {
-            using DbConnection conn = new SqlConnection();
+            using DbConnection conn = CreateConnection();
             conn.ConnectionString = ConnectionString;
-            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(conn, _dataSourceName);
-            await conn.OpenAsync();
+            await QueryExecutor.SetManagedIdentityAccessTokenIfAnyAsync(
+                conn,
+                _dataSourceName,
+                cancellationToken);
+            await conn.OpenAsync(cancellationToken);
 
             string[] procedureRestrictions = new string[NUMBER_OF_RESTRICTIONS];
 
@@ -162,7 +216,10 @@ namespace Azure.DataApiBuilder.Core.Services
             procedureRestrictions[1] = schemaName;
             procedureRestrictions[2] = storedProcedureSourceName;
 
-            DataTable procedureMetadata = await conn.GetSchemaAsync(collectionName: "Procedures", restrictionValues: procedureRestrictions);
+            DataTable procedureMetadata = await conn.GetSchemaAsync(
+                collectionName: "Procedures",
+                restrictionValues: procedureRestrictions,
+                cancellationToken: cancellationToken);
 
             // Stored procedure does not exist in DB schema
             if (procedureMetadata.Rows.Count == 0)
@@ -174,7 +231,10 @@ namespace Azure.DataApiBuilder.Core.Services
             }
 
             // Each row in the procedureParams DataTable corresponds to a single parameter
-            DataTable parameterMetadata = await conn.GetSchemaAsync(collectionName: "ProcedureParameters", restrictionValues: procedureRestrictions);
+            DataTable parameterMetadata = await conn.GetSchemaAsync(
+                collectionName: "ProcedureParameters",
+                restrictionValues: procedureRestrictions,
+                cancellationToken: cancellationToken);
 
             // For each row/parameter, add an entry to StoredProcedureDefinition.Parameters dictionary
             foreach (DataRow row in parameterMetadata.Rows)
@@ -299,7 +359,18 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <inheritdoc/>
-        protected override async Task GenerateAutoentitiesIntoEntities(IReadOnlyDictionary<string, Autoentity>? autoentities)
+        protected override Task GenerateAutoentitiesIntoEntities(
+            IReadOnlyDictionary<string, Autoentity>? autoentities)
+        {
+            return GenerateAutoentitiesIntoEntities(
+                autoentities,
+                CancellationToken.None);
+        }
+
+        /// <inheritdoc/>
+        protected override async Task GenerateAutoentitiesIntoEntities(
+            IReadOnlyDictionary<string, Autoentity>? autoentities,
+            CancellationToken cancellationToken)
         {
             if (autoentities is null)
             {
@@ -311,8 +382,12 @@ namespace Azure.DataApiBuilder.Core.Services
             Dictionary<string, string> entityNameToRawEntity = new();
             foreach ((string autoentityName, Autoentity autoentity) in autoentities)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int addedEntities = 0;
-                JsonArray? resultArray = await QueryAutoentitiesAsync(autoentityName, autoentity);
+                JsonArray? resultArray = await QueryAutoentitiesAsync(
+                    autoentityName,
+                    autoentity,
+                    cancellationToken);
                 if (resultArray is null)
                 {
                     continue;
@@ -408,6 +483,10 @@ namespace Azure.DataApiBuilder.Core.Services
 
                 // Track resolution count for validation.
                 runtimeConfig.AutoentityResolutionCounts[autoentityName] = addedEntities;
+                if (_childConfig is not null)
+                {
+                    _childConfig.AutoentityResolutionCounts[autoentityName] = addedEntities;
+                }
             }
 
             LogRestPathsForEntities(runtimeConfig, entities);
@@ -420,7 +499,23 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <param name="autoentityName">The name of the autoentity definition.</param>
         /// <param name="autoentity">The autoentity definition containing patterns for inclusion, exclusion, and name.</param>
         /// <returns>A JsonArray containing the queried autoentities, or an empty array if none are found.</returns>
-        public async Task<JsonArray?> QueryAutoentitiesAsync(string autoentityName, Autoentity autoentity)
+        public Task<JsonArray?> QueryAutoentitiesAsync(
+            string autoentityName,
+            Autoentity autoentity)
+        {
+            return QueryAutoentitiesAsync(
+                autoentityName,
+                autoentity,
+                CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Queries the database for autoentities with cooperative cancellation.
+        /// </summary>
+        public async Task<JsonArray?> QueryAutoentitiesAsync(
+            string autoentityName,
+            Autoentity autoentity,
+            CancellationToken cancellationToken)
         {
             string include = string.Join(",", autoentity.Patterns.Include);
             string exclude = string.Join(",", autoentity.Patterns.Exclude);
@@ -442,7 +537,8 @@ namespace Azure.DataApiBuilder.Core.Services
                 sqltext: getAutoentitiesQuery,
                 parameters: parameters,
                 dataReaderHandler: QueryExecutor.GetJsonArrayAsync,
-                dataSourceName: _dataSourceName);
+                dataSourceName: _dataSourceName,
+                cancellationToken: cancellationToken);
 
             return resultArray;
         }

@@ -79,6 +79,28 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsInstanceOfType<FormatException>(malformed.InnerException);
         }
 
+        [DataTestMethod]
+        [DataRow("1", true)]
+        [DataRow("0", false)]
+        public void SqlExecuteStructure_OmittedBooleanParameter_UsesConfiguredDefault(string configuredDefault, bool expected)
+        {
+            const string entityName = "Book";
+            const string parameterName = "published";
+            (_, Mock<ISqlMetadataProvider> metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: false);
+            DatabaseStoredProcedure procedure = (DatabaseStoredProcedure)metadata.Object.EntityToDatabaseObject[entityName];
+            metadata.Setup(x => x.GetStoredProcedureDefinition(entityName)).Returns(procedure.StoredProcedureDefinition);
+            procedure.StoredProcedureDefinition.Parameters[parameterName] = new ParameterDefinition
+            {
+                SystemType = typeof(bool),
+                HasConfigDefault = true,
+                ConfigDefaultValue = configuredDefault
+            };
+
+            SqlExecuteStructure structure = new(entityName, metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, new Dictionary<string, object?>());
+
+            Assert.AreEqual(expected, structure.Parameters[(string)structure.ProcedureParameters[parameterName]].Value);
+        }
+
         [TestMethod]
         public void GetSubArgumentNamesFromGQLMutArguments_ReturnsObjectFieldNames()
         {

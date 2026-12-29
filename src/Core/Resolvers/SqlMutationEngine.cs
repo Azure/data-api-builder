@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-using System.Data;
 using System.Data.Common;
 using System.Net;
 using System.Text.Json;
@@ -46,10 +45,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         private const string TRANSACTION_EXCEPTION_ERROR_MSG = "An unexpected error occurred during the transaction execution";
         public const string SINGLE_INPUT_ARGUEMENT_NAME = "item";
         public const string MULTIPLE_INPUT_ARGUEMENT_NAME = "items";
-
-        private static DataApiBuilderException _dabExceptionWithTransactionErrorMessage = new(message: TRANSACTION_EXCEPTION_ERROR_MSG,
-                                                                                            statusCode: HttpStatusCode.InternalServerError,
-                                                                                            subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
 
         /// <summary>
         /// Constructor
@@ -191,6 +186,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                     context,
                                     parameters,
                                     sqlMetadataProvider,
+                                    _runtimeConfigProvider.GetConfig(),
                                     !isPointMutation);
 
                         // For point create multiple mutation operation, a single item is created in the
@@ -257,9 +253,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // derive from TransactionException. Hence, TransactionException acts as a catch-all.
             // When an exception related to Transactions is encountered, the mutation is deemed unsuccessful and
             // a DataApiBuilderException is thrown
-            catch (TransactionException)
+            catch (TransactionException transactionException)
             {
-                throw _dabExceptionWithTransactionErrorMessage;
+                throw CreateTransactionFailedException(transactionException);
             }
 
             if (!isReadPermissionConfigured)
@@ -379,9 +375,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // derive from TransactionException. Hence, TransactionException acts as a catch-all.
             // When an exception related to Transactions is encountered, the mutation is deemed unsuccessful and
             // a DataApiBuilderException is thrown
-            catch (TransactionException)
+            catch (TransactionException transactionException)
             {
-                throw _dabExceptionWithTransactionErrorMessage;
+                throw CreateTransactionFailedException(transactionException);
             }
 
             // A note on returning stored procedure results:
@@ -397,9 +393,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 case EntityActionOperation.Insert:
 
                     HttpContext httpContext = GetHttpContext();
+                    // Use scheme/host from X-Forwarded-* headers if present, else fallback to request values
+                    string scheme = SqlPaginationUtil.ResolveRequestScheme(httpContext.Request);
+                    string host = SqlPaginationUtil.ResolveRequestHost(httpContext.Request);
                     string locationHeaderURL = UriHelper.BuildAbsolute(
-                            scheme: httpContext.Request.Scheme,
-                            host: httpContext.Request.Host,
+                            scheme: scheme,
+                            host: new HostString(host),
                             pathBase: GetBaseRouteFromConfig(_runtimeConfigProvider.GetConfig()),
                             path: httpContext.Request.Path);
 
@@ -464,8 +463,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <returns>IActionResult</returns>
         public async Task<IActionResult?> ExecuteAsync(RestRequestContext context)
         {
-            // for REST API scenarios, use the default datasource
-            string dataSourceName = _runtimeConfigProvider.GetConfig().DefaultDataSourceName;
+            string dataSourceName = _runtimeConfigProvider.GetConfig().GetDataSourceNameFromEntityName(context.EntityName);
 
             Dictionary<string, object?> parameters = PrepareParameters(context);
             ISqlMetadataProvider sqlMetadataProvider = _sqlMetadataProviderFactory.GetMetadataProvider(dataSourceName);
@@ -491,9 +489,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // derive from TransactionException. Hence, TransactionException acts as a catch-all.
                 // When an exception related to Transactions is encountered, the mutation is deemed unsuccessful and
                 // a DataApiBuilderException is thrown
-                catch (TransactionException)
+                catch (TransactionException transactionException)
                 {
-                    throw _dabExceptionWithTransactionErrorMessage;
+                    throw CreateTransactionFailedException(transactionException);
                 }
 
                 // Records affected tells us that item was successfully deleted.
@@ -539,7 +537,58 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                 try
                 {
-                    if (context.OperationType is EntityActionOperation.Upsert || context.OperationType is EntityActionOperation.UpsertIncremental)
+                    // When the URL path has no primary key route but the request body contains
+                    // ALL PK columns, promote those values into PrimaryKeyValuePairs so the upsert
+                    // path can build a proper UPDATE ... WHERE pk = value (with INSERT fallback)
+                    // instead of blindly inserting and failing on a PK violation.
+                    // Every PK column must be present — including auto-generated ones — because
+                    // a partial composite key cannot uniquely identify a row for UPDATE.
+                    if ((context.OperationType is EntityActionOperation.Upsert || context.OperationType is EntityActionOperation.UpsertIncremental)
+                        && context.PrimaryKeyValuePairs.Count == 0)
+                    {
+                        SourceDefinition sourceDefinition = sqlMetadataProvider.GetSourceDefinition(context.EntityName);
+                        bool allPKsInBody = true;
+                        List<string> pkExposedNames = new();
+
+                        foreach (string pk in sourceDefinition.PrimaryKey)
+                        {
+                            if (!sqlMetadataProvider.TryGetExposedColumnName(context.EntityName, pk, out string? exposedName))
+                            {
+                                allPKsInBody = false;
+                                break;
+                            }
+
+                            if (!context.FieldValuePairsInBody.ContainsKey(exposedName))
+                            {
+                                allPKsInBody = false;
+                                break;
+                            }
+
+                            pkExposedNames.Add(exposedName);
+                        }
+
+                        if (allPKsInBody)
+                        {
+                            // Populate PrimaryKeyValuePairs from the body so the upsert path
+                            // generates an UPDATE with the correct WHERE clause.
+                            foreach (string exposedName in pkExposedNames)
+                            {
+                                if (context.FieldValuePairsInBody.TryGetValue(exposedName, out object? value))
+                                {
+                                    context.PrimaryKeyValuePairs[exposedName] = value!;
+                                }
+                            }
+                        }
+                    }
+
+                    // When an upsert still has no primary key values after checking the body,
+                    // it degenerates to a pure INSERT. Fall through to the shared insert/update
+                    // handling so the mutation engine generates a correct INSERT statement instead
+                    // of an UPDATE with an empty WHERE clause (WHERE 1 = 1) that would match every row.
+                    bool isKeylessUpsert = (context.OperationType is EntityActionOperation.Upsert || context.OperationType is EntityActionOperation.UpsertIncremental)
+                        && context.PrimaryKeyValuePairs.Count == 0;
+
+                    if (!isKeylessUpsert && (context.OperationType is EntityActionOperation.Upsert || context.OperationType is EntityActionOperation.UpsertIncremental))
                     {
                         DbResultSet? upsertOperationResult;
                         DbResultSetRow upsertOperationResultSetRow;
@@ -595,9 +644,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         // derive from TransactionException. Hence, TransactionException acts as a catch-all.
                         // When an exception related to Transactions is encountered, the mutation is deemed unsuccessful and
                         // a DataApiBuilderException is thrown
-                        catch (TransactionException)
+                        catch (TransactionException transactionException)
                         {
-                            throw _dabExceptionWithTransactionErrorMessage;
+                            throw CreateTransactionFailedException(transactionException);
                         }
 
                         Dictionary<string, object?> resultRow = upsertOperationResultSetRow.Columns;
@@ -642,7 +691,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     }
                     else
                     {
-                        // This code block gets executed when the operation type is one among Insert, Update or UpdateIncremental.
+                        // This code block handles Insert, Update, UpdateIncremental,
+                        // and keyless upsert (which degenerates to Insert).
+                        EntityActionOperation effectiveOperationType = isKeylessUpsert
+                            ? EntityActionOperation.Insert
+                            : context.OperationType;
+
                         DbResultSetRow? mutationResultRow = null;
 
                         try
@@ -653,56 +707,41 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                 mutationResultRow =
                                         await PerformMutationOperation(
                                             entityName: context.EntityName,
-                                            operationType: context.OperationType,
+                                            operationType: effectiveOperationType,
                                             parameters: parameters,
                                             sqlMetadataProvider: sqlMetadataProvider);
 
-                                if (mutationResultRow is null || mutationResultRow.Columns.Count == 0)
+                                if (mutationResultRow is null)
                                 {
-                                    if (context.OperationType is EntityActionOperation.Insert)
+                                    HttpStatusCode statusCode = effectiveOperationType is EntityActionOperation.Insert
+                                        ? HttpStatusCode.InternalServerError
+                                        : HttpStatusCode.NotFound;
+
+                                    // Ideally this case should not happen, however may occur due to unexpected reasons,
+                                    // like the DbDataReader being null. We throw an exception
+                                    // which will be returned as an UnexpectedError.
+                                    throw new DataApiBuilderException(
+                                        message: "An unexpected error occurred while trying to execute the query.",
+                                        statusCode: statusCode,
+                                        subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
+                                }
+
+                                if (mutationResultRow.Columns.Count == 0)
+                                {
+                                    if (effectiveOperationType is EntityActionOperation.Insert)
                                     {
-                                        if (mutationResultRow is null)
-                                        {
-                                            // Ideally this case should not happen, however may occur due to unexpected reasons,
-                                            // like the DbDataReader being null. We throw an exception
-                                            // which will be returned as an UnexpectedError.
-                                            throw new DataApiBuilderException(
-                                                message: "An unexpected error occurred while trying to execute the query.",
-                                                statusCode: HttpStatusCode.InternalServerError,
-                                                subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
-                                        }
-
-                                        if (mutationResultRow.Columns.Count == 0)
-                                        {
-                                            throw new DataApiBuilderException(
-                                                message: "Could not insert row with given values.",
-                                                statusCode: HttpStatusCode.Forbidden,
-                                                subStatusCode: DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure
-                                                );
-                                        }
+                                        throw new DataApiBuilderException(
+                                            message: "Could not insert row with given values.",
+                                            statusCode: HttpStatusCode.Forbidden,
+                                            subStatusCode: DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure
+                                            );
                                     }
-                                    else
-                                    {
-                                        if (mutationResultRow is null)
-                                        {
-                                            // Ideally this case should not happen, however may occur due to unexpected reasons,
-                                            // like the DbDataReader being null. We throw an exception
-                                            // which will be returned as an UnexpectedError
-                                            throw new DataApiBuilderException(message: "An unexpected error occurred while trying to execute the query.",
-                                                                                statusCode: HttpStatusCode.NotFound,
-                                                                                subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
-                                        }
 
-                                        if (mutationResultRow.Columns.Count == 0)
-                                        {
-                                            // This code block is reached when Update or UpdateIncremental operation does not successfully find the record to
-                                            // update. An exception is thrown which will be returned as a 404 NotFound response.
-                                            throw new DataApiBuilderException(message: "No Update could be performed, record not found",
-                                                                                statusCode: HttpStatusCode.NotFound,
-                                                                                subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
-                                        }
-
-                                    }
+                                    // This code block is reached when Update or UpdateIncremental operation does not successfully find the record to
+                                    // update. An exception is thrown which will be returned as a 404 NotFound response.
+                                    throw new DataApiBuilderException(message: "No Update could be performed, record not found",
+                                                                        statusCode: HttpStatusCode.NotFound,
+                                                                        subStatusCode: DataApiBuilderException.SubStatusCodes.EntityNotFound);
                                 }
 
                                 // The role with which the REST request is executed can have database policies defined for the read action.
@@ -723,9 +762,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         // derive from TransactionException. Hence, TransactionException acts as a catch-all.
                         // When an exception related to Transactions is encountered, the mutation is deemed unsuccessful and
                         // a DataApiBuilderException is thrown
-                        catch (TransactionException)
+                        catch (TransactionException transactionException)
                         {
-                            throw _dabExceptionWithTransactionErrorMessage;
+                            throw CreateTransactionFailedException(transactionException);
                         }
 
                         // When read permission is configured without a database policy, a subsequent select query will not be executed.
@@ -746,17 +785,32 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         string primaryKeyRouteForLocationHeader = isReadPermissionConfiguredForRole ? SqlResponseHelpers.ConstructPrimaryKeyRoute(context, mutationResultRow!.Columns, sqlMetadataProvider)
                                                                                                     : string.Empty;
 
-                        if (context.OperationType is EntityActionOperation.Insert)
+                        if (effectiveOperationType is EntityActionOperation.Insert)
                         {
                             // Location Header is made up of the Base URL of the request and the primary key of the item created.
-                            // For POST requests, the primary key info would not be available in the URL and needs to be appended. So, the primary key of the newly created item
-                            // which is stored in the primaryKeyRoute is used to construct the Location Header.
-                            return SqlResponseHelpers.ConstructCreatedResultResponse(mutationResultRow!.Columns, selectOperationResponse, primaryKeyRouteForLocationHeader, isReadPermissionConfiguredForRole, isDatabasePolicyDefinedForReadAction, context.OperationType, GetBaseRouteFromConfig(_runtimeConfigProvider.GetConfig()), GetHttpContext());
+                            // For POST requests and keyless PUT/PATCH requests, the primary key info would not be available
+                            // in the URL and needs to be appended. So, the primary key of the newly created item which is
+                            // stored in the primaryKeyRoute is used to construct the Location Header.
+                            // effectiveOperationType (Insert) is passed so that ConstructCreatedResultResponse populates
+                            // the Location header for both true POST inserts and keyless upserts that result in an insert.
+                            return SqlResponseHelpers.ConstructCreatedResultResponse(
+                                mutationResultRow!.Columns,
+                                selectOperationResponse,
+                                primaryKeyRouteForLocationHeader,
+                                isReadPermissionConfiguredForRole,
+                                isDatabasePolicyDefinedForReadAction,
+                                effectiveOperationType,
+                                GetBaseRouteFromConfig(_runtimeConfigProvider.GetConfig()),
+                                GetHttpContext());
                         }
 
-                        if (context.OperationType is EntityActionOperation.Update || context.OperationType is EntityActionOperation.UpdateIncremental)
+                        if (effectiveOperationType is EntityActionOperation.Update || effectiveOperationType is EntityActionOperation.UpdateIncremental)
                         {
-                            return SqlResponseHelpers.ConstructOkMutationResponse(mutationResultRow!.Columns, selectOperationResponse, isReadPermissionConfiguredForRole, isDatabasePolicyDefinedForReadAction);
+                            return SqlResponseHelpers.ConstructOkMutationResponse(
+                                mutationResultRow!.Columns,
+                                selectOperationResponse,
+                                isReadPermissionConfiguredForRole,
+                                isDatabasePolicyDefinedForReadAction);
                         }
                     }
 
@@ -1008,6 +1062,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 IMiddlewareContext context,
                 IDictionary<string, object?> mutationInputParamsFromGQLContext,
                 ISqlMetadataProvider sqlMetadataProvider,
+                RuntimeConfig runtimeConfig,
                 bool isMultipleInputType = false)
         {
             // rootFieldName can be either "item" or "items" depending on whether the operation
@@ -1015,7 +1070,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string rootFieldName = isMultipleInputType ? MULTIPLE_INPUT_ARGUEMENT_NAME : SINGLE_INPUT_ARGUEMENT_NAME;
 
             // Parse the hotchocolate input parameters into .net object types
-            object? parsedInputParams = GQLMultipleCreateArgumentToDictParams(context, rootFieldName, mutationInputParamsFromGQLContext);
+            object? parsedInputParams = GQLMultipleCreateArgumentToDictParams(context, rootFieldName, mutationInputParamsFromGQLContext, sqlMetadataProvider, entityName, runtimeConfig);
 
             if (parsedInputParams is null)
             {
@@ -1320,16 +1375,33 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     PopulateReferencingFields(sqlMetadataProvider, multipleCreateStructure, fkDefinition, multipleCreateStructure.CurrentEntityCreatedValues, isLinkingTable: true);
 
                     string linkingEntityName = GraphQLUtils.GenerateLinkingEntityName(multipleCreateStructure.ParentEntityName, entityName);
-                    SourceDefinition linkingTableSourceDefinition = sqlMetadataProvider.GetSourceDefinition(linkingEntityName);
+                    List<string> exposingEntityNames = GetEntitiesExposingLinkingTable(sqlMetadataProvider, linkingEntityName);
+                    if (exposingEntityNames.Count == 0)
+                    {
+                        SourceDefinition linkingTableSourceDefinition = sqlMetadataProvider.GetSourceDefinition(linkingEntityName);
 
-                    _ = BuildAndExecuteInsertDbQueries(
-                            sqlMetadataProvider: sqlMetadataProvider,
-                            entityName: linkingEntityName,
-                            parentEntityName: entityName,
-                            parameters: multipleCreateStructure.LinkingTableParams!,
-                            sourceDefinition: linkingTableSourceDefinition,
-                            isLinkingEntity: true,
-                            nestingLevel: nestingLevel);
+                        _ = BuildAndExecuteInsertDbQueries(
+                                sqlMetadataProvider: sqlMetadataProvider,
+                                entityName: linkingEntityName,
+                                parentEntityName: entityName,
+                                parameters: multipleCreateStructure.LinkingTableParams!,
+                                sourceDefinition: linkingTableSourceDefinition,
+                                isLinkingEntity: true,
+                                nestingLevel: nestingLevel);
+                    }
+                    else
+                    {
+                        Dictionary<string, object?> linkingTableColumnValues = multipleCreateStructure.LinkingTableParams.ToDictionary(
+                            param => sqlMetadataProvider.TryGetBackingColumn(linkingEntityName, param.Key, out string? backingColumn) ? backingColumn : param.Key,
+                            param => param.Value);
+
+                        InsertLinkingTableRowAsExposingEntity(
+                            sqlMetadataProvider,
+                            GetEntitiesAllowingCreate(sqlMetadataProvider, exposingEntityNames, AuthorizationResolver.GetRoleOfGraphQLRequest(context), linkingTableColumnValues.Keys),
+                            linkingTableColumnValues,
+                            relatedEntityName: entityName,
+                            nestingLevel);
+                    }
                 }
 
                 // Process referencing relationships
@@ -1685,14 +1757,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         internal static object? GQLMultipleCreateArgumentToDictParams(
                 IMiddlewareContext context,
                 string rootFieldName,
-                IDictionary<string, object?> mutationParameters)
+                IDictionary<string, object?> mutationParameters,
+                ISqlMetadataProvider metadataProvider,
+                string entityName,
+                RuntimeConfig runtimeConfig)
         {
             if (mutationParameters.TryGetValue(rootFieldName, out object? inputParameters))
             {
                 ObjectField fieldSchema = context.Selection.Field;
                 IInputValueDefinition itemsArgumentSchema = fieldSchema.Arguments[rootFieldName];
                 InputObjectType inputObjectType = ExecutionHelper.InputObjectTypeFromIInputField(itemsArgumentSchema);
-                return GQLMultipleCreateArgumentToDictParamsHelper(context, inputObjectType, inputParameters);
+                return GQLMultipleCreateArgumentToDictParamsHelper(context, inputObjectType, inputParameters, metadataProvider, entityName, runtimeConfig);
             }
             else
             {
@@ -1740,7 +1815,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         internal static object? GQLMultipleCreateArgumentToDictParamsHelper(
             IMiddlewareContext context,
             InputObjectType inputObjectType,
-            object? inputParameters)
+            object? inputParameters,
+            ISqlMetadataProvider metadataProvider,
+            string entityName,
+            RuntimeConfig runtimeConfig)
         {
             // This condition is met for input types that accept an array of values
             // where the mutation input field is 'items' such as
@@ -1762,7 +1840,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     object? parsedInputFieldItem = GQLMultipleCreateArgumentToDictParamsHelper(
                                             context: context,
                                             inputObjectType: inputObjectType,
-                                            inputParameters: inputField.Value);
+                                            inputParameters: inputField.Value,
+                                            metadataProvider: metadataProvider,
+                                            entityName: entityName,
+                                            runtimeConfig: runtimeConfig);
                     if (parsedInputFieldItem is not null)
                     {
                         parsedInputFieldItems.Add((IDictionary<string, object?>)parsedInputFieldItem);
@@ -1789,33 +1870,49 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 foreach (ObjectFieldNode inputFieldNode in inputFieldNodes)
                 {
                     string fieldName = inputFieldNode.Name.Value;
+                    string targetEntityName = entityName;
+                    Dictionary<string, EntityRelationship>? entityRelationships = runtimeConfig.Entities![entityName].Relationships;
+                    if (entityRelationships is not null && entityRelationships.ContainsKey(fieldName))
+                    {
+                        targetEntityName = entityRelationships[fieldName].TargetEntity;
+                    }
+
+                    SyntaxKind fieldKind = metadataProvider.TryGetArrayElementSyntaxKind(targetEntityName, fieldName, out SyntaxKind arrayFieldKind)
+                        ? arrayFieldKind : inputFieldNode.Value.Kind;
+
                     // For the mutation pointMultipleCreateExample (outlined in the method summary),
                     // the following condition will evaluate to true for fields 'authors' and 'reviews'.
                     // Fields 'authors'/'reviews' can again consist of combination of scalar and relationship fields.
                     // So, the input object type for 'authors'/'reviews' is fetched and the same function is
                     // invoked with the fetched input object type again to parse the input fields of 'authors'/'reviews'.
-                    if (inputFieldNode.Value.Kind == SyntaxKind.ListValue)
+                    if (fieldKind == SyntaxKind.ListValue)
                     {
                         parsedInputFields.Add(
                             fieldName,
                             GQLMultipleCreateArgumentToDictParamsHelper(
                                 context,
                                 GetInputObjectTypeForAField(fieldName, inputObjectType.Fields),
-                                inputFieldNode.Value.Value));
+                                inputFieldNode.Value.Value,
+                                metadataProvider,
+                                targetEntityName,
+                                runtimeConfig));
                     }
                     // For the mutation pointMultipleCreateExample (outlined in the method summary),
                     // the following condition will evaluate to true for fields 'publishers'.
                     // Field 'publishers' can again consist of combination of scalar and relationship fields.
                     // So, the input object type for 'publishers' is fetched and the same function is
                     // invoked with the fetched input object type again to parse the input fields of 'publishers'.
-                    else if (inputFieldNode.Value.Kind == SyntaxKind.ObjectValue)
+                    else if (fieldKind == SyntaxKind.ObjectValue)
                     {
                         parsedInputFields.Add(
                             fieldName,
                             GQLMultipleCreateArgumentToDictParamsHelper(
                                 context,
                                 GetInputObjectTypeForAField(fieldName, inputObjectType.Fields),
-                                inputFieldNode.Value.Value));
+                                inputFieldNode.Value.Value,
+                                metadataProvider,
+                                targetEntityName,
+                                runtimeConfig));
                     }
                     // The flow enters this block for all scalar input fields.
                     else
@@ -2131,10 +2228,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             {
                 // Dictionary to store all the entities and their corresponding exposed column names referenced in the mutation.
                 Dictionary<string, HashSet<string>> entityToExposedColumns = new();
+
+                // Linking table rows created by the mutation, each with the linking table columns supplied for it.
+                List<(string LinkingEntityName, HashSet<string> Columns)> linkingTableRows = new();
                 if (parametersDictionary.TryGetValue(inputArgumentName, out object? parameters))
                 {
                     // Get all the entity names and field names referenced in the mutation.
-                    PopulateMutationEntityAndFieldsToAuthorize(entityToExposedColumns, schemaForArgument, topLevelEntityName, context, parameters!);
+                    PopulateMutationEntityAndFieldsToAuthorize(entityToExposedColumns, linkingTableRows, schemaForArgument, topLevelEntityName, linkingEntityName: null, context, parameters!);
                 }
                 else
                 {
@@ -2157,6 +2257,23 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         );
                     }
                 }
+
+                // Linking table rows are authorized again with their foreign key columns when they are inserted.
+                ISqlMetadataProvider metadataProvider = _sqlMetadataProviderFactory.GetMetadataProvider(
+                    GraphQLUtils.GetDataSourceNameFromGraphQLContext(context, _runtimeConfigProvider.GetConfig()));
+                foreach ((string linkingEntityName, HashSet<string> linkingTableColumns) in linkingTableRows)
+                {
+                    List<string> exposingEntityNames = GetEntitiesExposingLinkingTable(metadataProvider, linkingEntityName);
+                    if (exposingEntityNames.Count > 0
+                        && GetEntitiesAllowingCreate(metadataProvider, exposingEntityNames, clientRole, linkingTableColumns).Count == 0)
+                    {
+                        throw new DataApiBuilderException(
+                            message: $"Unauthorized due to one or more fields in this mutation.",
+                            statusCode: HttpStatusCode.Forbidden,
+                            subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed
+                        );
+                    }
+                }
             }
             else
             {
@@ -2171,8 +2288,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// Helper method to collect names of all the fields referenced from every entity in a GraphQL mutation.
         /// </summary>
         /// <param name="entityToExposedColumns">Dictionary to store all the entities and their corresponding exposed column names referenced in the mutation.</param>
+        /// <param name="linkingTableRows">Linking table rows created by the mutation, each with the linking table columns supplied for it.</param>
         /// <param name="schema">Schema for the input field.</param>
         /// <param name="entityName">Name of the entity.</param>
+        /// <param name="linkingEntityName">Linking entity of the many-to-many relationship through which the entity is created, if any.</param>
         /// <param name="context">Middleware context.</param>
         /// <param name="parameters">Value for the input field.</param>
         /// <example>
@@ -2191,7 +2310,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         ///     }
         /// }
         /// </code>
-        /// 
+        ///
         /// Example 2 - Multiple items creation:
         /// <code>
         /// mutation {
@@ -2219,8 +2338,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </example>
         private void PopulateMutationEntityAndFieldsToAuthorize(
             Dictionary<string, HashSet<string>> entityToExposedColumns,
+            List<(string LinkingEntityName, HashSet<string> Columns)> linkingTableRows,
             IInputValueDefinition schema,
             string entityName,
+            string? linkingEntityName,
             IMiddlewareContext context,
             object parameters)
         {
@@ -2230,8 +2351,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // all the fields present for item namely- title, reviews, publishers, authors are interpreted as ObjectFieldNode.
                 ProcessObjectFieldNodesForAuthZ(
                     entityToExposedColumns: entityToExposedColumns,
+                    linkingTableRows: linkingTableRows,
                     schemaObject: ExecutionHelper.InputObjectTypeFromIInputField(schema),
                     entityName: entityName,
+                    linkingEntityName: linkingEntityName,
                     context: context,
                     fieldNodes: listOfObjectFieldNode);
             }
@@ -2240,8 +2363,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // For the example createbooks mutation written above, the list value for `items` is interpreted as a List<IValueNode>.
                 listOfIValueNode.ForEach(iValueNode => PopulateMutationEntityAndFieldsToAuthorize(
                     entityToExposedColumns: entityToExposedColumns,
+                    linkingTableRows: linkingTableRows,
                     schema: schema,
                     entityName: entityName,
+                    linkingEntityName: linkingEntityName,
                     context: context,
                     parameters: iValueNode));
             }
@@ -2251,8 +2376,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // Similarly the individual node (elements in the list) for the reviews, authors ListValueNode(s) are also interpreted as ObjectValueNode(s).
                 ProcessObjectFieldNodesForAuthZ(
                     entityToExposedColumns: entityToExposedColumns,
+                    linkingTableRows: linkingTableRows,
                     schemaObject: ExecutionHelper.InputObjectTypeFromIInputField(schema),
                     entityName: entityName,
+                    linkingEntityName: linkingEntityName,
                     context: context,
                     fieldNodes: objectValueNode.Fields);
             }
@@ -2263,8 +2390,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // All the nodes in the ListValueNode are parsed one by one.
                 listValueNode.GetNodes().ToList().ForEach(objectValueNodeInListValueNode => PopulateMutationEntityAndFieldsToAuthorize(
                     entityToExposedColumns: entityToExposedColumns,
+                    linkingTableRows: linkingTableRows,
                     schema: schema,
                     entityName: entityName,
+                    linkingEntityName: linkingEntityName,
                     context: context,
                     parameters: objectValueNodeInListValueNode));
             }
@@ -2275,14 +2404,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// containing all entities and their corresponding fields.
         /// </summary>
         /// <param name="entityToExposedColumns">Dictionary to store all the entities and their corresponding exposed column names referenced in the mutation.</param>
+        /// <param name="linkingTableRows">Linking table rows created by the mutation, each with the linking table columns supplied for it.</param>
         /// <param name="schemaObject">Input object type for the field.</param>
         /// <param name="entityName">Name of the entity.</param>
+        /// <param name="linkingEntityName">Linking entity of the many-to-many relationship through which the entity is created, if any.</param>
         /// <param name="context">Middleware context.</param>
         /// <param name="fieldNodes">List of ObjectFieldNodes for the the input field.</param>
         private void ProcessObjectFieldNodesForAuthZ(
             Dictionary<string, HashSet<string>> entityToExposedColumns,
+            List<(string LinkingEntityName, HashSet<string> Columns)> linkingTableRows,
             InputObjectType schemaObject,
             string entityName,
+            string? linkingEntityName,
             IMiddlewareContext context,
             IReadOnlyList<ObjectFieldNode> fieldNodes)
         {
@@ -2290,10 +2423,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             entityToExposedColumns.TryAdd(entityName, new HashSet<string>());
             string dataSourceName = GraphQLUtils.GetDataSourceNameFromGraphQLContext(context, runtimeConfig);
             ISqlMetadataProvider metadataProvider = _sqlMetadataProviderFactory.GetMetadataProvider(dataSourceName);
+            HashSet<string> linkingTableColumns = new();
             foreach (ObjectFieldNode field in fieldNodes)
             {
                 Tuple<IValueNode?, SyntaxKind> fieldDetails = GraphQLUtils.GetFieldDetails(field.Value, context.Variables);
-                SyntaxKind underlyingFieldKind = fieldDetails.Item2;
+                SyntaxKind underlyingFieldKind = metadataProvider.TryGetArrayElementSyntaxKind(entityName, field.Name.Value, out SyntaxKind arrayFieldKind) ? arrayFieldKind : fieldDetails.Item2;
 
                 // For a column field, we do not have to recurse to process fields in the value - which is required for relationship fields.
                 if (GraphQLUtils.IsScalarField(underlyingFieldKind) || underlyingFieldKind is SyntaxKind.NullValue)
@@ -2304,7 +2438,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     // Case 2. We are processing the fields for a linking input object. Linking input objects enable users to provide
                     // input for fields belonging to the target entity and the linking entity. Hence the backing column for fields
                     // belonging to the linking entity will not be present in the source definition of this target entity.
-                    // We need to skip such fields belonging to linking table as we do not perform authorization checks on them.
+                    // Such fields are collected for the linking table row instead.
                     //
                     // Case 3. When a relationship field is assigned a null value. Such a field also needs to be ignored.
                     if (metadataProvider.TryGetBackingColumn(entityName, field.Name.Value, out string? _))
@@ -2313,21 +2447,141 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         // i.e. for Case 1.
                         entityToExposedColumns[entityName].Add(field.Name.Value);
                     }
+                    else if (linkingEntityName is not null
+                        && metadataProvider.TryGetBackingColumn(linkingEntityName, field.Name.Value, out string? linkingTableColumn))
+                    {
+                        linkingTableColumns.Add(linkingTableColumn);
+                    }
                 }
                 else
                 {
                     string relationshipName = field.Name.Value;
-                    string targetEntityName = runtimeConfig.Entities![entityName].Relationships![relationshipName].TargetEntity;
+                    Entity entity = runtimeConfig.Entities![entityName];
+                    string targetEntityName = entity.Relationships![relationshipName].TargetEntity;
+                    string? targetLinkingEntityName = GraphQLUtils.IsMToNRelationship(entity, relationshipName)
+                        ? GraphQLUtils.GenerateLinkingEntityName(entityName, targetEntityName)
+                        : null;
 
                     // Recurse to process fields in the value of this relationship field.
                     PopulateMutationEntityAndFieldsToAuthorize(
                         entityToExposedColumns,
+                        linkingTableRows,
                         schemaObject.Fields[relationshipName],
                         targetEntityName,
+                        targetLinkingEntityName,
                         context,
                         fieldDetails.Item1!);
                 }
             }
+
+            if (linkingEntityName is not null)
+            {
+                linkingTableRows.Add((linkingEntityName, linkingTableColumns));
+            }
+        }
+
+        /// <summary>
+        /// Returns the entities, other than DAB's internal linking entities, whose source is the table of the given linking entity.
+        /// When there are any, a row is inserted into that table only as permitted by one of them, as for a direct create.
+        /// </summary>
+        /// <param name="metadataProvider">Metadata provider of the data source of the linking entity.</param>
+        /// <param name="linkingEntityName">Name of the linking entity.</param>
+        private static List<string> GetEntitiesExposingLinkingTable(ISqlMetadataProvider metadataProvider, string linkingEntityName)
+        {
+            IReadOnlyDictionary<string, DatabaseObject> entityDatabaseObjects = metadataProvider.GetEntityNamesAndDbObjects();
+            if (!entityDatabaseObjects.TryGetValue(linkingEntityName, out DatabaseObject? linkingTable))
+            {
+                return new();
+            }
+
+            IReadOnlyDictionary<string, Entity> linkingEntities = metadataProvider.GetLinkingEntities();
+            return entityDatabaseObjects
+                .Where(entity => !linkingEntities.ContainsKey(entity.Key) && linkingTable.Equals(entity.Value))
+                .Select(entity => entity.Key)
+                .ToList();
+        }
+
+        /// <summary>
+        /// Returns, in the given order, the entities whose create permission allows the role to write the given backing columns,
+        /// each with the exposed name in that entity of every column.
+        /// </summary>
+        /// <param name="metadataProvider">Metadata provider of the data source of the entities.</param>
+        /// <param name="entityNames">Candidate entities, all backed by the same table.</param>
+        /// <param name="clientRole">Role of the request.</param>
+        /// <param name="backingColumns">Backing columns to be written.</param>
+        private List<(string EntityName, Dictionary<string, string> ExposedColumnNames)> GetEntitiesAllowingCreate(
+            ISqlMetadataProvider metadataProvider,
+            IEnumerable<string> entityNames,
+            string clientRole,
+            IReadOnlyCollection<string> backingColumns)
+        {
+            List<(string EntityName, Dictionary<string, string> ExposedColumnNames)> allowingEntities = new();
+            foreach (string entityName in entityNames)
+            {
+                Dictionary<string, string> exposedNames = new();
+                foreach (string backingColumn in backingColumns)
+                {
+                    if (metadataProvider.TryGetExposedColumnName(entityName, backingColumn, out string? exposedName))
+                    {
+                        exposedNames[backingColumn] = exposedName;
+                    }
+                }
+
+                if (exposedNames.Count == backingColumns.Count
+                    && _authorizationResolver.AreColumnsAllowedForOperation(entityName, clientRole, EntityActionOperation.Create, exposedNames.Values))
+                {
+                    allowingEntities.Add((entityName, exposedNames));
+                }
+            }
+
+            return allowingEntities;
+        }
+
+        /// <summary>
+        /// Inserts a linking table row as the first of the given entities whose create policy allows it, as a direct create
+        /// through that entity would. When none of them allows the row, throws the failure of the first one, or an authorization
+        /// failure when there are no entities.
+        /// </summary>
+        /// <param name="metadataProvider">Metadata provider of the data source of the entities.</param>
+        /// <param name="allowingEntities">Entities whose create permission allows the role to write the row's columns, each with
+        /// the exposed name in that entity of every column.</param>
+        /// <param name="linkingTableColumnValues">Value of each backing column of the row.</param>
+        /// <param name="relatedEntityName">Entity created in the mutation whose record the row links.</param>
+        /// <param name="nestingLevel">Current depth of nesting in the multiple-create request.</param>
+        private void InsertLinkingTableRowAsExposingEntity(
+            ISqlMetadataProvider metadataProvider,
+            List<(string EntityName, Dictionary<string, string> ExposedColumnNames)> allowingEntities,
+            Dictionary<string, object?> linkingTableColumnValues,
+            string relatedEntityName,
+            int nestingLevel)
+        {
+            DataApiBuilderException? firstPolicyFailure = null;
+            foreach ((string allowingEntityName, Dictionary<string, string> exposedColumnNames) in allowingEntities)
+            {
+                try
+                {
+                    _ = BuildAndExecuteInsertDbQueries(
+                            sqlMetadataProvider: metadataProvider,
+                            entityName: allowingEntityName,
+                            parentEntityName: relatedEntityName,
+                            parameters: linkingTableColumnValues.ToDictionary(column => exposedColumnNames[column.Key], column => column.Value),
+                            sourceDefinition: metadataProvider.GetSourceDefinition(allowingEntityName),
+                            isLinkingEntity: false,
+                            nestingLevel: nestingLevel);
+                    return;
+                }
+                catch (DataApiBuilderException policyFailure) when (policyFailure.SubStatusCode is DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure
+                    or DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed)
+                {
+                    // A create policy that rejects the row inserts nothing, so another entity's policy can still allow it.
+                    firstPolicyFailure ??= policyFailure;
+                }
+            }
+
+            throw firstPolicyFailure ?? new DataApiBuilderException(
+                message: "Unauthorized due to one or more fields in this mutation.",
+                statusCode: HttpStatusCode.Forbidden,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
         }
 
         /// <summary>
@@ -2350,6 +2604,22 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
 
             return string.Empty;
+        }
+
+        /// <summary>
+        /// Creates the exception thrown when a mutation's transaction fails. A new instance is created per failure and the
+        /// caught exception is kept as the inner exception, so the underlying database error (for example a commit-time
+        /// write conflict) stays available to logging and error classification.
+        /// </summary>
+        /// <param name="transactionException">Exception thrown by the transaction scope.</param>
+        /// <returns>DataApiBuilderException wrapping the transaction exception.</returns>
+        internal static DataApiBuilderException CreateTransactionFailedException(TransactionException transactionException)
+        {
+            return new DataApiBuilderException(
+                message: TRANSACTION_EXCEPTION_ERROR_MSG,
+                statusCode: HttpStatusCode.InternalServerError,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError,
+                innerException: transactionException);
         }
 
         /// <summary>

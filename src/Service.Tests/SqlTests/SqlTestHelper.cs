@@ -13,6 +13,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Configurations;
@@ -42,6 +43,54 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
             {
                 Entities = new(runtimeConfig.Entities.ToDictionary(item => item.Key, item => item.Value with { Relationships = null }))
             };
+        }
+
+        /// <summary>
+        /// Asserts that the given string is well-formed XML and returns its root element.
+        /// Shared by the REST and GraphQL xml-column tests.
+        /// </summary>
+        public static XElement AssertIsValidXml(string xml)
+        {
+            try
+            {
+                return XDocument.Parse(xml).Root!;
+            }
+            catch (System.Xml.XmlException ex)
+            {
+                Assert.Fail($"Expected a valid XML value but parsing failed: {ex.Message}. Value was: {xml}");
+                return null!;
+            }
+        }
+
+        /// <summary>
+        /// Asserts <paramref name="content"/> is well-formed XML carrying no leftover JSON backslash-escaping,
+        /// and that its root element's <c>id</c> attribute equals <paramref name="expectedId"/>. Returns the root.
+        /// Shared by the REST and GraphQL xml-column tests.
+        /// </summary>
+        public static XElement AssertXmlWithId(string content, string expectedId)
+        {
+            XElement root = AssertIsValidXml(content);
+            XAttribute id = root.Attribute("id");
+            Assert.IsNotNull(id, "Expected the XML root to have an id attribute.");
+            Assert.AreEqual(expectedId, id.Value);
+            return root;
+        }
+
+        /// <summary>
+        /// Asserts that a JSON field contains the expected XML content or null.
+        /// </summary>
+        public static void AssertXmlContent(JsonElement record, string expectedXml, string fieldName)
+        {
+            JsonElement content = record.GetProperty(fieldName);
+            if (expectedXml is null)
+            {
+                Assert.AreEqual(JsonValueKind.Null, content.ValueKind);
+                return;
+            }
+
+            Assert.AreEqual(JsonValueKind.String, content.ValueKind);
+            Assert.IsTrue(XNode.DeepEquals(AssertIsValidXml(expectedXml), AssertIsValidXml(content.GetString()!)),
+                "JSON-decoded XML must preserve elements, text, and quoted attributes.");
         }
 
         /// <summary>
@@ -380,6 +429,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
             DatabaseType dbType = DatabaseType.MSSQL,
             string testCategory = TestCategory.MSSQL)
         {
+            TestHelper.SetAppServiceEnvironmentVariable();
             DataSource dataSource = new(dbType, GetConnectionStringFromEnvironmentConfig(environment: testCategory), new());
             Config.ObjectModel.AuthenticationOptions authenticationOptions = new(Provider: nameof(EasyAuthType.AppService), null);
 
@@ -552,15 +602,24 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
             // Get all the available non-public,non-static constructors for SqlError class.
             constructorsArray = typeof(SqlError).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance);
 
-            // At this point the ConstructorInfo[] for SqlError has 2 entries: One constructor with 8 parameters,
-            // and one with 9 parameters. We can choose either of them to create an object of SqlError type.
-            ConstructorInfo nineParamsConstructor = constructorsArray.FirstOrDefault(c => c.GetParameters().Length == 9);
+            // Microsoft.Data.SqlClient exposes multiple internal SqlError constructors (including more than
+            // one with nine parameters). Select the specific overload by matching its exact parameter types
+            // so we are resilient to constructor ordering and signature changes across SqlClient versions:
+            // (int infoNumber, byte errorState, byte errorClass, string server, string errorMessage,
+            //  string procedure, int lineNumber, int win32ErrorCode, Exception exception)
+            Type[] expectedParameterTypes = new[]
+            {
+                typeof(int), typeof(byte), typeof(byte), typeof(string), typeof(string),
+                typeof(string), typeof(int), typeof(int), typeof(Exception)
+            };
+            ConstructorInfo sqlErrorConstructor = constructorsArray.FirstOrDefault(c =>
+                c.GetParameters().Select(p => p.ParameterType).SequenceEqual(expectedParameterTypes));
 
             // Create SqlError object.
             // For details on what the parameters stand for please refer:
             // https://learn.microsoft.com/en-us/dotnet/api/system.data.sqlclient.sqlerror.number#examples
-            SqlError sqlError = (nineParamsConstructor
-                .Invoke(new object[] { number, (byte)0, (byte)0, "", "", "", (int)0, (uint)0, null }) as SqlError)!;
+            SqlError sqlError = (sqlErrorConstructor
+                .Invoke(new object[] { number, (byte)0, (byte)0, "", "", "", (int)0, (int)0, null }) as SqlError)!;
             errorList.Add(sqlError);
 
             // Create SqlException object

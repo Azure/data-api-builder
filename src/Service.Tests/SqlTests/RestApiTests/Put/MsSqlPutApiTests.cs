@@ -19,6 +19,27 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         private static Dictionary<string, string> _queryMap = new()
         {
             {
+                "PutOne_Insert_KeylessWithAutoGenPK_Test",
+                $"SELECT [id], [title], [publisher_id] FROM { _integrationTableName } " +
+                $"WHERE [id] = { STARTING_ID_FOR_TEST_INSERTS } AND [title] = 'My New Book' " +
+                $"AND [publisher_id] = 1234 " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
+                "PutOne_Update_KeylessWithPKInBody_ExistingRow_Test",
+                $"SELECT [id], [title], [issue_number] FROM [foo].{ _integration_NonAutoGenPK_TableName } " +
+                $"WHERE [id] = 1 AND [title] = 'Updated Vogue' " +
+                $"AND [issue_number] = 9999 " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
+                "PutOne_Insert_KeylessWithPKInBody_NewRow_Test",
+                $"SELECT [id], [title], [issue_number] FROM [foo].{ _integration_NonAutoGenPK_TableName } " +
+                $"WHERE [id] = { STARTING_ID_FOR_TEST_INSERTS } AND [title] = 'Brand New Magazine' " +
+                $"AND [issue_number] = 42 " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
                 "PutOne_Update_Test",
                 $"SELECT [id], [title], [publisher_id] FROM { _integrationTableName } " +
                 $"WHERE id = 7 AND [title] = 'The Hobbit Returns to The Shire' " +
@@ -102,6 +123,12 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 "PutOneUpdateWithRowversionFieldMissingFromRequestBody",
                 $"SELECT * FROM {_tableWithReadOnlyFields } WHERE [id] = 1 AND [book_name] = 'Another Awesome Book' " +
                 $"AND [copies_sold] = 100 AND [last_sold_on] is NULL AND [last_sold_on_date] is NULL AND [row_version] is NOT NULL " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
+                "PutOneUpdateWithHiddenPeriodColumns",
+                $"SELECT [id], [name] FROM temporal_geometry_type_table " +
+                $"WHERE [id] = 1 AND [name] = 'Renamed collar' " +
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
             },
             {
@@ -307,8 +334,31 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         }
 
         /// <summary>
+        /// PUT nulls the writable columns a request leaves out, so on this temporal table, which also has a skipped
+        /// geometry column, it succeeds only if the HIDDEN period columns stay out of the entity's columns.
+        /// </summary>
+        [TestMethod]
+        public async Task PutOneWithHiddenPeriodColumnsInTemporalTable()
+        {
+            string requestBody = @"
+            {
+                ""name"": ""Renamed collar""
+            }";
+
+            await SetupAndRunRestApiTest(
+                    primaryKeyRoute: "id/1",
+                    queryString: null,
+                    entityNameOrPath: "TemporalGeometryType",
+                    sqlQuery: GetQuery("PutOneUpdateWithHiddenPeriodColumns"),
+                    operationType: EntityActionOperation.Upsert,
+                    requestBody: requestBody,
+                    expectedStatusCode: HttpStatusCode.OK
+                );
+        }
+
+        /// <summary>
         /// Test to validate successful execution of a request when a rowversion field is missing from the request body.
-        /// In such a case, we don't attempt to NULL out rowversion field (as per PUT semantics) but instead skip updating/inserting the field. 
+        /// In such a case, we don't attempt to NULL out rowversion field (as per PUT semantics) but instead skip updating/inserting the field.
         /// </summary>
         [TestMethod]
         public async Task PutOneWithRowversionFieldMissingFromRequestBody()

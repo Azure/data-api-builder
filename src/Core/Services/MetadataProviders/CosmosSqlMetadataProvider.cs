@@ -55,7 +55,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
 
         public List<Exception> SqlMetadataExceptions { get; private set; } = new();
 
-        public CosmosSqlMetadataProvider(RuntimeConfigProvider runtimeConfigProvider, IFileSystem fileSystem)
+        public CosmosSqlMetadataProvider(RuntimeConfigProvider runtimeConfigProvider, RuntimeConfigValidator runtimeConfigValidator, IFileSystem fileSystem)
         {
             RuntimeConfig runtimeConfig = runtimeConfigProvider.GetConfig();
             _fileSystem = fileSystem;
@@ -64,7 +64,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
             // to store internally.
             _runtimeConfigEntities = new RuntimeEntities(runtimeConfig.Entities.Entities);
             _isDevelopmentMode = runtimeConfig.IsDevelopmentMode();
-            _databaseType = runtimeConfig.DataSource.DatabaseType;
+            _databaseType = runtimeConfig.DataSource!.DatabaseType;
 
             CosmosDbNoSQLDataSourceOptions? cosmosDb = runtimeConfig.DataSource.GetTypedOptions<CosmosDbNoSQLDataSourceOptions>();
 
@@ -76,6 +76,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
                     subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
             }
 
+            runtimeConfigValidator.ValidateEntityAndAutoentityConfigurations(runtimeConfig);
             _cosmosDb = cosmosDb;
             ParseSchemaGraphQLDocument();
 
@@ -390,6 +391,12 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
             return Task.CompletedTask;
         }
 
+        public Task InitializeAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
         private string GraphQLSchema()
         {
             if (_cosmosDb.GraphQLSchema is not null)
@@ -527,6 +534,19 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         {
             name = field;
             return true;
+        }
+
+        /// <summary>
+        /// Array types are not yet supported for Cosmos. Returns false.
+        /// </summary>
+        /// <param name="entityName">Name of the entity.</param>
+        /// <param name="fieldName">Name of the field.</param>
+        /// <param name="fieldKind">The kind of the field in GraphQL.</param>
+        /// <returns>False, as array types are not supported.</returns>
+        public bool TryGetArrayElementSyntaxKind(string entityName, string fieldName, out SyntaxKind fieldKind)
+        {
+            fieldKind = default;
+            return false;
         }
 
         public IReadOnlyDictionary<string, DatabaseObject> GetEntityNamesAndDbObjects()

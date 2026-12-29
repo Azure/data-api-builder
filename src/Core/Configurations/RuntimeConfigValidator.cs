@@ -6,6 +6,8 @@ using System.Net;
 using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Config.ObjectModel.Embeddings;
+using Azure.DataApiBuilder.Config.Telemetry;
 using Azure.DataApiBuilder.Core.AuthenticationHelpers;
 using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Models;
@@ -46,7 +48,8 @@ public class RuntimeConfigValidator : IConfigValidator
     private static readonly HashSet<DatabaseType> _databaseTypesSupportingCreatePolicy =
     [
         DatabaseType.MSSQL,
-        DatabaseType.DWSQL
+        DatabaseType.DWSQL,
+        DatabaseType.PostgreSQL
     ];
 
     // Error messages for user-delegated authentication configuration.
@@ -60,7 +63,7 @@ public class RuntimeConfigValidator : IConfigValidator
         "runtime.cache.enabled must be false when user-delegated-auth is configured.";
 
     public const string USER_DELEGATED_AUTH_MISSING_CREDENTIALS_ERR_MSG =
-        "User-delegated authentication requires DAB_OBO_CLIENT_ID, DAB_OBO_TENANT_ID, and DAB_OBO_CLIENT_SECRET environment variables.";
+        OboCredentialFactory.MISSING_CREDENTIALS_ERROR_MESSAGE;
 
     // Error messages.
     public const string INVALID_CLAIMS_IN_POLICY_ERR_MSG = "One or more claim types supplied in the database policy are not supported.";
@@ -96,18 +99,7 @@ public class RuntimeConfigValidator : IConfigValidator
         ValidateLoggerFilters(runtimeConfig);
         ValidateAzureLogAnalyticsAuth(runtimeConfig);
         ValidateFileSinkPath(runtimeConfig);
-
-        // Running these graphQL validations only in development mode to ensure
-        // fast startup of engine in production mode.
-        if (runtimeConfig.IsDevelopmentMode())
-        {
-            ValidateEntityConfiguration(runtimeConfig);
-
-            if (runtimeConfig.IsGraphQLEnabled)
-            {
-                ValidateEntitiesDoNotGenerateDuplicateQueriesOrMutation(runtimeConfig.DataSource.DatabaseType, runtimeConfig.Entities);
-            }
-        }
+        ValidateEmbeddingsOptions(runtimeConfig);
     }
 
     /// <summary>
@@ -138,16 +130,18 @@ public class RuntimeConfigValidator : IConfigValidator
 
     /// <summary>
     /// Validates configuration for user-delegated authentication (OBO).
-    /// When any data source has user-delegated-auth configured, the following
+    /// When any data source has user-delegated-auth enabled, the following
     /// rules are enforced:
     /// - data-source.database-type must be "mssql".
     /// - data-source.user-delegated-auth.database-audience must be present.
     /// - runtime.cache.enabled must be false.
-    /// - Environment variables DAB_OBO_CLIENT_ID, DAB_OBO_TENANT_ID, and DAB_OBO_CLIENT_SECRET must be set.
+    /// - Environment variables must supply the API app IDs and exactly one process-wide OBO credential: client secret or managed identity.
     /// </summary>
     /// <param name="runtimeConfig">Runtime configuration.</param>
     private void ValidateUserDelegatedAuthOptions(RuntimeConfig runtimeConfig)
     {
+        bool hasValidatedGlobalOptions = false;
+
         foreach (DataSource dataSource in runtimeConfig.ListAllDataSources())
         {
             // Skip validation if user-delegated-auth is not configured or not enabled
@@ -172,26 +166,27 @@ public class RuntimeConfigValidator : IConfigValidator
                     subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
             }
 
-            // Validate OBO App Registration credentials are configured via environment variables.
-            string? clientId = Environment.GetEnvironmentVariable(UserDelegatedAuthOptions.DAB_OBO_CLIENT_ID_ENV_VAR);
-            string? tenantId = Environment.GetEnvironmentVariable(UserDelegatedAuthOptions.DAB_OBO_TENANT_ID_ENV_VAR);
-            string? clientSecret = Environment.GetEnvironmentVariable(UserDelegatedAuthOptions.DAB_OBO_CLIENT_SECRET_ENV_VAR);
-
-            if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(tenantId) || string.IsNullOrWhiteSpace(clientSecret))
+            // Credentials and result caching are process-wide; record their errors only once.
+            if (!hasValidatedGlobalOptions)
             {
-                HandleOrRecordException(new DataApiBuilderException(
-                    message: USER_DELEGATED_AUTH_MISSING_CREDENTIALS_ERR_MSG,
-                    statusCode: HttpStatusCode.ServiceUnavailable,
-                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
-            }
+                try
+                {
+                    OboCredentialFactory.ValidateEnvironmentVariables();
+                }
+                catch (DataApiBuilderException ex) when (ex.SubStatusCode == DataApiBuilderException.SubStatusCodes.ConfigValidationError)
+                {
+                    HandleOrRecordException(ex);
+                }
 
-            // Validate caching is disabled when user-delegated-auth is enabled
-            if (runtimeConfig.Runtime?.Cache?.Enabled == true)
-            {
-                HandleOrRecordException(new DataApiBuilderException(
-                    message: USER_DELEGATED_AUTH_CACHING_ERR_MSG,
-                    statusCode: HttpStatusCode.ServiceUnavailable,
-                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+                if (runtimeConfig.Runtime?.Cache?.Enabled == true)
+                {
+                    HandleOrRecordException(new DataApiBuilderException(
+                        message: USER_DELEGATED_AUTH_CACHING_ERR_MSG,
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+                }
+
+                hasValidatedGlobalOptions = true;
             }
         }
     }
@@ -309,6 +304,159 @@ public class RuntimeConfigValidator : IConfigValidator
     }
 
     /// <summary>
+    /// Validates the embeddings configuration options when embeddings are configured.
+    /// Checks required fields, URL format, numeric constraints, and endpoint constraints.
+    /// </summary>
+    public void ValidateEmbeddingsOptions(RuntimeConfig runtimeConfig)
+    {
+        // Skip validation if embeddings are not configured.
+        if (runtimeConfig.Runtime?.Embeddings is null)
+        {
+            return;
+        }
+
+        EmbeddingsOptions embeddingsOptions = runtimeConfig.Runtime.Embeddings;
+
+        // Skip further validation if embeddings are explicitly disabled.
+        if (!embeddingsOptions.Enabled)
+        {
+            return;
+        }
+
+        // base-url is required and must be a valid URL.
+        if (string.IsNullOrWhiteSpace(embeddingsOptions.BaseUrl))
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: "Embeddings 'base-url' cannot be null or empty when embeddings are enabled.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+        else if (!Uri.TryCreate(embeddingsOptions.BaseUrl, UriKind.Absolute, out Uri? baseUri) ||
+                 (baseUri.Scheme != Uri.UriSchemeHttps && baseUri.Scheme != Uri.UriSchemeHttp))
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"Embeddings 'base-url' must be a valid HTTP or HTTPS URL. Got: {embeddingsOptions.BaseUrl}",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // api-key is required.
+        if (string.IsNullOrWhiteSpace(embeddingsOptions.ApiKey))
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: "Embeddings 'api-key' cannot be null or empty when embeddings are enabled.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // For Azure OpenAI provider, model (deployment name) is required.
+        if (embeddingsOptions.Provider == EmbeddingProviderType.AzureOpenAI && string.IsNullOrWhiteSpace(embeddingsOptions.Model))
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: "Embeddings 'model' (deployment name) is required when using the Azure OpenAI provider.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // timeout-ms must be positive if provided.
+        if (embeddingsOptions.TimeoutMs is not null && embeddingsOptions.TimeoutMs <= 0)
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"Embeddings 'timeout-ms' must be a positive integer. Got: {embeddingsOptions.TimeoutMs}",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // dimensions must be positive if provided.
+        if (embeddingsOptions.Dimensions is not null && embeddingsOptions.Dimensions <= 0)
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"Embeddings 'dimensions' must be a positive integer. Got: {embeddingsOptions.Dimensions}",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // Validate endpoint configuration.
+        if (embeddingsOptions.Endpoint is not null && embeddingsOptions.Endpoint.Enabled)
+        {
+            // In production mode, roles must be explicitly configured (cannot be null).
+            if (!runtimeConfig.IsDevelopmentMode() &&
+                embeddingsOptions.Endpoint.Roles is null)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: "Embeddings endpoint 'roles' must be explicitly configured in production mode.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+
+            // Empty roles array is not allowed (checked after production null check)
+            if (embeddingsOptions.Endpoint.Roles is not null && embeddingsOptions.Endpoint.Roles.Length == 0)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: "Embeddings endpoint 'roles' cannot be empty when endpoint is enabled.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+        }
+
+        // Validate health check configuration.
+        if (embeddingsOptions.Health is not null && embeddingsOptions.Health.Enabled)
+        {
+            if (embeddingsOptions.Health.ThresholdMs <= 0)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: $"Embeddings health check 'threshold-ms' must be a positive integer. Got: {embeddingsOptions.Health.ThresholdMs}",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+
+            if (string.IsNullOrWhiteSpace(embeddingsOptions.Health.TestText))
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: "Embeddings health check 'test-text' cannot be null or empty when health check is enabled.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+
+            if (embeddingsOptions.Health.ExpectedDimensions is not null && embeddingsOptions.Health.ExpectedDimensions <= 0)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: $"Embeddings health check 'expected-dimensions' must be a positive integer. Got: {embeddingsOptions.Health.ExpectedDimensions}",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+        }
+
+        // Validate cache configuration. JSON schema enforces value ranges at parse time, but
+        // configurations constructed programmatically (e.g. via the CLI or via hot-reload) can
+        // bypass schema validation, so the runtime must also guard against invalid values.
+        if (embeddingsOptions.Cache is not null && embeddingsOptions.IsCachingEnabled)
+        {
+            EmbeddingsCacheOptions cacheOptions = embeddingsOptions.Cache;
+
+            // ttl-hours, when explicitly provided, must be a positive integer.
+            if (cacheOptions.UserProvidedTtlHours && cacheOptions.TtlHours <= 0)
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: $"Embeddings cache 'ttl-hours' must be a positive integer. Got: {cacheOptions.TtlHours}",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+
+            // Level-2 cache, when enabled, requires a non-empty connection string.
+            if (cacheOptions.IsLevel2Enabled
+                && string.IsNullOrWhiteSpace(cacheOptions.Level2?.ConnectionString))
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: "Embeddings cache 'level-2.connection-string' cannot be null or empty when level-2 cache is enabled.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
+        }
+
+    }
+
+    /// <summary>
     /// This method runs several validations against the config file such as schema validation,
     /// validation of entities metadata, validation of permissions, validation of entity configuration.
     /// This method is called by the CLI when the user runs `validate` command with `isValidateOnly=true`.
@@ -320,37 +468,79 @@ public class RuntimeConfigValidator : IConfigValidator
         string configFilePath,
         ILoggerFactory loggerFactory)
     {
-        RuntimeConfig? runtimeConfig;
-
-        if (!_runtimeConfigProvider.TryGetConfig(out runtimeConfig))
+        TelemetryFailureStage stage = TelemetryFailureStage.Parsing;
+        try
         {
-            _logger.LogInformation("Failed to parse the config file");
-            return false;
-        }
+            RuntimeConfig? runtimeConfig;
 
-        JsonSchemaValidationResult validationResult = await ValidateConfigSchema(runtimeConfig, configFilePath, loggerFactory);
-        ValidateConfigProperties();
-        ValidatePermissionsInConfig(runtimeConfig);
-
-        _logger.LogInformation("Validating entity relationships.");
-        ValidateRelationshipConfigCorrectness(runtimeConfig);
-        await ValidateEntitiesMetadata(runtimeConfig, loggerFactory);
-
-        if (validationResult.IsValid && !ConfigValidationExceptions.Any())
-        {
-            return true;
-        }
-        else
-        {
-            if (!validationResult.IsValid)
+            if (!_runtimeConfigProvider.TryGetConfig(out runtimeConfig))
             {
-                // log schema validation errors
-                _logger.LogError(validationResult.ErrorMessage);
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+                _logger.LogInformation("Failed to parse the config file");
+                return false;
             }
 
-            // log config validation errors
-            LogConfigValidationExceptions();
-            return false;
+            stage = TelemetryFailureStage.Validation;
+            JsonSchemaValidationResult validationResult = await ValidateConfigSchema(runtimeConfig, configFilePath, loggerFactory);
+            ValidateConfigProperties();
+            ValidatePermissionsInConfig(runtimeConfig);
+
+            ValidateRelationshipConfigCorrectness(runtimeConfig);
+            if (!validationResult.IsValid || ConfigValidationExceptions.Count > 0)
+            {
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+            }
+
+            // This function initializes the metadata providers which in turn validates the connectivity to the
+            // database and also validates all the REST and GraphQL paths as well as the permissions of the entities
+            // that are created from the 'Entities' and 'Autoentities' configuration, including the relationships defined in the config against the database metadata.
+            // Any exceptions caught during this process are added to the ConfigValidationExceptions list and logged at the end of this function.
+            stage = TelemetryFailureStage.Metadata;
+            int priorErrors = ConfigValidationExceptions.Count;
+            await ValidateEntitiesMetadata(runtimeConfig, loggerFactory);
+            if (ConfigValidationExceptions.Count > priorErrors)
+            {
+                // Validate-only metadata reports collected errors as well as thrown failures.
+                // Do not let subsequent successful checks erase the failing boundary.
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+            }
+
+            // Validate entity configuration (root vs non-root rules, entity counts) after autoentity resolution.
+            // Only run when there are no connection string errors, since autoentity resolution requires DB access.
+            stage = TelemetryFailureStage.Validation;
+            if (!ConfigValidationExceptions.Any(x => x.Message.StartsWith(DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE)))
+            {
+                // Re-read the config since autoentity resolution may have added new entities.
+                if (_runtimeConfigProvider.TryGetConfig(out RuntimeConfig? updatedConfig) && updatedConfig is not null)
+                {
+                    runtimeConfig = updatedConfig;
+                }
+
+                ValidateDataSourceAndEntityPresence(runtimeConfig);
+            }
+
+            if (validationResult.IsValid && !ConfigValidationExceptions.Any())
+            {
+                return true;
+            }
+            else
+            {
+                TelemetryFailureContext.Current?.RecordFailure(stage);
+                if (!validationResult.IsValid)
+                {
+                    // log schema validation errors
+                    _logger.LogError(validationResult.ErrorMessage);
+                }
+
+                // log config validation errors
+                LogConfigValidationExceptions();
+                return false;
+            }
+        }
+        catch (Exception)
+        {
+            TelemetryFailureContext.Current?.RecordFailure(stage);
+            throw;
         }
     }
 
@@ -486,6 +676,8 @@ public class RuntimeConfigValidator : IConfigValidator
     /// This method validates the entities relationships against the database objects using
     /// metadata from the backend DB generated by this function.
     /// </summary>
+    /// NOTE: This function should not be used in the regular flow of DAB as we already initialize the metadata providers during startup,
+    /// doing it again will cause the application to fail as it will try to add data that is already present.
     public async Task ValidateEntitiesMetadata(RuntimeConfig runtimeConfig, ILoggerFactory loggerFactory)
     {
         // Only used for validation so we don't need the handler which is for hot reload scenarios.
@@ -499,6 +691,7 @@ public class RuntimeConfigValidator : IConfigValidator
         // Only used for validation so we don't need the handler which is for hot reload scenarios.
         MetadataProviderFactory metadataProviderFactory = new(
             runtimeConfigProvider: _runtimeConfigProvider,
+            runtimeConfigValidator: this,
             queryManagerFactory: queryManagerFactory,
             logger: loggerFactory.CreateLogger<ISqlMetadataProvider>(),
             fileSystem: _fileSystem,
@@ -512,6 +705,143 @@ public class RuntimeConfigValidator : IConfigValidator
         if (!ConfigValidationExceptions.Any(x => x.Message.StartsWith(DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE)))
         {
             ValidateRelationships(runtimeConfig, metadataProviderFactory);
+        }
+    }
+
+    /// <summary>
+    /// Validates entity and data source configuration based on whether the config is a root or not.
+    ///
+    /// Root config (top-level with children via data-source-files):
+    ///   - Does not need a data source (children provide their own)
+    ///   - Must NOT have entities if it has no data source (entities need a data source)
+    ///   - If it HAS a data source, normal entity rules apply (must have at least 1 entity)
+    ///   - Each child is validated independently
+    ///
+    /// Non-root config (standalone or child):
+    ///   - Must have a data source
+    ///   - Must have at least 1 real entity (manual or resolved from autoentities)
+    ///   - If autoentities property exists but discovers no entities, warn
+    ///   - If autoentities discovers no entities but manual entities exist, warn (not error)
+    ///   - If neither manual entities nor autoentity discoveries produce any entities, error
+    ///
+    /// This method should be called after autoentity resolution so that resolved entity counts are available.
+    /// It should be gated on no database connection errors.
+    /// </summary>
+    public void ValidateDataSourceAndEntityPresence(RuntimeConfig runtimeConfig)
+    {
+        if (runtimeConfig.IsRootConfig)
+        {
+            ValidateRootConfig(runtimeConfig);
+        }
+        else
+        {
+            ValidateNonRootConfig(runtimeConfig, configName: null);
+        }
+    }
+
+    /// <summary>
+    /// Validates a root config (top-level with children).
+    /// If the root has a data source, it must have entities (same as non-root).
+    /// If the root has no data source, it must NOT have entities or autoentities (they'd have no data source).
+    /// Each child config is validated independently.
+    /// </summary>
+    private void ValidateRootConfig(RuntimeConfig runtimeConfig)
+    {
+        bool hasDataSource = runtimeConfig.DataSource is not null;
+        bool hasEntities = runtimeConfig.Entities.Entities.Count > 0;
+        bool hasAutoentities = runtimeConfig.Autoentities.Autoentities.Count > 0;
+
+        if (hasDataSource)
+        {
+            // Root with its own data source follows normal entity rules.
+            ValidateEntityPresence(runtimeConfig, configName: null);
+        }
+        else if (hasEntities || hasAutoentities)
+        {
+            // Root without a data source but with entities/autoentities — invalid.
+            HandleOrRecordException(new DataApiBuilderException(
+                message: "Entities or autoentities are defined in the root config but no data source is configured. " +
+                    "A root config without a data source must not define entities or autoentities.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+
+        // Validate each child config independently.
+        foreach ((string fileName, RuntimeConfig childConfig) in runtimeConfig.ChildConfigs)
+        {
+            ValidateNonRootConfig(childConfig, configName: fileName);
+        }
+    }
+
+    /// <summary>
+    /// Validates a non-root config (standalone or child).
+    /// Must have a data source. Must have at least 1 real entity.
+    /// </summary>
+    /// <param name="config">The config to validate.</param>
+    /// <param name="configName">Filename for error context (null for top-level standalone).</param>
+    private void ValidateNonRootConfig(RuntimeConfig config, string? configName)
+    {
+        string prefix = configName is not null ? $"Config '{configName}': " : string.Empty;
+
+        if (config.DataSource is null)
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"{prefix}A data source is required.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            return;
+        }
+
+        ValidateEntityPresence(config, configName);
+    }
+
+    /// <summary>
+    /// Validates that a config with a data source has at least 1 real entity.
+    ///
+    /// Rules:
+    /// - If the autoentities property exists (even if empty/no definitions) and no entities
+    ///   were discovered through it, warn.
+    /// - If total real entities (manual + discovered) is 0, error.
+    /// - If manual entities exist but autoentities discovered nothing, warn (not error).
+    /// </summary>
+    /// <param name="config">The config to validate (must have a data source).</param>
+    /// <param name="configName">Filename for error context (null for top-level).</param>
+    private void ValidateEntityPresence(RuntimeConfig config, string? configName)
+    {
+        string prefix = configName is not null ? $"Config '{configName}': " : string.Empty;
+
+        // Check autoentities: if the property exists, report on discovery results.
+        bool autoentitiesPropertyExists = config.Autoentities.Autoentities.Count > 0;
+        int resolvedAutoentityCount = 0;
+
+        if (autoentitiesPropertyExists)
+        {
+            foreach (KeyValuePair<string, Autoentity> autoentityDef in config.Autoentities)
+            {
+                if (config.AutoentityResolutionCounts.TryGetValue(autoentityDef.Key, out int resolvedCount))
+                {
+                    resolvedAutoentityCount += resolvedCount;
+                }
+            }
+        }
+
+        // Count total real entities: manual entities + resolved autoentities.
+        int totalEntityCount = config.Entities.Entities.Count + resolvedAutoentityCount;
+
+        if (totalEntityCount == 0)
+        {
+            // Error — nothing to serve. Don't also warn about autoentities; the error covers it.
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"{prefix}No entities found. At least one entity must be defined or discovered " +
+                    "from autoentities when a data source is configured.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
+        else if (autoentitiesPropertyExists && resolvedAutoentityCount == 0)
+        {
+            // Manual entities exist so we're not erroring, but autoentities discovered nothing — warn.
+            _logger.LogWarning("{prefix}Autoentities are configured but no entities were discovered. " +
+                "Verify that autoentity patterns match database objects.", prefix);
         }
     }
 
@@ -609,6 +939,9 @@ public class RuntimeConfigValidator : IConfigValidator
     {
         HashSet<string> graphQLOperationNames = new();
 
+        // Tracks which entity registered each operation name, used only for building conflict error messages.
+        Dictionary<string, string> operationOwner = new();
+
         foreach ((string entityName, Entity entity) in entityCollection)
         {
             if (!entity.GraphQL.Enabled)
@@ -616,7 +949,9 @@ public class RuntimeConfigValidator : IConfigValidator
                 continue;
             }
 
+            List<string> conflictingOperationNames = new();
             bool containsDuplicateOperationNames = false;
+            string conflictingEntityName = string.Empty;
             if (entity.Source.Type is EntitySourceType.StoredProcedure)
             {
                 // For Stored Procedures a single query/mutation is generated.
@@ -625,6 +960,12 @@ public class RuntimeConfigValidator : IConfigValidator
                 if (!graphQLOperationNames.Add(storedProcedureQueryName))
                 {
                     containsDuplicateOperationNames = true;
+                    conflictingEntityName = operationOwner.GetValueOrDefault(storedProcedureQueryName, string.Empty);
+                    conflictingOperationNames.Add(storedProcedureQueryName);
+                }
+                else
+                {
+                    operationOwner[storedProcedureQueryName] = entityName;
                 }
             }
             else
@@ -643,21 +984,52 @@ public class RuntimeConfigValidator : IConfigValidator
                 string deleteMutationName = $"delete{GraphQLNaming.GetDefinedSingularName(entityName, entity)}";
                 string patchMutationName = $"patch{GraphQLNaming.GetDefinedSingularName(entityName, entity)}";
 
-                if (!graphQLOperationNames.Add(pkQueryName)
-                    || !graphQLOperationNames.Add(listQueryName)
-                    || !graphQLOperationNames.Add(createMutationName)
-                    || !graphQLOperationNames.Add(updateMutationName)
-                    || !graphQLOperationNames.Add(deleteMutationName)
-                    || ((databaseType is DatabaseType.CosmosDB_NoSQL) && !graphQLOperationNames.Add(patchMutationName)))
+                List<string> generatedOperationNames = new()
                 {
-                    containsDuplicateOperationNames = true;
+                    pkQueryName,
+                    listQueryName,
+                    createMutationName,
+                    updateMutationName,
+                    deleteMutationName,
+                };
+
+                if (databaseType is DatabaseType.CosmosDB_NoSQL)
+                {
+                    generatedOperationNames.Add(patchMutationName);
+                }
+
+                foreach (string operationName in generatedOperationNames)
+                {
+                    if (!graphQLOperationNames.Add(operationName))
+                    {
+                        containsDuplicateOperationNames = true;
+                        conflictingOperationNames.Add(operationName);
+                        conflictingEntityName = operationOwner.GetValueOrDefault(operationName, conflictingEntityName);
+                    }
+                    else
+                    {
+                        operationOwner[operationName] = entityName;
+                    }
                 }
             }
 
             if (containsDuplicateOperationNames)
             {
+                string entitiesStr = string.IsNullOrEmpty(conflictingEntityName)
+                    ? $"  {entityName}"
+                    : $"  {conflictingEntityName}{Environment.NewLine}  {entityName}";
+
+                string entityNamesStr = string.Join(
+                    Environment.NewLine,
+                    conflictingOperationNames.Select(name => $"  {name}"));
+
+                string message = $"{Environment.NewLine}GraphQL naming conflict detected."
+                    + $"{Environment.NewLine}{Environment.NewLine}Entities:{Environment.NewLine}{entitiesStr}"
+                    + $"{Environment.NewLine}{Environment.NewLine}Both entities generate the following GraphQL names:{Environment.NewLine}{entityNamesStr}"
+                    + $"{Environment.NewLine}{Environment.NewLine}Configure distinct GraphQL singular and plural names for one of the entities to resolve this conflict.";
+
                 HandleOrRecordException(new DataApiBuilderException(
-                    message: $"Entity {entityName} generates queries/mutation that already exist",
+                    message: message,
                     statusCode: HttpStatusCode.ServiceUnavailable,
                     subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
             }
@@ -709,6 +1081,41 @@ public class RuntimeConfigValidator : IConfigValidator
             {
                 ValidateNameRequirements(entity.GraphQL.Singular);
                 ValidateNameRequirements(entity.GraphQL.Plural);
+            }
+
+        }
+    }
+
+    /// <summary>
+    /// Validates that no stored-procedure entity in the config declares duplicate parameter names.
+    /// Duplicate names produce inconsistent behavior across GraphQL, OpenAPI, and MCP because each
+    /// consumer resolves duplicates differently (first-wins vs. last-wins). This check runs in both
+    /// development and production mode so that ambiguous configs are rejected at startup regardless
+    /// of the host mode.
+    /// </summary>
+    /// <param name="runtimeConfig">The runtime configuration.</param>
+    public void ValidateStoredProcedureDuplicateParameters(RuntimeConfig runtimeConfig)
+    {
+        foreach ((string entityName, Entity entity) in runtimeConfig.Entities)
+        {
+            if (entity.Source.Type is not EntitySourceType.StoredProcedure
+                || entity.Source.Parameters is null)
+            {
+                continue;
+            }
+
+            HashSet<string> seenParamNames = new(StringComparer.Ordinal);
+            foreach (ParameterMetadata param in entity.Source.Parameters)
+            {
+                if (!seenParamNames.Add(param.Name))
+                {
+                    HandleOrRecordException(new DataApiBuilderException(
+                        message: $"Entity '{entityName}' has duplicate parameter name '{param.Name}' in its stored procedure parameters configuration. " +
+                            "Parameter names must be unique.",
+                        statusCode: HttpStatusCode.ServiceUnavailable,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+                    break;
+                }
             }
         }
     }
@@ -914,6 +1321,17 @@ public class RuntimeConfigValidator : IConfigValidator
                 statusCode: HttpStatusCode.ServiceUnavailable,
                 subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
         }
+
+        // Validate aggregate-records query-timeout if provided
+        if (runtimeConfig.Runtime.Mcp.DmlTools?.AggregateRecordsQueryTimeout is not null &&
+            (runtimeConfig.Runtime.Mcp.DmlTools.AggregateRecordsQueryTimeout < 1 || runtimeConfig.Runtime.Mcp.DmlTools.AggregateRecordsQueryTimeout > DmlToolsConfig.MAX_QUERY_TIMEOUT_SECONDS))
+        {
+            HandleOrRecordException(new DataApiBuilderException(
+                message: $"Aggregate-records query-timeout must be between 1 and {DmlToolsConfig.MAX_QUERY_TIMEOUT_SECONDS} seconds. " +
+                         $"Provided value: {runtimeConfig.Runtime.Mcp.DmlTools.AggregateRecordsQueryTimeout}.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+        }
     }
 
     private void ValidateAuthenticationOptions(RuntimeConfig runtimeConfig)
@@ -1022,15 +1440,7 @@ public class RuntimeConfigValidator : IConfigValidator
 
                         DataSource entityDataSource = runtimeConfig.GetDataSourceFromEntityName(entityName);
 
-                        // Create operation does not support defining a database policy for certain database types.
-                        if (!_databaseTypesSupportingCreatePolicy.Contains(entityDataSource.DatabaseType) && !IsValidDatabasePolicyForAction(action))
-                        {
-                            throw new DataApiBuilderException(
-                                message: $"The Create action does not support defining a database policy." +
-                                $" entity:{entityName}, role:{permissionSetting.Role}, action:{action.Action}",
-                                statusCode: HttpStatusCode.ServiceUnavailable,
-                                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
-                        }
+                        ValidateCreatePolicy(entityDataSource.DatabaseType, entity.Source.Type, action, entityName, roleName);
 
                         operationsList.Add(actionOp);
                         totalSupportedOperationsFromAllRoles.Add(actionOp);
@@ -1059,21 +1469,29 @@ public class RuntimeConfigValidator : IConfigValidator
     }
 
     /// <summary>
-    /// A database policy can only be defined for a PermissionOperation when
-    /// the operation type is read, update, delete.
-    /// A create operation (database record insert) does not support query predicates
-    /// such as "WHERE name = 'xyz'"
+    /// Checks a table permission for a backend that cannot enforce CREATE policies.
     /// </summary>
     /// <param name="permission"></param>
     /// <returns>True/False</returns>
     public static bool IsValidDatabasePolicyForAction(EntityAction permission)
-    {
-        if (permission.Action is EntityActionOperation.Create)
-        {
-            return string.IsNullOrWhiteSpace(permission.Policy?.Database);
-        }
+        => IsValidDatabasePolicyForAction(permission, EntitySourceType.Table);
 
-        return true;
+    private static bool IsValidDatabasePolicyForAction(EntityAction permission, EntitySourceType? sourceType)
+    {
+        return string.IsNullOrWhiteSpace(permission.Policy?.Database)
+            || !AuthorizationResolver.GetAllOperationsForObjectType(permission.Action, sourceType).Contains(EntityActionOperation.Create);
+    }
+
+    internal static void ValidateCreatePolicy(DatabaseType databaseType, EntitySourceType? sourceType, EntityAction permission, string entityName, string roleName)
+    {
+        if (!_databaseTypesSupportingCreatePolicy.Contains(databaseType) && !IsValidDatabasePolicyForAction(permission, sourceType))
+        {
+            throw new DataApiBuilderException(
+                message: $"The Create action does not support defining a database policy." +
+                    $" entity:{entityName}, role:{roleName}, action:{permission.Action}",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+        }
     }
 
     /// <summary>
@@ -1578,7 +1996,7 @@ public class RuntimeConfigValidator : IConfigValidator
             {
                 for (int j = 0; j < loggerSub.Length; j++)
                 {
-                    if (!loggerSub[j].Equals(validFiltersSub[j]))
+                    if (!loggerSub[j].Equals(validFiltersSub[j], StringComparison.OrdinalIgnoreCase))
                     {
                         isValid = false;
                         break;
@@ -1593,5 +2011,30 @@ public class RuntimeConfigValidator : IConfigValidator
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Checks that all of the entities created with the Entities and Autoentities properties
+    /// are valid by having unique paths for both REST and GraphQL, that there are no duplicate
+    /// Queries or Mutation entities, and ensure the semantic correctness of all the entities.
+    /// </summary>
+    /// <param name="runtimeConfig">The runtime configuration.</param>
+    public void ValidateEntityAndAutoentityConfigurations(RuntimeConfig runtimeConfig)
+    {
+        // Runs in both modes: duplicate SP parameter names cause silent inconsistency at runtime.
+        ValidateStoredProcedureDuplicateParameters(runtimeConfig);
+
+        if (runtimeConfig.IsDevelopmentMode())
+        {
+            ValidateEntityConfiguration(runtimeConfig);
+
+            if (runtimeConfig.IsGraphQLEnabled && runtimeConfig.DataSource is not null)
+            {
+                ValidateEntitiesDoNotGenerateDuplicateQueriesOrMutation(runtimeConfig.DataSource.DatabaseType, runtimeConfig.Entities);
+            }
+
+            // Running only in developer mode to ensure fast and smooth startup in production.
+            ValidatePermissionsInConfig(runtimeConfig);
+        }
     }
 }

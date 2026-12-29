@@ -72,6 +72,22 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <inheritdoc/>
+        protected override Task FillSchemaForStoredProcedureAsync(
+            Entity procedureEntity,
+            string entityName,
+            string schemaName,
+            string storedProcedureSourceName,
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new DataApiBuilderException(
+                message: $"PostgreSQL stored procedures are not supported for entity '{entityName}'. Use source type 'function' for a PostgreSQL function.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization);
+        }
+
+        /// <inheritdoc/>
         protected override async Task FillSchemaForFunctionAsync(
             Entity procedureEntity,
             string entityName,

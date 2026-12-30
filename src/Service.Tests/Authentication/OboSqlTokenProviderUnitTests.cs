@@ -8,11 +8,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Logging;
 using Microsoft.Identity.Client;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using ZiggyCreatures.Caching.Fusion;
+using ZiggyCreatures.Caching.Fusion.Backplane;
+using ZiggyCreatures.Caching.Fusion.Serialization.SystemTextJson;
 using AuthenticationOptions = Azure.DataApiBuilder.Config.ObjectModel.AuthenticationOptions;
 
 namespace Azure.DataApiBuilder.Service.Tests.Authentication
@@ -246,6 +249,95 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
             Assert.AreEqual(2, msalCallCount, "Different roles should produce different cache keys, requiring two MSAL calls.");
         }
 
+        /// <summary>
+        /// Verifies that a token is only reused for the database audience it was issued for.
+        /// </summary>
+        [TestMethod]
+        public async Task GetAccessTokenOnBehalfOfAsync_DifferentAudiences_AcquiresSeparateTokens()
+        {
+            // Arrange
+            SetupMsalTokenPerScope();
+            ClaimsPrincipal principal = CreatePrincipalWithOid(TEST_SUBJECT_OID, TEST_TENANT_ID);
+
+            // Act
+            string first = await _provider.GetAccessTokenOnBehalfOfAsync(principal, TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+            string second = await _provider.GetAccessTokenOnBehalfOfAsync(principal, TEST_INCOMING_JWT, "https://other.example.test");
+
+            // Assert
+            Assert.AreEqual("https://database.windows.net/.default", first);
+            Assert.AreEqual("https://other.example.test/.default", second);
+        }
+
+        /// <summary>
+        /// Verifies that identities whose claim values concatenate to the same text do not share a cache entry.
+        /// </summary>
+        [TestMethod]
+        public async Task GetAccessTokenOnBehalfOfAsync_AmbiguousClaimConcatenation_AcquiresSeparateTokens()
+        {
+            // Arrange
+            int msalCallCount = 0;
+            _msalMock
+                .Setup(m => m.AcquireTokenOnBehalfOfAsync(It.IsAny<string[]>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => CreateAuthenticationResult($"token-{++msalCallCount}", DateTimeOffset.UtcNow.AddMinutes(30)));
+
+            // Act
+            string first = await _provider.GetAccessTokenOnBehalfOfAsync(CreatePrincipalWithOid("ab", "c"), TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+            string second = await _provider.GetAccessTokenOnBehalfOfAsync(CreatePrincipalWithOid("a", "bc"), TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+
+            // Assert
+            Assert.AreNotEqual(first, second);
+        }
+
+        /// <summary>
+        /// Verifies that tokens stay in process memory when the shared cache has a distributed layer and backplane.
+        /// </summary>
+        [TestMethod]
+        public async Task GetAccessTokenOnBehalfOfAsync_DistributedCacheConfigured_DoesNotUseIt()
+        {
+            // Arrange
+            Mock<IDistributedCache> distributedCache = new();
+            distributedCache
+                .Setup(c => c.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((byte[])null);
+            Mock<IFusionCacheBackplane> backplane = new();
+            using FusionCache cache = new(new FusionCacheOptions());
+            cache.SetupDistributedCache(distributedCache.Object, new FusionCacheSystemTextJsonSerializer());
+            cache.SetupBackplane(backplane.Object);
+            OboSqlTokenProvider provider = new(_msalMock.Object, _loggerMock.Object, cache);
+            SetupMsalSuccess();
+            backplane.Invocations.Clear();
+
+            // Act
+            await provider.GetAccessTokenOnBehalfOfAsync(
+                CreatePrincipalWithOid(TEST_SUBJECT_OID, TEST_TENANT_ID), TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+
+            // Assert
+            Assert.AreEqual(0, distributedCache.Invocations.Count, "Distributed cache must not be read or written.");
+            Assert.AreEqual(0, backplane.Invocations.Count, "Backplane must not be notified.");
+        }
+
+        /// <summary>
+        /// Verifies that expired tokens, and tokens inside the early refresh buffer, are not reused.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(-1, DisplayName = "Expired")]
+        [DataRow(3, DisplayName = "Inside early refresh buffer")]
+        public async Task GetAccessTokenOnBehalfOfAsync_TokenNearExpiry_IsNotReused(int expiresInMinutes)
+        {
+            // Arrange
+            SetupMsalSuccess(expiresInMinutes);
+            ClaimsPrincipal principal = CreatePrincipalWithOid(TEST_SUBJECT_OID, TEST_TENANT_ID);
+
+            // Act
+            await _provider.GetAccessTokenOnBehalfOfAsync(principal, TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+            await _provider.GetAccessTokenOnBehalfOfAsync(principal, TEST_INCOMING_JWT, TEST_DATABASE_AUDIENCE);
+
+            // Assert
+            _msalMock.Verify(
+                m => m.AcquireTokenOnBehalfOfAsync(It.IsAny<string[]>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+                Times.Exactly(2));
+        }
+
         #endregion
 
         #region Scope Formatting Tests
@@ -326,6 +418,17 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
             _msalMock
                 .Setup(m => m.AcquireTokenOnBehalfOfAsync(It.IsAny<string[]>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(CreateAuthenticationResult(TEST_ACCESS_TOKEN, DateTimeOffset.UtcNow.AddMinutes(tokenExpiryMinutes)));
+        }
+
+        /// <summary>
+        /// Sets up the MSAL mock to return the requested scope as the access token.
+        /// </summary>
+        private void SetupMsalTokenPerScope()
+        {
+            _msalMock
+                .Setup(m => m.AcquireTokenOnBehalfOfAsync(It.IsAny<string[]>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((string[] scopes, string _, CancellationToken _) =>
+                    CreateAuthenticationResult(scopes[0], DateTimeOffset.UtcNow.AddMinutes(30)));
         }
 
         /// <summary>

@@ -3453,6 +3453,107 @@ type Moon {
         }
 
         /// <summary>
+        /// For graphQL read requests, a role without its own read permission inherits read access from the Anonymous role.
+        /// Validates that the Anonymous role's database policy is applied to such requests, and that a role with
+        /// its own read permission can only select the fields included in its own read permission.
+        /// </summary>
+        [TestMethod]
+        [TestCategory(TestCategory.MSSQL)]
+        public async Task ValidateGraphQLReadUsesPermissionsOfEffectiveReadRole()
+        {
+            GraphQLRuntimeOptions graphqlOptions = new(Enabled: true);
+            RestRuntimeOptions restRuntimeOptions = new(Enabled: false);
+            McpRuntimeOptions mcpRuntimeOptions = new(Enabled: false);
+
+            DataSource dataSource = new(DatabaseType.MSSQL,
+                GetConnectionStringFromEnvironmentConfig(environment: TestCategory.MSSQL), Options: null);
+
+            EntityAction anonymousReadAction = new(
+                Action: EntityActionOperation.Read,
+                Fields: new(Include: new HashSet<string> { "id", "title" }, Exclude: new()),
+                Policy: new(Request: null, Database: "@item.id eq 1"));
+
+            EntityAction createAction = new(
+                Action: EntityActionOperation.Create,
+                Fields: null,
+                Policy: new());
+
+            EntityAction readerReadAction = new(
+                Action: EntityActionOperation.Read,
+                Fields: new(Include: new HashSet<string> { "id" }, Exclude: new()),
+                Policy: new());
+
+            EntityPermission[] permissions = new[]
+            {
+                new EntityPermission(Role: AuthorizationResolver.ROLE_ANONYMOUS, Actions: new[] { anonymousReadAction }),
+                new EntityPermission(Role: AuthorizationResolver.ROLE_AUTHENTICATED, Actions: new[] { createAction }),
+                new EntityPermission(Role: "reader", Actions: new[] { readerReadAction })
+            };
+
+            Entity entity = new(Source: new("books", EntitySourceType.Table, null, null),
+                                  Fields: null,
+                                  Rest: null,
+                                  GraphQL: new(Singular: "book", Plural: "books"),
+                                  Permissions: permissions,
+                                  Relationships: null,
+                                  Mappings: null);
+
+            RuntimeConfig configuration = InitMinimalRuntimeConfig(dataSource, graphqlOptions, restRuntimeOptions, mcpRuntimeOptions, entity, "Book");
+
+            const string CUSTOM_CONFIG = "custom-config.json";
+            File.WriteAllText(CUSTOM_CONFIG, configuration.ToJson());
+            string[] args = new[]
+            {
+                $"--ConfigFileName={CUSTOM_CONFIG}"
+            };
+
+            using TestServer server = new(Program.CreateWebHostBuilder(args));
+            using HttpClient client = server.CreateClient();
+            RuntimeConfigProvider configProvider = server.Services.GetRequiredService<RuntimeConfigProvider>();
+
+            // Authenticated role has no read permission of its own, so the Anonymous role's database policy applies.
+            JsonElement authenticatedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "{ books { items { id title } } }",
+                queryName: "books",
+                authToken: AuthTestHelper.CreateAppServiceEasyAuthToken(),
+                clientRoleHeader: AuthorizationResolver.ROLE_AUTHENTICATED);
+
+            JsonElement items = authenticatedResponse.GetProperty("items");
+            Assert.AreEqual(1, items.GetArrayLength(), $"Unexpected response: {authenticatedResponse}");
+            Assert.AreEqual(1, items[0].GetProperty("id").GetInt32());
+
+            string readerToken = AuthTestHelper.CreateAppServiceEasyAuthToken(
+                additionalClaims: new[] { new AppServiceClaim { Val = "reader", Typ = ClaimTypes.Role } });
+
+            // Reader role has its own read permission which only includes the id field.
+            JsonElement readerAllowedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "{ books { items { id } } }",
+                queryName: "books",
+                authToken: readerToken,
+                clientRoleHeader: "reader");
+
+            Assert.AreEqual(JsonValueKind.Object, readerAllowedResponse.ValueKind, $"Unexpected response: {readerAllowedResponse}");
+            Assert.IsTrue(readerAllowedResponse.GetProperty("items").GetArrayLength() > 1);
+
+            JsonElement readerDeniedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "{ books { items { id title } } }",
+                queryName: "books",
+                authToken: readerToken,
+                clientRoleHeader: "reader");
+
+            SqlTestHelper.TestForErrorInGraphQLResponse(
+                response: readerDeniedResponse.ToString(),
+                message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                statusCode: $"{DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed}");
+        }
+
+        /// <summary>
         /// For mutation operations, the respective mutation operation type(create/update/delete) + read permissions are needed to receive a valid response.
         /// For graphQL requests, if read permission is configured for Anonymous role, then it is inherited by other roles.
         /// In this test, Anonymous role has read permission configured. Authenticated role has only create permission configured.

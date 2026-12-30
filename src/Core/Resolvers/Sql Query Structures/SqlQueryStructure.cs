@@ -235,7 +235,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             HttpContext httpContext = GraphQLFilterParser.GetHttpContextFromMiddlewareContext(ctx);
 
             // Process Authorization Policy of the entity being processed.
-            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(EntityActionOperation.Read, queryStructure: this, httpContext, authorizationResolver, sqlMetadataProvider);
+            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(EntityActionOperation.Read, queryStructure: this, httpContext, authorizationResolver, sqlMetadataProvider, inheritAnonymousRead: true);
 
             if (outputType.IsNonNullType())
             {
@@ -490,7 +490,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             HttpContext httpContext = GraphQLFilterParser.GetHttpContextFromMiddlewareContext(ctx);
             // Process Authorization Policy of the entity being processed.
-            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(EntityActionOperation.Read, queryStructure: this, httpContext, authorizationResolver, sqlMetadataProvider);
+            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(EntityActionOperation.Read, queryStructure: this, httpContext, authorizationResolver, sqlMetadataProvider, inheritAnonymousRead: true);
 
             if (outputType.IsNonNullType())
             {
@@ -809,6 +809,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     if (MetadataProvider.TryGetBackingColumn(EntityName, fieldName, out string? name)
                         && !string.IsNullOrWhiteSpace(name))
                     {
+                        ValidateReadAccessToField(fieldName, name);
                         AddColumn(columnName: name, labelName: fieldName);
                     }
                     else
@@ -877,6 +878,30 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               label: fieldName,
                               tableAlias: subqueryAlias));
                 }
+            }
+        }
+
+        private void ValidateReadAccessToField(string fieldName, string backingColumn)
+        {
+            // Fields with an authorization directive are checked by GraphQL.
+            if (_ctx is null || !AuthorizationResolver.GetRolesForField(EntityName, backingColumn, EntityActionOperation.Read)
+                .Contains(Authorization.AuthorizationResolver.ROLE_ANONYMOUS, StringComparer.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            string roleName = Authorization.AuthorizationResolver.GetRoleOfGraphQLRequest(_ctx);
+            if (AuthorizationResolver.AreRoleAndOperationDefinedForEntity(EntityName, roleName, EntityActionOperation.Read)
+                && !AuthorizationResolver.AreColumnsAllowedForOperation(
+                    entityName: EntityName,
+                    roleName: roleName,
+                    operation: EntityActionOperation.Read,
+                    columns: new[] { fieldName }))
+            {
+                throw new DataApiBuilderException(
+                    message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                    statusCode: HttpStatusCode.Forbidden,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
             }
         }
 

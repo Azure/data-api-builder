@@ -529,6 +529,24 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
+        /// In validate-only mode, building the filter model is skipped for entities whose field maps
+        /// could not be built, so the recorded validation error is reported instead of a lookup failure.
+        /// </summary>
+        [TestMethod]
+        public void InitODataParser_SkipsModelWhenFieldMapsFailedInValidateOnlyMode()
+        {
+            MsSqlMetadataProvider provider = CreateProviderForFieldMaps("Id=id;PublicNote=b_owner;OwnerNote=B_OWNER", useMappings: false);
+            SetBaseField(provider, "_isValidateOnly", true);
+            SetBaseAutoProperty(provider, "SqlMetadataExceptions", new List<Exception>());
+            provider.EntityToDatabaseObject = new Dictionary<string, DatabaseObject> { ["Book"] = new DatabaseTable("dbo", "books") };
+            GetBaseMethod("GenerateExposedToBackingColumnMapUtil").Invoke(provider, new object[] { "Book" });
+
+            GetBaseMethod("InitODataParser").Invoke(provider, null);
+
+            Assert.AreEqual(1, provider.SqlMetadataExceptions.Count);
+        }
+
+        /// <summary>
         /// Distinct aliases and field names whose casing differs from the database column name
         /// produce maps in which every column resolves back to itself.
         /// </summary>

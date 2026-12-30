@@ -1650,6 +1650,13 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         private void InitODataParser()
         {
+            // In validate-only mode, entities whose field maps could not be built have already had
+            // their error recorded; the model cannot be built without those maps.
+            if (_isValidateOnly && EntityToDatabaseObject.Keys.Any(entityName => !EntityBackingColumnsToExposedNames.ContainsKey(entityName)))
+            {
+                return;
+            }
+
             _oDataParser.BuildModel(this);
         }
 

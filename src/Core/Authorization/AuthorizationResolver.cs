@@ -790,25 +790,34 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <exception cref="DataApiBuilderException"></exception>
     private static ResolvedDatabasePolicy GetPolicyWithClaimValues(string policy, Dictionary<string, List<Claim>> claimsInRequestContext)
     {
-        // Regex used to extract all claimTypes in policy. It finds all the substrings which are
-        // of the form @claims.*** where *** contains characters from a-zA-Z0-9._ .
-        string claimCharsRgx = @"@claims\.[a-zA-Z0-9_\.]*";
+        // Matches a string literal, an @claims.*** reference (*** contains characters from a-zA-Z0-9._),
+        // or the @item. directive. Matching literals first keeps their contents from being rewritten.
+        // A doubled (escaped) quote matches as two adjacent literals.
+        string policyTokenRgx = @"(?<literal>'[^']*'?)|(?<claim>@claims\.[a-zA-Z0-9_\.]*)|" + Regex.Escape(FIELD_PREFIX);
 
         Dictionary<string, object?> claimValues = new();
         int claimIndex = 0;
 
-        // Replace claim references with inert OData aliases. The raw values remain out of
-        // the policy URI and are later injected directly into the parsed AST.
-        string processedPolicy = Regex.Replace(policy, claimCharsRgx,
-            (claimTypeMatch) =>
+        // Replace claim references with inert OData aliases and remove @item. directives.
+        // The raw claim values remain out of the policy URI and are later injected directly into the parsed AST.
+        string processedPolicy = Regex.Replace(policy, policyTokenRgx,
+            (tokenMatch) =>
             {
+                if (tokenMatch.Groups["literal"].Success)
+                {
+                    return tokenMatch.Value;
+                }
+
+                if (!tokenMatch.Groups["claim"].Success)
+                {
+                    return string.Empty;
+                }
+
                 string claimAlias = $"@dabClaim{claimIndex++}";
-                claimValues.Add(claimAlias, GetClaimValueFromClaim(claimTypeMatch, claimsInRequestContext));
+                claimValues.Add(claimAlias, GetClaimValueFromClaim(tokenMatch, claimsInRequestContext));
                 return claimAlias;
             });
 
-        // Remove occurrences of @item. directives
-        processedPolicy = processedPolicy.Replace(FIELD_PREFIX, "");
         return new ResolvedDatabasePolicy(processedPolicy, claimValues);
     }
 

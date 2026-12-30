@@ -1430,6 +1430,47 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
         }
 
         /// <summary>
+        /// Validates that "@item." and "@claims." are only interpreted outside of string literals,
+        /// so that the values a policy compares against are preserved exactly as configured.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("@item.col1 eq 'literal/@item.col2'", "col1 eq 'literal/@item.col2'", 0,
+            DisplayName = "Field prefix inside a string literal is preserved")]
+        [DataRow("@item.col1 eq 'literal/@claims.userId'", "col1 eq 'literal/@claims.userId'", 0,
+            DisplayName = "Claim reference inside a string literal is preserved")]
+        [DataRow("@item.col1 eq 'it''s @item.col2' and @item.col2 eq @claims.userId",
+            "col1 eq 'it''s @item.col2' and col2 eq @dabClaim0", 1,
+            DisplayName = "Escaped quote inside a string literal")]
+        [DataRow("@item.col1 eq '''@item.col2''' or @claims.userId eq @item.col2",
+            "col1 eq '''@item.col2''' or @dabClaim0 eq col2", 1,
+            DisplayName = "Literal wrapped in escaped quotes")]
+        [DataRow("@item.col1 eq '' and @item.col2 eq @claims.userId", "col1 eq '' and col2 eq @dabClaim0", 1,
+            DisplayName = "Empty string literal")]
+        [DataRow("@item.col1 eq 'unterminated @item.col2", "col1 eq 'unterminated @item.col2", 0,
+            DisplayName = "Unterminated literal is left for the parser to reject")]
+        public void DbPolicy_StringLiteralsArePreserved(string policy, string expectedPolicy, int expectedClaimCount)
+        {
+            RuntimeConfig runtimeConfig = InitRuntimeConfig(
+                entityName: TEST_ENTITY,
+                roleName: TEST_ROLE,
+                operation: TEST_OPERATION,
+                includedCols: new HashSet<string> { "col1", "col2" },
+                databasePolicy: policy);
+            AuthorizationResolver authZResolver = AuthorizationHelpers.InitAuthorizationResolver(runtimeConfig);
+
+            Mock<HttpContext> context = new();
+            ClaimsIdentity identity = new(TEST_AUTHENTICATION_TYPE, TEST_CLAIMTYPE_NAME, AuthenticationOptions.ROLE_CLAIM_TYPE);
+            identity.AddClaim(new Claim("userId", "user", ClaimValueTypes.String));
+            context.Setup(x => x.User).Returns(new ClaimsPrincipal(identity));
+            context.Setup(x => x.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER]).Returns(TEST_ROLE);
+
+            ResolvedDatabasePolicy parsedPolicy = authZResolver.ResolveDBPolicy(TEST_ENTITY, TEST_ROLE, TEST_OPERATION, context.Object);
+
+            Assert.AreEqual(expectedPolicy, parsedPolicy.Policy);
+            Assert.AreEqual(expectedClaimCount, parsedPolicy.ClaimValues.Count);
+        }
+
+        /// <summary>
         /// Validates that a string claim is kept out of database authorization policy text and
         /// associated with an inert OData parameter alias. This prevents claim contents from
         /// being reinterpreted as policy syntax during URI parsing.

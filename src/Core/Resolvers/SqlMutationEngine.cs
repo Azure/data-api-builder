@@ -26,6 +26,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
+using MySqlConnector;
 
 namespace Azure.DataApiBuilder.Core.Resolvers
 {
@@ -2040,6 +2041,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             IQueryExecutor queryExecutor = _queryManagerFactory.GetQueryExecutor(sqlMetadataProvider.GetDatabaseType());
             string dataSourceName = _runtimeConfigProvider.GetConfig().GetDataSourceNameFromEntityName(entityName);
 
+            string prettyPrintPk = "<" + string.Join(", ", context.PrimaryKeyValuePairs.Select(
+                kv_pair => $"{kv_pair.Key}: {kv_pair.Value}"
+                )) + ">";
+            List<string> resultArguments = new() { prettyPrintPk, entityName };
+
             if (operationType is EntityActionOperation.Upsert)
             {
                 SqlUpsertQueryStructure upsertStructure = new(
@@ -2052,6 +2058,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     incrementalUpdate: false);
                 queryString = queryBuilder.Build(upsertStructure);
                 queryParameters = upsertStructure.Parameters;
+                if (queryBuilder is MySqlQueryBuilder mySqlBuilder &&
+                    !upsertStructure.IsFallbackToUpdate && upsertStructure.UpdateOperations.Count == 0)
+                {
+                    return await PerformMySqlKeyOnlyReplacementAsync(
+                        mySqlBuilder, queryExecutor, upsertStructure, queryString, dataSourceName, resultArguments);
+                }
             }
             else
             {
@@ -2067,17 +2079,53 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 queryParameters = upsertIncrementalStructure.Parameters;
             }
 
-            string prettyPrintPk = "<" + string.Join(", ", context.PrimaryKeyValuePairs.Select(
-                kv_pair => $"{kv_pair.Key}: {kv_pair.Value}"
-                )) + ">";
-
             return await queryExecutor.ExecuteQueryAsync(
                        queryString,
                        queryParameters,
                        queryExecutor.GetMultipleResultSetsIfAnyAsync,
                        dataSourceName,
                        GetHttpContext(),
-                       new List<string> { prettyPrintPk, entityName });
+                       resultArguments);
+        }
+
+        private async Task<DbResultSet?> PerformMySqlKeyOnlyReplacementAsync(
+            MySqlQueryBuilder queryBuilder,
+            IQueryExecutor queryExecutor,
+            SqlUpsertQueryStructure structure,
+            string insertQuery,
+            string dataSourceName,
+            List<string> resultArguments)
+        {
+            Task<DbResultSet?> ExecuteAsync(string query) => queryExecutor.ExecuteQueryAsync(
+                query, structure.Parameters, queryExecutor.GetMultipleResultSetsIfAnyAsync,
+                dataSourceName, GetHttpContext(), resultArguments);
+
+            try
+            {
+                return await ExecuteAsync(queryBuilder.BuildReplacementLookup(structure));
+            }
+            catch (DataApiBuilderException ex) when (ex.SubStatusCode == DataApiBuilderException.SubStatusCodes.ItemNotFound)
+            {
+                // No existing row matched the key; let the unique index arbitrate the insert.
+            }
+
+            try
+            {
+                return await ExecuteAsync(insertQuery);
+            }
+            catch (DataApiBuilderException duplicate) when (duplicate.InnerException is MySqlException { Number: 1062 })
+            {
+                try
+                {
+                    return await ExecuteAsync(queryBuilder.BuildReplacementLookup(structure, currentRead: true));
+                }
+                catch (DataApiBuilderException missing) when (missing.SubStatusCode == DataApiBuilderException.SubStatusCodes.ItemNotFound)
+                {
+                    // A different unique constraint failed; keep the original conflict.
+                }
+
+                throw;
+            }
         }
 
         private Dictionary<string, object?> PrepareParameters(RestRequestContext context)

@@ -81,13 +81,15 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
         /// <param name="customEntities">Test specific entities to be added to database.</param>
         /// <param name="isRestBodyStrict">When false, allows extraneous fields in REST request body.</param>
         /// <param name="hostMode">When specified, overrides the host mode of the test config.</param>
+        /// <param name="configureRuntime">Optional fixture-specific runtime configuration.</param>
         /// <returns></returns>
         protected async static Task InitializeTestFixture(
             List<string> customQueries = null,
             List<string[]> customEntities = null,
             bool isRestBodyStrict = true,
             string connectionStringOptions = null,
-            HostMode? hostMode = null)
+            HostMode? hostMode = null,
+            Func<RuntimeConfig, RuntimeConfig> configureRuntime = null)
         {
             TestHelper.SetupDatabaseEnvironment(DatabaseEngine);
 
@@ -152,6 +154,10 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
 
             // Add custom entities for the test, if any.
             runtimeConfig = AddCustomEntities(customEntities, runtimeConfig);
+            if (configureRuntime is not null)
+            {
+                runtimeConfig = configureRuntime(runtimeConfig);
+            }
 
             // Generate in memory runtime config provider that uses the config that we have modified
             RuntimeConfigProvider runtimeConfigProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(runtimeConfig);
@@ -465,6 +471,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
         /// in the actual error message to verify the test result. This is helpful when the actual error message is dynamic and changes
         /// on every single run of the test.</param>
         /// <param name="clientRoleHeader">The custom role in whose context the request will be executed.</param>
+        /// <param name="verifyHttpStatusCode">Whether to assert the HTTP status directly.</param>
         /// <returns></returns>
         protected static async Task SetupAndRunRestApiTest(
             string primaryKeyRoute,
@@ -486,7 +493,8 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
             int verifyNumRecords = -1,
             bool expectJson = true,
             bool isExpectedErrorMsgSubstr = false,
-            string clientRoleHeader = null)
+            string clientRoleHeader = null,
+            bool verifyHttpStatusCode = false)
         {
             // Create the rest endpoint using the path and entity name.
             string restEndPoint = restPath + "/" + entityNameOrPath;
@@ -578,6 +586,10 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests
 
             // Send request to the engine.
             HttpResponseMessage response = await HttpClient.SendAsync(request);
+            if (verifyHttpStatusCode)
+            {
+                Assert.AreEqual(expectedStatusCode, response.StatusCode, await response.Content.ReadAsStringAsync());
+            }
 
             // if an exception is expected we generate the correct error
             // The expected result should be a Query that confirms the result state

@@ -3,14 +3,18 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
+using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Service.Exceptions;
 using HotChocolate.Language;
+using Microsoft.AspNetCore.Http;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 
@@ -19,6 +23,111 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     [TestClass]
     public class BaseSqlQueryStructureHelperTests
     {
+        [DataTestMethod]
+        [TestCategory("Unit")]
+        [DataRow(false, false, DatabaseType.MSSQL)]
+        [DataRow(true, false, DatabaseType.MSSQL)]
+        [DataRow(false, false, DatabaseType.PostgreSQL)]
+        [DataRow(true, false, DatabaseType.PostgreSQL)]
+        [DataRow(false, false, DatabaseType.MySQL)]
+        [DataRow(true, false, DatabaseType.MySQL)]
+        [DataRow(false, false, DatabaseType.DWSQL)]
+        [DataRow(true, false, DatabaseType.DWSQL)]
+        [DataRow(false, true, DatabaseType.MSSQL)]
+        [DataRow(true, true, DatabaseType.MSSQL)]
+        public void RestUpdate_OmittedFields_OnlyNullifiesUpdateAuthorizedColumns(
+            bool upsert,
+            bool incrementalUpdate,
+            DatabaseType databaseType)
+        {
+            (TestSqlQueryStructure source, Mock<ISqlMetadataProvider> metadata) = CreateStructure(EntitySourceType.Table, false);
+            SourceDefinition definition = source.GetUnderlyingSourceDefinition();
+            definition.PrimaryKey.Add("id");
+            foreach (string column in new[] { "title", "notes", "protected", "unexposed", "computed" })
+            {
+                definition.Columns[column] = new ColumnDefinition(typeof(string))
+                {
+                    IsNullable = true,
+                    IsReadOnly = column == "computed"
+                };
+            }
+
+            metadata.Setup(x => x.GetDatabaseType()).Returns(databaseType);
+            metadata.Setup(x => x.TryGetBackingColumn("Book", It.IsAny<string>(), out It.Ref<string?>.IsAny))
+                .Returns((string _, string field, out string? name) =>
+                {
+                    name = field;
+                    return true;
+                });
+            metadata.Setup(x => x.TryGetExposedColumnName("Book", It.IsAny<string>(), out It.Ref<string?>.IsAny))
+                .Returns((string _, string field, out string? name) =>
+                {
+                    name = field == "notes" ? "publicNotes" : field;
+                    return field != "unexposed";
+                });
+
+            Mock<IAuthorizationResolver> authorization = new();
+            authorization.Setup(x => x.ResolveDBPolicy(
+                "Book", "writer", It.IsAny<EntityActionOperation>(), It.IsAny<HttpContext>()))
+                .Returns(ResolvedDatabasePolicy.Empty);
+            authorization.Setup(x => x.AreColumnsAllowedForOperation(
+                "Book", "writer", EntityActionOperation.Update, It.IsAny<IEnumerable<string>>()))
+                .Returns((string _, string _, EntityActionOperation _, IEnumerable<string> fields) =>
+                    fields.All(field => field is "title" or "publicNotes"));
+
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = "writer";
+            Dictionary<string, object?> mutationParams = new() { ["id"] = 1, ["title"] = "Updated title" };
+            BaseSqlQueryStructure structure;
+            List<Predicate> operations;
+            if (upsert)
+            {
+                SqlUpsertQueryStructure upsertStructure = new(
+                    "Book", metadata.Object, authorization.Object, null!, mutationParams, incrementalUpdate, httpContext);
+                structure = upsertStructure;
+                operations = upsertStructure.UpdateOperations;
+                CollectionAssert.AreEquivalent(new[] { "id", "title" }, upsertStructure.InsertColumns);
+            }
+            else
+            {
+                SqlUpdateStructure updateStructure = new(
+                    "Book", metadata.Object, authorization.Object, null!, mutationParams, httpContext, incrementalUpdate);
+                structure = updateStructure;
+                operations = updateStructure.UpdateOperations;
+            }
+
+            string[] expectedColumns = incrementalUpdate ? new[] { "title" } : new[] { "title", "notes" };
+            CollectionAssert.AreEquivalent(expectedColumns, operations.Select(operation => operation.Left!.AsColumn()!.ColumnName).ToArray());
+            Assert.AreEqual(incrementalUpdate ? 2 : 3, structure.Parameters.Count);
+            if (!incrementalUpdate)
+            {
+                Predicate notesAssignment = operations.Single(operation => operation.Left!.AsColumn()!.ColumnName == "notes");
+                Assert.IsNull(structure.Parameters[notesAssignment.Right.AsString()!].Value);
+                authorization.Verify(x => x.AreColumnsAllowedForOperation(
+                    "Book", "writer", EntityActionOperation.Update,
+                    It.Is<IEnumerable<string>>(fields => fields.SequenceEqual(new[] { "publicNotes" }))), Times.Once);
+            }
+        }
+
+        [DataTestMethod]
+        [TestCategory("Unit")]
+        [DataRow(null)]
+        [DataRow("")]
+        [DataRow(" ")]
+        public void AddNullifiedUnspecifiedFields_MissingRole_RejectsBeforeCreatingParameters(string? role)
+        {
+            (TestSqlQueryStructure structure, _) = CreateStructure(EntitySourceType.Table, false);
+            DefaultHttpContext httpContext = new();
+            if (role is not null)
+            {
+                httpContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = role;
+            }
+
+            Assert.ThrowsException<DataApiBuilderException>(() => structure.AddNullifiedUnspecifiedFields(
+                new List<string> { "id" }, new List<Predicate>(), structure.GetUnderlyingSourceDefinition(), httpContext));
+            Assert.AreEqual(0, structure.Parameters.Count);
+        }
+
         [DataTestMethod]
         [DataRow("text", typeof(string), "text")]
         [DataRow("255", typeof(byte), (byte)255)]

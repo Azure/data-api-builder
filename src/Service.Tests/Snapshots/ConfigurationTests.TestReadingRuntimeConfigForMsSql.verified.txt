@@ -499,6 +499,28 @@
             ]
           },
           {
+            Role: test_role_with_excluded_update_field,
+            Actions: [
+              {
+                Action: Update,
+                Fields: {
+                  Exclude: [
+                    categoryName
+                  ]
+                }
+              },
+              {
+                Action: Create
+              },
+              {
+                Action: Read
+              },
+              {
+                Action: Delete
+              }
+            ]
+          },
+          {
             Role: test_role_with_policy_excluded_fields,
             Actions: [
               {

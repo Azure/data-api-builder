@@ -757,6 +757,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             foreach (ISelectionNode node in selections)
             {
+                if (node is IHasDirectives selection && !IsSelectionIncluded(selection.Directives))
+                {
+                    continue;
+                }
+
                 if (node.Kind == SyntaxKind.FragmentSpread)
                 {
                     if (_ctx == null)
@@ -776,14 +781,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         .First();
 
                     AddGraphQLFields(fragmentDocumentNode.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind == SyntaxKind.InlineFragment)
                 {
                     InlineFragmentNode inlineFragment = (InlineFragmentNode)node;
                     AddGraphQLFields(inlineFragment.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind != SyntaxKind.Field)
@@ -879,6 +884,31 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               tableAlias: subqueryAlias));
                 }
             }
+        }
+
+        private bool IsSelectionIncluded(IReadOnlyList<DirectiveNode> directives)
+        {
+            foreach (DirectiveNode directive in directives)
+            {
+                string directiveName = directive.Name.Value;
+                if (directiveName is not ("skip" or "include"))
+                {
+                    continue;
+                }
+
+                IValueNode? condition = directive.Arguments.First(argument => argument.Name.Value == "if").Value;
+                if (condition is VariableNode variable)
+                {
+                    condition = _ctx?.Variables.GetValue<IValueNode>(variable.Name.Value);
+                }
+
+                if (condition is BooleanValueNode boolean && boolean.Value == (directiveName == "skip"))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private void ValidateReadAccessToField(string fieldName, string backingColumn)

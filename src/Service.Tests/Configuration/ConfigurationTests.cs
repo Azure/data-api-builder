@@ -3524,6 +3524,17 @@ type Moon {
             Assert.AreEqual(1, items.GetArrayLength(), $"Unexpected response: {authenticatedResponse}");
             Assert.AreEqual(1, items[0].GetProperty("id").GetInt32());
 
+            JsonElement fragmentResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "{ books { items { ...BookSummary title } } } fragment BookSummary on book { id }",
+                queryName: "books",
+                authToken: AuthTestHelper.CreateAppServiceEasyAuthToken(),
+                clientRoleHeader: AuthorizationResolver.ROLE_AUTHENTICATED);
+
+            Assert.AreEqual(items[0].GetProperty("title").GetString(),
+                fragmentResponse.GetProperty("items")[0].GetProperty("title").GetString());
+
             string readerToken = AuthTestHelper.CreateAppServiceEasyAuthToken(
                 additionalClaims: new[] { new AppServiceClaim { Val = "reader", Typ = ClaimTypes.Role } });
 
@@ -3539,6 +3550,19 @@ type Moon {
             Assert.AreEqual(JsonValueKind.Object, readerAllowedResponse.ValueKind, $"Unexpected response: {readerAllowedResponse}");
             Assert.IsTrue(readerAllowedResponse.GetProperty("items").GetArrayLength() > 1);
 
+            JsonElement conditionalResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "query($showTitle: Boolean!) { books { items { id ...BookDetails @include(if: $showTitle) } } } fragment BookDetails on book { title }",
+                queryName: "books",
+                variables: new() { ["showTitle"] = false },
+                authToken: readerToken,
+                clientRoleHeader: "reader");
+
+            JsonElement conditionalItems = conditionalResponse.GetProperty("items");
+            Assert.AreEqual(readerAllowedResponse.GetProperty("items").GetArrayLength(), conditionalItems.GetArrayLength());
+            Assert.IsFalse(conditionalItems[0].TryGetProperty("title", out _));
+
             JsonElement readerDeniedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
                 client,
                 configProvider,
@@ -3549,6 +3573,19 @@ type Moon {
 
             SqlTestHelper.TestForErrorInGraphQLResponse(
                 response: readerDeniedResponse.ToString(),
+                message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                statusCode: $"{DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed}");
+
+            JsonElement readerFragmentDeniedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                client,
+                configProvider,
+                query: "{ books { items { ... on book { id } title } } }",
+                queryName: "books",
+                authToken: readerToken,
+                clientRoleHeader: "reader");
+
+            SqlTestHelper.TestForErrorInGraphQLResponse(
+                response: readerFragmentDeniedResponse.ToString(),
                 message: DataApiBuilderException.AUTHORIZATION_FAILURE,
                 statusCode: $"{DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed}");
         }

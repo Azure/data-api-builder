@@ -223,6 +223,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string columnsToBeReturned =
                 MakeOutputColumns(structure.OutputColumns, isUpdateTriggerEnabled ? string.Empty : OutputQualifier.Inserted.ToString(), sourceDefinition);
 
+            if (structure.UpdateOperations.Count == 0)
+            {
+                string columns = MakeOutputColumns(structure.OutputColumns, string.Empty, sourceDefinition);
+                return $"SELECT {columns} FROM {tableName} WHERE {predicates};";
+            }
+
             StringBuilder updateQuery = new($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} ");
 
             // If a trigger is enabled on the entity, we cannot use OUTPUT clause to return the record.
@@ -282,7 +288,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Predicates by virtue of PK + database policy.
             string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
 
-            string updateOperations = Build(structure.UpdateOperations, ", ");
             string columnsToBeReturned =
                 MakeOutputColumns(structure.OutputColumns, isUpdateTriggerEnabled ? string.Empty : OutputQualifier.Inserted.ToString(), sourceDefinition);
             // Insert-capable upserts must serialize the existence decision with competing upserts for
@@ -305,22 +310,25 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Query to update record (if there exists one for given PK).
             StringBuilder updateQuery = new(
                 $"IF @ROWS_TO_UPDATE = 1 " +
-                $"BEGIN " +
-                $"UPDATE {tableName} " +
-                $"SET {updateOperations} ");
+                $"BEGIN ");
 
-            if (isUpdateTriggerEnabled)
+            if (structure.UpdateOperations.Count == 0)
+            {
+                string columns = MakeOutputColumns(structure.OutputColumns, string.Empty, sourceDefinition);
+                updateQuery.Append($"SELECT {columns} FROM {tableName} WHERE {updatePredicates};");
+            }
+            else if (isUpdateTriggerEnabled)
             {
                 // If a trigger is enabled on the entity, we cannot use OUTPUT clause to return the record.
                 // In such a case, we will use a subsequent select query to get the record. By the time the subsequent select executes,
                 // the trigger would have already executed and we get the data as it is present in the table.
-                updateQuery.Append($"WHERE {updatePredicates};");
+                updateQuery.Append($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} WHERE {updatePredicates};");
                 string subsequentSelect = $"SELECT {columnsToBeReturned} FROM {tableName} WHERE {updatePredicates};";
                 updateQuery.Append(subsequentSelect);
             }
             else
             {
-                updateQuery.Append($"OUTPUT {columnsToBeReturned} WHERE {updatePredicates};");
+                updateQuery.Append($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} OUTPUT {columnsToBeReturned} WHERE {updatePredicates};");
             }
 
             // End the IF block.

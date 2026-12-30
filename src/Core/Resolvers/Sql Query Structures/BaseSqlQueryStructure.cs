@@ -16,7 +16,9 @@ using Azure.DataApiBuilder.Service.Services;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Primitives;
 using Microsoft.OData.UriParser;
+using static Azure.DataApiBuilder.Core.Authorization.AuthorizationResolver;
 
 namespace Azure.DataApiBuilder.Core.Resolvers
 {
@@ -113,18 +115,31 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         /// <summary>
         /// For UPDATE (OVERWRITE) operation
-        /// Adds result of (SourceDefinition.Columns minus MutationFields) to UpdateOperations with null values
+        /// Adds omitted, update-authorized fields to UpdateOperations with null values.
+        /// Omitted fields without update permission or an exposed name retain their stored values.
         /// There will not be any columns leftover that are PK, since they are handled in request validation.
         /// </summary>
         /// <param name="leftoverSchemaColumns"></param>
         /// <param name="updateOperations">List of Predicates representing UpdateOperations.</param>
         /// <param name="sourceDefinition">The definition for the entity (table/view).</param>
+        /// <param name="httpContext">Request context containing the caller's validated role.</param>
         public void AddNullifiedUnspecifiedFields(
             List<string> leftoverSchemaColumns,
             List<Predicate> updateOperations,
-            SourceDefinition sourceDefinition)
+            SourceDefinition sourceDefinition,
+            HttpContext httpContext)
         {
-            //result of adding (SourceDefinition.Columns - MutationFields) to UpdateOperations
+            if (!httpContext.Request.Headers.TryGetValue(CLIENT_ROLE_HEADER, out StringValues roleHeader)
+                || roleHeader.Count != 1
+                || string.IsNullOrWhiteSpace(roleHeader.ToString()))
+            {
+                throw new DataApiBuilderException(
+                    message: "No valid ClientRoleHeader found in request context.",
+                    statusCode: HttpStatusCode.Forbidden,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+            }
+
+            string clientRole = roleHeader.ToString();
             foreach (string leftoverColumn in leftoverSchemaColumns)
             {
                 // If the left over column is a read-only column,
@@ -134,16 +149,21 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     continue;
                 }
 
-                else
+                if (!MetadataProvider.TryGetExposedColumnName(EntityName, leftoverColumn, out string? exposedColumn)
+                    || string.IsNullOrWhiteSpace(exposedColumn)
+                    || !AuthorizationResolver.AreColumnsAllowedForOperation(
+                        EntityName, clientRole, EntityActionOperation.Update, new[] { exposedColumn }))
                 {
-                    Predicate predicate = new(
-                        new PredicateOperand(new Column(tableSchema: DatabaseObject.SchemaName, tableName: DatabaseObject.Name, leftoverColumn)),
-                        PredicateOperation.Equal,
-                        new PredicateOperand($"{MakeDbConnectionParam(value: null, leftoverColumn)}")
-                    );
-
-                    updateOperations.Add(predicate);
+                    continue;
                 }
+
+                Predicate predicate = new(
+                    new PredicateOperand(new Column(tableSchema: DatabaseObject.SchemaName, tableName: DatabaseObject.Name, leftoverColumn)),
+                    PredicateOperation.Equal,
+                    new PredicateOperand($"{MakeDbConnectionParam(value: null, leftoverColumn)}")
+                );
+
+                updateOperations.Add(predicate);
             }
         }
 

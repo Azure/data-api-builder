@@ -440,7 +440,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         public static async Task SetupAsync(TestContext context)
         {
             DatabaseEngine = TestCategory.POSTGRESQL;
-            await InitializeTestFixture();
+            await InitializeTestFixture(configureRuntime: ConfigureKeyOnlyPut);
         }
 
         #endregion

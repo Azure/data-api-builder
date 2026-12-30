@@ -828,6 +828,23 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                             subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
                     }
 
+                    // Fragment expansion plus continue can surface the same relationship twice in one
+                    // selection set. Hot Chocolate merges those for execution; walk and merge here so
+                    // PaginationMetadata.Subqueries does not throw on duplicate keys.
+                    if (TryGetJoinSubqueryForRelationshipField(fieldName, out SqlQueryStructure? existingSubquery))
+                    {
+                        existingSubquery!.AddGraphQLFields(field.SelectionSet!.Selections, runtimeConfigProvider);
+                        foreach (KeyValuePair<string, DbConnectionParam> parameter in existingSubquery.Parameters)
+                        {
+                            if (!Parameters.ContainsKey(parameter.Key))
+                            {
+                                Parameters.Add(parameter.Key, parameter.Value);
+                            }
+                        }
+
+                        continue;
+                    }
+
                     IDictionary<string, object?> subqueryParams = ExecutionHelper.GetParametersFromSchemaAndQueryFields(subschemaField, field, _ctx.Variables);
                     SqlQueryStructure subquery = new(
                         _ctx,
@@ -878,6 +895,26 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               tableAlias: subqueryAlias));
                 }
             }
+        }
+
+        /// <summary>
+        /// Returns the join subquery already registered for a relationship field selection.
+        /// </summary>
+        private bool TryGetJoinSubqueryForRelationshipField(string relationshipFieldName, out SqlQueryStructure? subquery)
+        {
+            subquery = null;
+            foreach (LabelledColumn column in Columns)
+            {
+                if (column.Label == relationshipFieldName
+                    && column.ColumnName == DATA_IDENT
+                    && column.TableAlias is not null
+                    && JoinQueries.TryGetValue(column.TableAlias, out subquery))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

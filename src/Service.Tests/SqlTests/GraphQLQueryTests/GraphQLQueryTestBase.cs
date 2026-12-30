@@ -1697,6 +1697,36 @@ query {
                 response.GetProperty("publishers").GetProperty("name").GetString());
         }
 
+        /// <summary>
+        /// When a directive-bearing inline fragment and a following sibling both select the same
+        /// relationship with different child fields, both selections must be merged (not deduplicated
+        /// by keeping only the first).
+        /// </summary>
+        [TestMethod]
+        public async Task QueryWithInlineFragmentIncludeDirectiveAndOverlappingRelationshipSelection()
+        {
+            string query = @"
+query {
+    book_by_pk(id: 1) {
+        ... on book @include(if: true) {
+            publishers {
+                name
+            }
+        }
+        publishers {
+            id
+        }
+    }
+}
+";
+
+            JsonElement response = await ExecuteGraphQLRequestAsync(query, "book_by_pk", false);
+
+            JsonElement publishers = response.GetProperty("publishers");
+            Assert.AreEqual(1, publishers.GetProperty("id").GetInt32());
+            Assert.AreEqual("Big Company", publishers.GetProperty("name").GetString());
+        }
+
         [TestMethod]
         public async Task GraphQLQueryWithMultipleOfTheSameFieldReturnsFieldOnce()
         {

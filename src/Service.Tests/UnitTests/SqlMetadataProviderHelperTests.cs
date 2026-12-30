@@ -524,26 +524,29 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(1, provider.SqlMetadataExceptions.Count);
             DataApiBuilderException exception = (DataApiBuilderException)provider.SqlMetadataExceptions[0];
             Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, exception.SubStatusCode);
-            Assert.IsFalse(GetMap(provider, "EntityBackingColumnsToExposedNames").ContainsKey("Book"));
-            Assert.IsFalse(GetMap(provider, "EntityExposedNamesToBackingColumnNames").ContainsKey("Book"));
+            // Identity maps are published so later validation steps run and report the recorded error.
+            foreach (string column in new[] { "Id", "PublicNote", "OwnerNote" })
+            {
+                Assert.IsTrue(provider.TryGetExposedColumnName("Book", column, out string? exposed));
+                Assert.AreEqual(column, exposed);
+            }
         }
 
         /// <summary>
-        /// In validate-only mode, building the filter model is skipped for entities whose field maps
-        /// could not be built, so the recorded validation error is reported instead of a lookup failure.
+        /// Legacy mappings that fields precedence leaves unused do not change the maps and are not rejected.
         /// </summary>
         [TestMethod]
-        public void InitODataParser_SkipsModelWhenFieldMapsFailedInValidateOnlyMode()
+        public void GenerateExposedToBackingColumnMap_IgnoresLegacyMappingsOverriddenByFields()
         {
-            MsSqlMetadataProvider provider = CreateProviderForFieldMaps("Id=id;PublicNote=b_owner;OwnerNote=B_OWNER", useMappings: false);
-            SetBaseField(provider, "_isValidateOnly", true);
-            SetBaseAutoProperty(provider, "SqlMetadataExceptions", new List<Exception>());
-            provider.EntityToDatabaseObject = new Dictionary<string, DatabaseObject> { ["Book"] = new DatabaseTable("dbo", "books") };
+            MsSqlMetadataProvider provider = CreateProviderForFieldMaps(
+                "Id=bookId;PublicNote=publicNote", useMappings: false, legacyMappings: "Id=publicNote");
+
             GetBaseMethod("GenerateExposedToBackingColumnMapUtil").Invoke(provider, new object[] { "Book" });
 
-            GetBaseMethod("InitODataParser").Invoke(provider, null);
-
-            Assert.AreEqual(1, provider.SqlMetadataExceptions.Count);
+            Assert.IsTrue(provider.TryGetExposedColumnName("Book", "Id", out string? exposedId));
+            Assert.AreEqual("bookId", exposedId);
+            Assert.IsTrue(provider.TryGetBackingColumn("Book", "publicNote", out string? backing));
+            Assert.AreEqual("PublicNote", backing);
         }
 
         /// <summary>
@@ -568,7 +571,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             }
         }
 
-        private static MsSqlMetadataProvider CreateProviderForFieldMaps(string fieldSpec, bool useMappings)
+        private static MsSqlMetadataProvider CreateProviderForFieldMaps(string fieldSpec, bool useMappings, string? legacyMappings = null)
         {
             List<(string Name, string Alias)> pairs = new();
             foreach (string pair in fieldSpec.Split(';'))
@@ -593,6 +596,16 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 foreach ((string name, string alias) in pairs)
                 {
                     fields.Add(new FieldMetadata { Name = name, Alias = alias });
+                }
+
+                if (legacyMappings is not null)
+                {
+                    mappings = new Dictionary<string, string>();
+                    foreach (string pair in legacyMappings.Split(';'))
+                    {
+                        string[] parts = pair.Split('=');
+                        mappings[parts[0]] = parts[1];
+                    }
                 }
             }
 

@@ -1556,7 +1556,12 @@ namespace Azure.DataApiBuilder.Core.Services
                     {
                         string backing = kvp.Key;
                         string exposed = kvp.Value;
-                        EnsureUnambiguousFieldMapping(entityName, backing, exposed, backToExposed, exposedToBack);
+
+                        // Entries that fields precedence leaves unused cannot change the maps.
+                        if (!backToExposed.ContainsKey(backing) || !exposedToBack.ContainsKey(exposed))
+                        {
+                            EnsureUnambiguousFieldMapping(entityName, backing, exposed, backToExposed, exposedToBack);
+                        }
 
                         // If fields already provided an alias for this backing column, keep fields precedence.
                         if (!backToExposed.ContainsKey(backing))
@@ -1599,6 +1604,29 @@ namespace Azure.DataApiBuilder.Core.Services
             catch (Exception e)
             {
                 HandleOrRecordException(e);
+
+                // Only reached in validate-only mode: publish identity maps so that later validation
+                // steps can run and report the recorded error instead of failing on missing maps.
+                PublishIdentityFieldMaps(entityName);
+            }
+        }
+
+        private void PublishIdentityFieldMaps(string entityName)
+        {
+            try
+            {
+                Dictionary<string, string> identityMap = new(StringComparer.OrdinalIgnoreCase);
+                foreach (string column in GetSourceDefinition(entityName).Columns.Keys)
+                {
+                    identityMap[column] = column;
+                }
+
+                EntityBackingColumnsToExposedNames[entityName] = identityMap;
+                EntityExposedNamesToBackingColumnNames[entityName] = new Dictionary<string, string>(identityMap, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception)
+            {
+                // The entity's source definition is unavailable; the original error is already recorded.
             }
         }
 
@@ -1650,13 +1678,6 @@ namespace Azure.DataApiBuilder.Core.Services
         /// </summary>
         private void InitODataParser()
         {
-            // In validate-only mode, entities whose field maps could not be built have already had
-            // their error recorded; the model cannot be built without those maps.
-            if (_isValidateOnly && EntityToDatabaseObject.Keys.Any(entityName => !EntityBackingColumnsToExposedNames.ContainsKey(entityName)))
-            {
-                return;
-            }
-
             _oDataParser.BuildModel(this);
         }
 

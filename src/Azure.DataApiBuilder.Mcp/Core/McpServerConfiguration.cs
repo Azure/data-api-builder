@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 using System.Text.Json;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Utils;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
@@ -30,9 +32,14 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     throw new InvalidOperationException("Tool registry is not available.");
                 }
 
+                HttpContext? httpContext = request.Services?.GetService<IHttpContextAccessor>()?.HttpContext;
+                IAuthorizationResolver? authorizationResolver = request.Services?.GetService<IAuthorizationResolver>();
+
                 return ValueTask.FromResult(new ListToolsResult
                 {
-                    Tools = toolRegistry.GetAdvertisedTools().ToList()
+                    Tools = toolRegistry
+                        .GetAdvertisedTools(tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver))
+                        .ToList()
                 });
             })
             .WithCallToolHandler(async (RequestContext<CallToolRequestParams> request, CancellationToken ct) =>

@@ -13,6 +13,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
@@ -21,6 +22,8 @@ using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Mcp.Core;
 using Azure.DataApiBuilder.Mcp.Model;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -85,7 +88,20 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                     NullLogger<McpToolRegistryRefreshService>.Instance,
                     hotReloadEventHandler);
                 refreshService.EnsureInitialized();
+                // Mirror the stdio host, which always supplies a role (default "anonymous") and a resolver.
+                Mock<IAuthorizationResolver> authorizationResolver = new();
+                authorizationResolver
+                    .Setup(resolver => resolver.IsValidRoleContext(It.IsAny<HttpContext>()))
+                    .Returns(true);
+                authorizationResolver
+                    .Setup(resolver => resolver.AreRoleAndOperationDefinedForEntity(
+                        "GetBook", "anonymous", EntityActionOperation.Execute))
+                    .Returns(true);
                 using ServiceProvider serviceProvider = new ServiceCollection()
+                    .AddSingleton(authorizationResolver.Object)
+                    .AddSingleton<IConfiguration>(new ConfigurationBuilder()
+                        .AddInMemoryCollection(new Dictionary<string, string?> { ["MCP:Role"] = "anonymous" })
+                        .Build())
                     .AddSingleton(stdoutWriter)
                     .AddSingleton<IMcpStdioToolListChangedNotifier>(notifier)
                     .AddSingleton(configProvider.Object)

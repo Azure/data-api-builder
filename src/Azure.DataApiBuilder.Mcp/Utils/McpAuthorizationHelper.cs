@@ -4,6 +4,8 @@
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Authorization;
+using Azure.DataApiBuilder.Mcp.Core;
+using Azure.DataApiBuilder.Mcp.Model;
 using Microsoft.AspNetCore.Http;
 
 namespace Azure.DataApiBuilder.Mcp.Utils
@@ -66,6 +68,27 @@ namespace Azure.DataApiBuilder.Mcp.Utils
 
             effectiveRole = roleHeader;
             return true;
+        }
+
+        /// <summary>
+        /// Determines whether a tool is included in <c>tools/list</c> for the current role.
+        /// Stored-procedure custom tools require the same Execute permission as their invocation.
+        /// Other tools are always listed.
+        /// </summary>
+        internal static bool IsToolListable(
+            IMcpTool tool,
+            HttpContext? httpContext,
+            IAuthorizationResolver? authorizationResolver)
+        {
+            if (tool is not DynamicCustomTool customTool)
+            {
+                return true;
+            }
+
+            return authorizationResolver is not null
+                && ValidateRoleContext(httpContext, authorizationResolver, out _)
+                && TryResolveAuthorizedRole(
+                    httpContext!, authorizationResolver, customTool.EntityName, EntityActionOperation.Execute, out _, out _);
         }
 
         /// <summary>

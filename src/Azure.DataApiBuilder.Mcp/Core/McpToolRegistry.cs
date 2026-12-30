@@ -128,7 +128,23 @@ namespace Azure.DataApiBuilder.Mcp.Core
         /// </remarks>
         public IReadOnlyList<Tool> GetAdvertisedTools()
         {
+            return CloneAdvertisedTools(Volatile.Read(ref _snapshot));
+        }
+
+        /// <summary>
+        /// Gets the advertised metadata for the tools accepted by <paramref name="isVisible"/>.
+        /// Metadata and tool instances come from the same snapshot.
+        /// </summary>
+        internal IReadOnlyList<Tool> GetAdvertisedTools(Func<IMcpTool, bool> isVisible)
+        {
             McpToolRegistrySnapshot snapshot = Volatile.Read(ref _snapshot);
+            return CloneAdvertisedTools(snapshot)
+                .Where(metadata => isVisible(snapshot.Tools[metadata.Name]))
+                .ToList();
+        }
+
+        private static Tool[] CloneAdvertisedTools(McpToolRegistrySnapshot snapshot)
+        {
             return JsonSerializer.Deserialize<Tool[]>(
                 snapshot.DiscoveryJson,
                 _discoveryJsonOptions)

@@ -12,6 +12,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
@@ -22,6 +23,7 @@ using Azure.DataApiBuilder.Core.Telemetry;
 using Azure.DataApiBuilder.Mcp.Core;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Telemetry;
+using Azure.DataApiBuilder.Service.Tests.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -397,6 +399,31 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(1, ParseResponses(output).Length);
         }
 
+        [DataTestMethod]
+        [DataRow("anonymous", "public_proc", DisplayName = "Anonymous")]
+        [DataRow("admin", "admin_proc,public_proc", DisplayName = "Named role")]
+        [DataRow(null, "", DisplayName = "No configured role")]
+        public async Task RunAsync_ListToolsListsOnlyCustomToolsExecutableByRole(string? role, string expectedCustomTools)
+        {
+            (RuntimeConfig config, McpToolRegistry registry) = McpServerConfigurationTests.CreateCustomToolRegistry();
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["MCP:Role"] = role })
+                .Build();
+            (McpStdioServer server, StringWriter output, _) = CreateServer(
+                Request(id: 1, method: "tools/list") + Environment.NewLine,
+                registry: registry,
+                configuration: configuration,
+                authorizationResolver: AuthorizationHelpers.InitAuthorizationResolver(config));
+
+            await server.RunAsync(CancellationToken.None);
+
+            IEnumerable<string?> names = ParseResponses(output).Single()
+                .GetProperty("result").GetProperty("tools")
+                .EnumerateArray()
+                .Select(tool => tool.GetProperty("name").GetString());
+            Assert.AreEqual(expectedCustomTools, string.Join(',', names));
+        }
+
         private static (McpStdioServer Server, StringWriter Output, IServiceProvider Services) CreateServer(
             string input,
             McpToolRegistry? registry = null,
@@ -404,7 +431,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             IConfiguration? configuration = null,
             ILogLevelController? logLevelController = null,
             IMcpLogNotificationWriter? notificationWriter = null,
-            IHttpContextAccessor? httpContextAccessor = null)
+            IHttpContextAccessor? httpContextAccessor = null,
+            IAuthorizationResolver? authorizationResolver = null)
         {
             registry ??= new McpToolRegistry();
             StringWriter output = new();
@@ -428,6 +456,11 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             if (httpContextAccessor is not null)
             {
                 services.AddSingleton(httpContextAccessor);
+            }
+
+            if (authorizationResolver is not null)
+            {
+                services.AddSingleton(authorizationResolver);
             }
 
             IServiceProvider serviceProvider = services.BuildServiceProvider();

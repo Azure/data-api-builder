@@ -47,6 +47,13 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
             },
             {
+                "PutOne_Update_PreservesExcludedRequiredField_Test",
+                $"SELECT [categoryid], [pieceid], [categoryName], [piecesAvailable], [piecesRequired] " +
+                $"FROM {_Composite_NonAutoGenPK_TableName} WHERE [categoryid] = 1 AND [pieceid] = 1 " +
+                $"AND [categoryName] = 'SciFi' AND [piecesAvailable] = 5 AND [piecesRequired] = 6 " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
                 "PutOne_Update_IfMatchHeaders_Test",
                 $"SELECT * FROM { _integrationTableName } " +
                 $"WHERE id = 1 AND title = 'The Return of the King' " +
@@ -123,6 +130,12 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
                 "PutOneUpdateWithRowversionFieldMissingFromRequestBody",
                 $"SELECT * FROM {_tableWithReadOnlyFields } WHERE [id] = 1 AND [book_name] = 'Another Awesome Book' " +
                 $"AND [copies_sold] = 100 AND [last_sold_on] is NULL AND [last_sold_on_date] is NULL AND [row_version] is NOT NULL " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
+            },
+            {
+                "PutOneUpdateWithHiddenPeriodColumns",
+                $"SELECT [id], [name] FROM temporal_geometry_type_table " +
+                $"WHERE [id] = 1 AND [name] = 'Renamed collar' " +
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
             },
             {
@@ -305,7 +318,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         public static async Task SetupAsync(TestContext context)
         {
             DatabaseEngine = TestCategory.MSSQL;
-            await InitializeTestFixture();
+            await InitializeTestFixture(configureRuntime: ConfigureKeyOnlyPut);
         }
 
         /// <summary>
@@ -328,8 +341,31 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         }
 
         /// <summary>
+        /// PUT nulls the writable columns a request leaves out, so on this temporal table, which also has a skipped
+        /// geometry column, it succeeds only if the HIDDEN period columns stay out of the entity's columns.
+        /// </summary>
+        [TestMethod]
+        public async Task PutOneWithHiddenPeriodColumnsInTemporalTable()
+        {
+            string requestBody = @"
+            {
+                ""name"": ""Renamed collar""
+            }";
+
+            await SetupAndRunRestApiTest(
+                    primaryKeyRoute: "id/1",
+                    queryString: null,
+                    entityNameOrPath: "TemporalGeometryType",
+                    sqlQuery: GetQuery("PutOneUpdateWithHiddenPeriodColumns"),
+                    operationType: EntityActionOperation.Upsert,
+                    requestBody: requestBody,
+                    expectedStatusCode: HttpStatusCode.OK
+                );
+        }
+
+        /// <summary>
         /// Test to validate successful execution of a request when a rowversion field is missing from the request body.
-        /// In such a case, we don't attempt to NULL out rowversion field (as per PUT semantics) but instead skip updating/inserting the field. 
+        /// In such a case, we don't attempt to NULL out rowversion field (as per PUT semantics) but instead skip updating/inserting the field.
         /// </summary>
         [TestMethod]
         public async Task PutOneWithRowversionFieldMissingFromRequestBody()
@@ -528,6 +564,52 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
         {
             return $"Cannot insert the value NULL into column 'piecesRequired', " +
                    $"table '{DatabaseName}.dbo.stocks'; column does not allow nulls. UPDATE fails.";
+        }
+
+        [TestMethod]
+        public async Task PutOne_Update_PreservesExcludedRequiredField()
+        {
+            const string requestBody = """
+                {
+                    "piecesAvailable": 5,
+                    "piecesRequired": 6
+                }
+                """;
+
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "categoryid/1/pieceid/1",
+                queryString: null,
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: GetQuery("PutOne_Update_PreservesExcludedRequiredField_Test"),
+                operationType: EntityActionOperation.Upsert,
+                requestBody: requestBody,
+                expectedStatusCode: HttpStatusCode.OK,
+                clientRoleHeader: "test_role_with_excluded_update_field");
+        }
+
+        [TestMethod]
+        public async Task PutOne_Insert_StillRequiresExcludedRequiredField()
+        {
+            const string requestBody = """
+                {
+                    "piecesAvailable": 4,
+                    "piecesRequired": 6
+                }
+                """;
+
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "categoryid/3/pieceid/9",
+                queryString: null,
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: string.Empty,
+                operationType: EntityActionOperation.Upsert,
+                requestBody: requestBody,
+                exceptionExpected: true,
+                expectedErrorMessage: "Cannot insert the value NULL into column 'categoryName'",
+                expectedStatusCode: HttpStatusCode.BadRequest,
+                expectedSubStatusCode: DataApiBuilderException.SubStatusCodes.DatabaseOperationFailed.ToString(),
+                isExpectedErrorMsgSubstr: true,
+                clientRoleHeader: "test_role_with_excluded_update_field");
         }
 
         /// <inheritdoc/>

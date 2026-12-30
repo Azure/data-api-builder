@@ -103,7 +103,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                    structure.GetDbPolicyForOperation(EntityActionOperation.Update),
                                    Build(structure.Predicates));
 
-            return $"UPDATE {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
+            string tableName = $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}";
+            if (structure.UpdateOperations.Count == 0)
+            {
+                return $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {predicates};";
+            }
+
+            return $"UPDATE {tableName} " +
                     $"SET {Build(structure.UpdateOperations, ", ")} " +
                     $"WHERE {predicates} " +
                     $"RETURNING {Build(structure.OutputColumns)};";
@@ -177,10 +183,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 $"FROM {tableName} WHERE {pkPredicates}";
 
             string updatePredicates = JoinPredicateStrings(pkPredicates, structure.GetDbPolicyForOperation(EntityActionOperation.Update));
-            string updateQuery = $"UPDATE {tableName} " +
+            string updateResultColumns = $"{Build(structure.OutputColumns)}, '{UPDATE_UPSERT}' AS {UPSERT_IDENTIFIER_COLUMN_NAME}";
+            string updateQuery = structure.UpdateOperations.Count == 0
+                ? $"SELECT {updateResultColumns} FROM {tableName} WHERE {updatePredicates}"
+                : $"UPDATE {tableName} " +
                 $"SET {Build(structure.UpdateOperations, ", ")} " +
                 $"WHERE {updatePredicates} " +
-                $"RETURNING {Build(structure.OutputColumns)}, '{UPDATE_UPSERT}' AS {UPSERT_IDENTIFIER_COLUMN_NAME}";
+                $"RETURNING {updateResultColumns}";
 
             if (structure.IsFallbackToUpdate)
             {

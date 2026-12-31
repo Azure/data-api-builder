@@ -53,6 +53,9 @@ namespace Azure.DataApiBuilder.Mcp.Core
         // RuntimeConfigLoader publishes a new object for every parsed generation. Reference
         // identity is therefore the generation token used by both idempotency and stale guards.
         private RuntimeConfig? _lastAppliedConfig;
+        // Listing also depends on live authorization, so a rejected refresh can change what clients
+        // see. The recovering generation must then notify even if its discovery metadata is unchanged.
+        private bool _notifyOnNextPublish;
 
         public McpToolRegistryRefreshService(
             RuntimeConfigProvider runtimeConfigProvider,
@@ -146,7 +149,41 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     ex,
                     "Failed to refresh the MCP tool registry after a runtime configuration change. " +
                     "The previous registry snapshot remains active.");
+
+                // Listing also checks live authorization, so clients may need to re-list even
+                // though the rejected generation was not published.
+                bool notify;
+                lock (_refreshLock)
+                {
+                    notify = _lastAppliedConfig is not null && ExecutePermissionsChanged(_lastAppliedConfig);
+                    _notifyOnNextPublish |= notify;
+                }
+
+                if (notify)
+                {
+                    NotifyToolsListChanged();
+                }
             }
+        }
+
+        // Only tools from the applied generation can be listed, so additions don't matter.
+        private bool ExecutePermissionsChanged(RuntimeConfig appliedConfig)
+        {
+            try
+            {
+                return GetExecutePermissionSignatures(appliedConfig)
+                    .Except(GetExecutePermissionSignatures(_runtimeConfigProvider.GetConfig()))
+                    .Any();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Unable to compare custom MCP tool permissions.");
+                return true;
+            }
+
+            static IEnumerable<string> GetExecutePermissionSignatures(RuntimeConfig config) =>
+                CustomMcpToolFactory.CreateCustomTools(config)
+                    .Select(tool => tool.GetExecutePermissionSignature());
         }
 
         /// <returns>
@@ -220,7 +257,9 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     result.AdvertisedToolCount,
                     result.DiscoveryChanged);
 
-                return !isInitialGeneration && result.DiscoveryChanged;
+                bool notify = !isInitialGeneration && (result.DiscoveryChanged || _notifyOnNextPublish);
+                _notifyOnNextPublish = false;
+                return notify;
             }
         }
 

@@ -226,6 +226,28 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         [TestMethod]
+        public void HotReload_RejectedCandidateRemovingCustomTool_NotifiesAndAgainOnRecovery()
+        {
+            RuntimeConfig currentConfig = CreateRuntimeConfig(("GetBook", "Tool"));
+            TestContext context = CreateContext(
+                () => currentConfig,
+                new TestMcpTool("read_records", ToolType.BuiltIn));
+            context.Service.EnsureInitialized();
+
+            // The rejected configuration drops get_book, which hides it from listings.
+            currentConfig = CreateRuntimeConfig(("ReadRecords", "Conflicting custom tool"));
+            RaiseRegistryChanged(context.HotReloadEventHandler);
+            context.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Once);
+
+            // Restoring equivalent discovery metadata must notify again, but only once.
+            currentConfig = CreateRuntimeConfig(("GetBook", "Tool"));
+            RaiseRegistryChanged(context.HotReloadEventHandler);
+            currentConfig = CreateRuntimeConfig(("GetBook", "Tool"));
+            RaiseRegistryChanged(context.HotReloadEventHandler);
+            context.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Exactly(2));
+        }
+
+        [TestMethod]
         public void EnsureInitialized_WithDuplicateToolName_Throws()
         {
             RuntimeConfig currentConfig = CreateRuntimeConfig(("ReadRecords", "Conflicting custom tool"));

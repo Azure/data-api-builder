@@ -78,7 +78,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreSame(originalTool, GetRequiredTool(fixture.Registry, "get_book"));
             Assert.AreSame(fixture.BuiltInTool, GetRequiredTool(fixture.Registry, "read_records"));
             Assert.AreEqual(originalDiscovery, JsonSerializer.Serialize(fixture.Registry.GetAdvertisedTools()));
-            fixture.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Never);
+            // The rejected config drops get_book, so clients are told to re-list.
+            fixture.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Once);
             VerifyErrorLog(fixture.Logger, "The previous registry snapshot remains active.");
             TelemetryFailureContext? failedAttempt = fixture.RegistryAttempts.Single();
             Assert.IsNotNull(failedAttempt);
@@ -112,8 +113,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreNotSame(originalTool, GetRequiredTool(fixture.Registry, "get_book"));
             Assert.AreEqual("Recovered book tool", fixture.Registry.GetAdvertisedTools()
                 .Single(tool => tool.Name == "get_book").Description);
-            fixture.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Once);
-            (string? description, RuntimeConfig? notifiedConfig, long notifiedEpoch) = fixture.Notifications.Single();
+            fixture.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Exactly(2));
+            (string? description, RuntimeConfig? notifiedConfig, long notifiedEpoch) = fixture.Notifications.Last();
             Assert.AreEqual("Recovered book tool", description,
                 "The replacement registry must be published before notifying clients.");
             Assert.AreSame(fixture.InitialConfig, notifiedConfig);

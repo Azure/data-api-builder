@@ -168,7 +168,7 @@ public class SourceDefinition
     /// </summary>
     [JsonInclude]
     public Dictionary<string, RelationshipMetadata> SourceEntityRelationshipMap { get; private set; } =
-        new(StringComparer.InvariantCultureIgnoreCase);
+        new(StringComparer.Ordinal);
 
     /// <summary>
     /// Indicates whether an update trigger enabled on the table.
@@ -264,7 +264,7 @@ public class RelationshipMetadata
     /// </summary>
     [JsonInclude]
     public Dictionary<string, List<ForeignKeyDefinition>> TargetEntityToFkDefinitionMap { get; private set; }
-        = new(StringComparer.InvariantCultureIgnoreCase);
+        = new(StringComparer.Ordinal);
 }
 
 public class ColumnDefinition

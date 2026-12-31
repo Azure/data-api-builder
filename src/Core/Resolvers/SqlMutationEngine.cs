@@ -1674,7 +1674,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                                                                     columnDataInSourceBody: columnDataInSourceBody,
                                                                                     targetNodeValue: targetNode);
 
-                    if (string.Equals(multipleCreateStructure.EntityName, referencingEntityName, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(multipleCreateStructure.EntityName, referencingEntityName, StringComparison.Ordinal))
                     {
                         multipleCreateStructure.ReferencedRelationships.Add(new Tuple<string, object?>(relationshipName, relationshipFieldValues) { });
                     }

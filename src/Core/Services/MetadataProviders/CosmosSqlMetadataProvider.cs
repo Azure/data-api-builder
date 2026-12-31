@@ -43,7 +43,7 @@ namespace Azure.DataApiBuilder.Core.Services.MetadataProviders
         public Dictionary<string, string> GraphQLStoredProcedureExposedNameToEntityNameMap { get; set; } = new();
 
         /// <inheritdoc />
-        public Dictionary<string, DatabaseObject> EntityToDatabaseObject { get; set; } = new(StringComparer.InvariantCultureIgnoreCase);
+        public Dictionary<string, DatabaseObject> EntityToDatabaseObject { get; set; } = new(StringComparer.Ordinal);
 
         public Dictionary<RelationShipPair, ForeignKeyDefinition>? PairToFkDefinition => throw new NotImplementedException();
 

@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -504,12 +505,65 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsInstanceOfType<DataApiBuilderException>(provider.SqlMetadataExceptions[0]);
         }
 
+        /// <summary>
+        /// Entity names are exact identifiers: names that differ only by characters a linguistic
+        /// comparison treats as equal, or only by case, must each keep their own metadata.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("Book", "Bo\u00ADok", "dbo.books", "dbo.magazines")]
+        [DataRow("Caf\u00E9", "Cafe\u0301", "dbo.books", "dbo.magazines")]
+        [DataRow("Book", "book", "dbo.books", "dbo.magazines")]
+        [DataRow("Book", "Bo\u00ADok", "dbo.books", "dbo.books")]
+        [DataRow("Caf\u00E9", "Cafe\u0301", "dbo.books", "dbo.books")]
+        [DataRow("Book", "book", "dbo.books", "dbo.books")]
+        public void GenerateDatabaseObjectForEntities_KeepsMetadataForEachExactEntityName(
+            string firstName, string secondName, string firstSource, string secondSource)
+        {
+            Entity CreateRelatedEntity(string source) => CreateEntity() with
+            {
+                Source = new EntitySource(source, EntitySourceType.Table, null, null),
+                Relationships = new Dictionary<string, EntityRelationship>
+                {
+                    ["publisher"] = new(Cardinality.One, "Publisher", Array.Empty<string>(), Array.Empty<string>(), null, Array.Empty<string>(), Array.Empty<string>())
+                }
+            };
+
+            Dictionary<string, Entity> entities = new()
+            {
+                [firstName] = CreateRelatedEntity(firstSource),
+                [secondName] = CreateRelatedEntity(secondSource),
+                ["Publisher"] = CreateEntity() with { Source = new EntitySource("dbo.publishers", EntitySourceType.Table, null, null) }
+            };
+            RuntimeConfigProvider configProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(new RuntimeConfig(
+                Schema: string.Empty,
+                DataSource: new DataSource(DatabaseType.MSSQL, string.Empty),
+                Entities: new RuntimeEntities(entities)));
+            Mock<IAbstractQueryManagerFactory> factory = new();
+            factory.Setup(x => x.GetQueryBuilder(DatabaseType.MSSQL)).Returns(new MsSqlQueryBuilder());
+            MsSqlMetadataProvider provider = new(
+                configProvider,
+                null!,
+                factory.Object,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ISqlMetadataProvider>.Instance,
+                configProvider.GetConfig().DefaultDataSourceName);
+
+            GetBaseMethod("GenerateDatabaseObjectForEntities").Invoke(provider, null);
+
+            Assert.AreEqual(3, provider.EntityToDatabaseObject.Count);
+            foreach ((string entityName, string source) in new[] { (firstName, firstSource), (secondName, secondSource) })
+            {
+                DatabaseObject databaseObject = provider.EntityToDatabaseObject[entityName];
+                Assert.AreEqual(source, databaseObject.FullName);
+                Assert.IsTrue(databaseObject.SourceDefinition.SourceEntityRelationshipMap.Keys.Contains(entityName, StringComparer.Ordinal));
+            }
+        }
+
         private static MsSqlMetadataProvider CreateProvider(
             DatabaseObject? databaseObject = null,
             Entity? entity = null)
         {
             MsSqlMetadataProvider provider = (MsSqlMetadataProvider)RuntimeHelpers.GetUninitializedObject(typeof(MsSqlMetadataProvider));
-            provider.EntityToDatabaseObject = new Dictionary<string, DatabaseObject>(StringComparer.InvariantCulture);
+            provider.EntityToDatabaseObject = new Dictionary<string, DatabaseObject>(StringComparer.Ordinal);
             if (databaseObject is not null)
             {
                 provider.EntityToDatabaseObject.Add("Book", databaseObject);

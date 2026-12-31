@@ -35,7 +35,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             string dataIdent = QuoteIdentifier(SqlQueryStructure.DATA_IDENT);
             string fromSql = $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{Build(structure.Joins)}";
+                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{BuildReadJoins(structure)}";
 
             fromSql += string.Join(
                     "",
@@ -602,11 +602,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
             else
             {
-                predicates = JoinPredicateStrings(
-                                    structure.GetDbPolicyForOperation(EntityActionOperation.Read),
-                                    structure.FilterPredicates,
-                                    Build(structure.Predicates),
-                                    Build(structure.PaginationMetadata.PaginationPredicate));
+                predicates = base.BuildPredicates(structure);
             }
 
             // we add '\' character to escape the special characters in the string, but if special characters are needed to be searched

@@ -149,7 +149,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             string dataIdent = QuoteIdentifier(SqlQueryStructure.DATA_IDENT);
             string fromSql = $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{Build(structure.Joins)}";
+                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{BuildReadJoins(structure)}";
 
             fromSql += string.Join(
                     "",
@@ -204,18 +204,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             StringBuilder fromSql = new();
 
             fromSql.Append($"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{Build(structure.Joins)}");
+                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{BuildReadJoins(structure)}");
 
             fromSql.Append(string.Join(
                     "",
                     structure.JoinQueries.Select(
                         x => $" OUTER APPLY ({BuildWithStringAgg(x.Value, true)}) AS {QuoteIdentifier(x.Key)}({dataIdent})")));
 
-            string predicates = JoinPredicateStrings(
-                                    structure.GetDbPolicyForOperation(EntityActionOperation.Read),
-                                    structure.FilterPredicates,
-                                    Build(structure.Predicates),
-                                    Build(structure.PaginationMetadata.PaginationPredicate));
+            string predicates = BuildPredicates(structure);
 
             string aggregations = string.Empty;
             if (structure.GroupByMetadata.Aggregations.Count > 0)

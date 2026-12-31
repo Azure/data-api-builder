@@ -149,7 +149,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             string dataIdent = QuoteIdentifier(SqlQueryStructure.DATA_IDENT);
             string fromSql = $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{Build(structure.Joins)}";
+                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{BuildReadJoins(structure)}";
 
             fromSql += string.Join(
                     "",
@@ -204,7 +204,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             StringBuilder fromSql = new();
 
             fromSql.Append($"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{Build(structure.Joins)}");
+                             $"AS {QuoteIdentifier($"{structure.SourceAlias}")}{BuildReadJoins(structure)}");
 
             fromSql.Append(string.Join(
                     "",

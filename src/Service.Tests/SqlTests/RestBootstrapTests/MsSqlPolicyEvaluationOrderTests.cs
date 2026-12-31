@@ -23,20 +23,25 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
         private const string TABLE = "policy_order_items";
         private const string VIEW = "policy_order_view";
         private const string KEYED_VIEW = "policy_order_keyed_view";
+        private const string PARENT = "policy_order_parent";
+        private const string LINK_TABLE = "policy_order_links";
         private const string POLICY = "@item.tenant eq 1 or @item.label eq 'public'";
 
         // The row with id 2 is excluded by the policy, and its computed column cannot be evaluated.
         private const string CREATE_TABLE_QUERY =
             $"CREATE TABLE {TABLE} (id int PRIMARY KEY, tenant int NOT NULL, label nvarchar(20) NOT NULL, " +
             "note nvarchar(20) NOT NULL, num AS CONVERT(int, note)); " +
-            $"INSERT {TABLE} (id, tenant, label, note) VALUES (1, 1, 'public', '7'), (2, 2, 'private', 'text');";
+            $"INSERT {TABLE} (id, tenant, label, note) VALUES (1, 1, 'public', '7'), (2, 2, 'private', 'text'); " +
+            $"CREATE TABLE {PARENT} (id int PRIMARY KEY); INSERT {PARENT} VALUES (1); " +
+            $"CREATE TABLE {LINK_TABLE} (parent_id int NOT NULL, item_num int NOT NULL, PRIMARY KEY (parent_id, item_num)); INSERT {LINK_TABLE} VALUES (1, 7);";
 
         private const string CREATE_VIEW_QUERY =
             $"EXEC('CREATE VIEW {VIEW} AS SELECT id, tenant, label, CONVERT(int, note) AS num FROM {TABLE}');" +
             $"EXEC('CREATE VIEW {KEYED_VIEW} AS SELECT id, tenant, label, CONVERT(int, note) AS num FROM {TABLE}');";
 
         private const string DROP_QUERY =
-            $"DROP VIEW IF EXISTS {VIEW}; DROP VIEW IF EXISTS {KEYED_VIEW}; DROP TABLE IF EXISTS {TABLE};";
+            $"DROP VIEW IF EXISTS {VIEW}; DROP VIEW IF EXISTS {KEYED_VIEW}; DROP TABLE IF EXISTS {TABLE};" +
+            $"DROP TABLE IF EXISTS {PARENT}; DROP TABLE IF EXISTS {LINK_TABLE};";
 
         [TestInitialize]
         public async Task TestInitialize()
@@ -48,7 +53,8 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                 {
                     new[] { TABLE, TABLE },
                     new[] { VIEW, VIEW },
-                    new[] { KEYED_VIEW, KEYED_VIEW }
+                    new[] { KEYED_VIEW, KEYED_VIEW },
+                    new[] { PARENT, PARENT }
                 },
                 configureRuntime: ConfigurePolicy);
         }
@@ -92,6 +98,18 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
             SqlTestHelper.PerformTestEqualJsonStrings("[{\"id\":1}]", result.GetProperty("items").ToString());
         }
 
+        [TestMethod]
+        public async Task GraphQLManyToManyJoinOnlyEvaluatesPermittedRows()
+        {
+            string queryName = PARENT.Pluralize();
+            JsonElement result = await ExecuteGraphQLRequestAsync(
+                $"{{ {queryName} {{ items {{ children {{ items {{ id }} }} }} }} }}",
+                queryName,
+                isAuthenticated: false);
+
+            SqlTestHelper.PerformTestEqualJsonStrings("[{\"children\":{\"items\":[{\"id\":1}]}}]", result.GetProperty("items").ToString());
+        }
+
         private static RuntimeConfig ConfigurePolicy(RuntimeConfig config)
         {
             Dictionary<string, Entity> entities = new(config.Entities.Entities);
@@ -112,6 +130,20 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                     Permissions = new[] { new EntityPermission(AuthorizationResolver.ROLE_ANONYMOUS, new[] { read }) }
                 };
             }
+
+            EntityRelationship children = new(
+                Cardinality.Many,
+                TargetEntity: TABLE,
+                SourceFields: new[] { "id" },
+                TargetFields: new[] { "num" },
+                LinkingObject: LINK_TABLE,
+                LinkingSourceFields: new[] { "parent_id" },
+                LinkingTargetFields: new[] { "item_num" });
+            entities[PARENT] = entities[PARENT] with
+            {
+                Permissions = new[] { new EntityPermission(AuthorizationResolver.ROLE_ANONYMOUS, new[] { new EntityAction(EntityActionOperation.Read, null, new()) }) },
+                Relationships = new Dictionary<string, EntityRelationship> { ["children"] = children }
+            };
 
             return config with { Entities = new RuntimeEntities(entities) };
         }

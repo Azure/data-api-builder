@@ -52,8 +52,37 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             return $"SELECT 1 " +
                    $"FROM {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
-                   $"AS {QuoteIdentifier(structure.SourceAlias)}{Build(structure.Joins)} " +
+                   $"AS {QuoteIdentifier(structure.SourceAlias)}{BuildReadJoins(structure)} " +
                    $"WHERE {BuildReadPredicates(structure, filterPredicates: null, paginationPredicate: null)}";
+        }
+
+        /// <summary>
+        /// Builds the joins of a read query. A join condition is evaluated like any other predicate, so one
+        /// which compares an expression column of this source is also nested after the read database policy.
+        /// </summary>
+        protected string BuildReadJoins(BaseSqlQueryStructure structure)
+        {
+            if (!TryGetPolicyToEvaluateFirst(structure, out string dbPolicy, out bool isView))
+            {
+                return Build(structure.Joins);
+            }
+
+            return string.Concat(structure.Joins.Select(join =>
+            {
+                ILookup<bool, Predicate> predicates = join.Predicates.ToLookup(predicate => IsKeyLookup(structure, isView, predicate));
+
+                if (!predicates[false].Any())
+                {
+                    return Build(join);
+                }
+
+                string condition = JoinPredicateStrings(
+                    Build(predicates[true].ToList()),
+                    EvaluateAfterPolicy(dbPolicy, Build(predicates[false].ToList())));
+
+                return $" INNER JOIN {QuoteIdentifier(join.DbObject.SchemaName)}.{QuoteIdentifier(join.DbObject.Name)} " +
+                       $"AS {QuoteIdentifier(join.TableAlias)} ON {condition}";
+            }));
         }
 
         /// <summary>
@@ -65,18 +94,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         protected string BuildReadPredicates(BaseSqlQueryStructure structure, string? filterPredicates, string? paginationPredicate)
         {
-            string? dbPolicy = structure.GetDbPolicyForOperation(EntityActionOperation.Read);
-
-            if (string.IsNullOrEmpty(dbPolicy))
-            {
-                return JoinPredicateStrings(filterPredicates, Build(structure.Predicates), paginationPredicate);
-            }
-
-            // GraphQL structures hold a placeholder DatabaseObject which always reports a table.
-            bool isView = structure.MetadataProvider.EntityToDatabaseObject.TryGetValue(structure.EntityName, out DatabaseObject? databaseObject)
-                && databaseObject.SourceType is EntitySourceType.View;
-
-            if (!isView && !structure.GetUnderlyingSourceDefinition().Columns.Values.Any(IsExpressionColumn))
+            if (!TryGetPolicyToEvaluateFirst(structure, out string dbPolicy, out bool isView))
             {
                 return JoinPredicateStrings(dbPolicy, filterPredicates, Build(structure.Predicates), paginationPredicate);
             }
@@ -90,10 +108,32 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 return JoinPredicateStrings(dbPolicy, keyPredicates);
             }
 
-            return JoinPredicateStrings(
-                dbPolicy,
-                keyPredicates,
-                $"CASE WHEN {dbPolicy} THEN CASE WHEN {requestPredicates} THEN 1 ELSE 0 END ELSE 0 END = 1");
+            return JoinPredicateStrings(dbPolicy, keyPredicates, EvaluateAfterPolicy(dbPolicy, requestPredicates));
+        }
+
+        private static string EvaluateAfterPolicy(string dbPolicy, string predicates)
+        {
+            return $"CASE WHEN {dbPolicy} THEN CASE WHEN {predicates} THEN 1 ELSE 0 END ELSE 0 END = 1";
+        }
+
+        /// <summary>
+        /// Whether the source has a read database policy and columns which could fail to be evaluated.
+        /// </summary>
+        private static bool TryGetPolicyToEvaluateFirst(BaseSqlQueryStructure structure, out string dbPolicy, out bool isView)
+        {
+            dbPolicy = structure.GetDbPolicyForOperation(EntityActionOperation.Read) ?? string.Empty;
+            isView = false;
+
+            if (string.IsNullOrEmpty(dbPolicy))
+            {
+                return false;
+            }
+
+            // GraphQL structures hold a placeholder DatabaseObject which always reports a table.
+            isView = structure.MetadataProvider.EntityToDatabaseObject.TryGetValue(structure.EntityName, out DatabaseObject? databaseObject)
+                && databaseObject.SourceType is EntitySourceType.View;
+
+            return isView || structure.GetUnderlyingSourceDefinition().Columns.Values.Any(IsExpressionColumn);
         }
 
         /// <summary>

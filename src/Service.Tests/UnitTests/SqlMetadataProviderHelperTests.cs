@@ -524,7 +524,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 Source = new EntitySource(source, EntitySourceType.Table, null, null),
                 Relationships = new Dictionary<string, EntityRelationship>
                 {
-                    ["publisher"] = new(Cardinality.One, "Publisher", Array.Empty<string>(), Array.Empty<string>(), null, Array.Empty<string>(), Array.Empty<string>())
+                    ["publisher"] = new(Cardinality.One, "Publisher", Array.Empty<string>(), Array.Empty<string>(), null, Array.Empty<string>(), Array.Empty<string>()),
+                    ["imprint"] = new(Cardinality.One, "publisher", Array.Empty<string>(), Array.Empty<string>(), null, Array.Empty<string>(), Array.Empty<string>())
                 }
             };
 
@@ -532,7 +533,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
                 [firstName] = CreateRelatedEntity(firstSource),
                 [secondName] = CreateRelatedEntity(secondSource),
-                ["Publisher"] = CreateEntity() with { Source = new EntitySource("dbo.publishers", EntitySourceType.Table, null, null) }
+                ["Publisher"] = CreateEntity() with { Source = new EntitySource("dbo.publishers", EntitySourceType.Table, null, null) },
+                ["publisher"] = CreateEntity() with { Source = new EntitySource("dbo.imprints", EntitySourceType.Table, null, null) }
             };
             RuntimeConfigProvider configProvider = TestHelper.GenerateInMemoryRuntimeConfigProvider(new RuntimeConfig(
                 Schema: string.Empty,
@@ -549,12 +551,20 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             GetBaseMethod("GenerateDatabaseObjectForEntities").Invoke(provider, null);
 
-            Assert.AreEqual(3, provider.EntityToDatabaseObject.Count);
+            Assert.AreEqual(4, provider.EntityToDatabaseObject.Count);
             foreach ((string entityName, string source) in new[] { (firstName, firstSource), (secondName, secondSource) })
             {
                 DatabaseObject databaseObject = provider.EntityToDatabaseObject[entityName];
                 Assert.AreEqual(source, databaseObject.FullName);
                 Assert.IsTrue(databaseObject.SourceDefinition.SourceEntityRelationshipMap.Keys.Contains(entityName, StringComparer.Ordinal));
+
+                Dictionary<string, List<ForeignKeyDefinition>> targets =
+                    databaseObject.SourceDefinition.SourceEntityRelationshipMap[entityName].TargetEntityToFkDefinitionMap;
+                foreach ((string targetName, string targetSource) in new[] { ("Publisher", "dbo.publishers"), ("publisher", "dbo.imprints") })
+                {
+                    Assert.IsTrue(targets[targetName].All(fk =>
+                        fk.Pair.ReferencingDbTable.FullName == targetSource || fk.Pair.ReferencedDbTable.FullName == targetSource));
+                }
             }
         }
 

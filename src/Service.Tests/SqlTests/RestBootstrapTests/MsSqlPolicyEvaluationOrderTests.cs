@@ -22,6 +22,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
     {
         private const string TABLE = "policy_order_items";
         private const string VIEW = "policy_order_view";
+        private const string KEYED_VIEW = "policy_order_keyed_view";
         private const string POLICY = "@item.tenant eq 1 or @item.label eq 'public'";
 
         // The row with id 2 is excluded by the policy, and its computed column cannot be evaluated.
@@ -31,9 +32,11 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
             $"INSERT {TABLE} (id, tenant, label, note) VALUES (1, 1, 'public', '7'), (2, 2, 'private', 'text');";
 
         private const string CREATE_VIEW_QUERY =
-            $"EXEC('CREATE VIEW {VIEW} AS SELECT id, tenant, label, CONVERT(int, note) AS num FROM {TABLE}');";
+            $"EXEC('CREATE VIEW {VIEW} AS SELECT id, tenant, label, CONVERT(int, note) AS num FROM {TABLE}');" +
+            $"EXEC('CREATE VIEW {KEYED_VIEW} AS SELECT id, tenant, label, CONVERT(int, note) AS num FROM {TABLE}');";
 
-        private const string DROP_QUERY = $"DROP VIEW IF EXISTS {VIEW}; DROP TABLE IF EXISTS {TABLE};";
+        private const string DROP_QUERY =
+            $"DROP VIEW IF EXISTS {VIEW}; DROP VIEW IF EXISTS {KEYED_VIEW}; DROP TABLE IF EXISTS {TABLE};";
 
         [TestInitialize]
         public async Task TestInitialize()
@@ -44,7 +47,8 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                 customEntities: new List<string[]>
                 {
                     new[] { TABLE, TABLE },
-                    new[] { VIEW, VIEW }
+                    new[] { VIEW, VIEW },
+                    new[] { KEYED_VIEW, KEYED_VIEW }
                 },
                 configureRuntime: ConfigurePolicy);
         }
@@ -73,12 +77,15 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                 expectedStatusCode: HttpStatusCode.OK);
         }
 
-        [TestMethod]
-        public async Task GraphQLFilterOnlyEvaluatesPermittedRows()
+        [DataTestMethod]
+        [DataRow(TABLE, "num: { gte: 0 }", DisplayName = "Table filtered on computed column")]
+        [DataRow(VIEW, "num: { gte: 0 }", DisplayName = "View filtered on expression column")]
+        [DataRow(KEYED_VIEW, "num: { eq: 7 }", DisplayName = "View looked up by expression key")]
+        public async Task GraphQLFilterOnlyEvaluatesPermittedRows(string entity, string filter)
         {
-            string queryName = TABLE.Pluralize();
+            string queryName = entity.Pluralize();
             JsonElement result = await ExecuteGraphQLRequestAsync(
-                $"{{ {queryName}(filter: {{ num: {{ gte: 0 }} }}) {{ items {{ id }} }} }}",
+                $"{{ {queryName}(filter: {{ {filter} }}) {{ items {{ id }} }} }}",
                 queryName,
                 isAuthenticated: false);
 
@@ -90,13 +97,14 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
             Dictionary<string, Entity> entities = new(config.Entities.Entities);
             EntityAction read = new(EntityActionOperation.Read, Fields: null, Policy: new EntityActionPolicy(Database: POLICY));
 
-            foreach (string name in new[] { TABLE, VIEW })
+            foreach (string name in new[] { TABLE, VIEW, KEYED_VIEW })
             {
                 Entity entity = entities[name];
 
-                if (name == VIEW)
+                if (name != TABLE)
                 {
-                    entity = entity with { Source = entity.Source with { Type = EntitySourceType.View, KeyFields = new[] { "id" } } };
+                    string key = name == VIEW ? "id" : "num";
+                    entity = entity with { Source = entity.Source with { Type = EntitySourceType.View, KeyFields = new[] { key } } };
                 }
 
                 entities[name] = entity with

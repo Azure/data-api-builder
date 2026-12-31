@@ -597,6 +597,16 @@ namespace Azure.DataApiBuilder.Core.Services
             GraphQLStoredProcedureExposedNameToEntityNameMap.TryAdd(GenerateStoredProcedureGraphQLFieldName(entityName, procedureEntity), entityName);
         }
 
+        protected virtual Task FillSchemaForFunctionAsync(
+            Entity procedureEntity,
+            string entityName,
+            string schemaName,
+            string storedProcedureSourceName,
+            StoredProcedureDefinition storedProcedureDefinition,
+            CancellationToken cancellationToken)
+        {
+            throw new NotImplementedException("FillSchemaForFunctionAsync must be implemented in a database-specific provider.");
+        }
         /// <summary>
         /// Takes a string version of a sql data type and returns its .NET common language runtime (CLR) counterpart
         /// </summary>
@@ -872,6 +882,14 @@ namespace Azure.DataApiBuilder.Core.Services
                         // else with DatabaseTable (for tables) / DatabaseView (for views).
 
                         if (sourceType is EntitySourceType.StoredProcedure)
+                        {
+                            sourceObject = new DatabaseStoredProcedure(schemaName, dbObjectName)
+                            {
+                                SourceType = sourceType,
+                                StoredProcedureDefinition = new()
+                            };
+                        }
+                        else if (sourceType is EntitySourceType.Function)
                         {
                             sourceObject = new DatabaseStoredProcedure(schemaName, dbObjectName)
                             {
@@ -1333,6 +1351,16 @@ namespace Azure.DataApiBuilder.Core.Services
                             GetStoredProcedureDefinition(entityName),
                             cancellationToken);
                     }
+                }
+                else if (entitySourceType is EntitySourceType.Function)
+                {
+                    await FillSchemaForFunctionAsync(
+                        entity,
+                        entityName,
+                        GetSchemaName(entityName),
+                        GetDatabaseObjectName(entityName),
+                        GetStoredProcedureDefinition(entityName),
+                        cancellationToken);
                 }
                 else if (entitySourceType is EntitySourceType.Table)
                 {

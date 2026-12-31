@@ -131,7 +131,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         public string Build(SqlExecuteStructure structure)
         {
-            throw new NotImplementedException();
+            string arguments = string.Join(", ", structure.ProcedureParameters.Select(
+                parameter => $"{QuoteIdentifier(parameter.Key)} := {parameter.Value}"));
+            return $"SELECT * FROM {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}({arguments})";
         }
 
         public string Build(SqlUpsertQueryStructure structure)
@@ -335,7 +337,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             return string.Join(", ", builtColumns);
         }
-
         /// <inheritdoc/>
         public string BuildStoredProcedureResultDetailsQuery(string databaseObjectName)
         {

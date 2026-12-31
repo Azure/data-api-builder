@@ -38,6 +38,45 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
 
         #region Tests
         /// <summary>
+        /// Every selection on a nested relationship requires read permission on the target entity,
+        /// including selections that don't reference a field of that entity.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { hasNextPage }", DisplayName = "Many-many hasNextPage")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors(first: 1) { endCursor }", DisplayName = "Many-many endCursor")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { __typename } }", DisplayName = "Many-many item typename")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { id } }", DisplayName = "Many-many item field")]
+        [DataRow("TestNestedFilterChained_EntityReadForbidden", "publishers { __typename }", DisplayName = "Many-one typename")]
+        public async Task NestedRelationshipRequiresReadPermission(string role, string selection)
+        {
+            string query = $"{{ booksNF(first: 1) {{ items {{ {selection} }} }} }}";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: role);
+
+            SqlTestHelper.TestForErrorInGraphQLResponse(
+                result.ToString(),
+                message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                statusCode: nameof(DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed));
+        }
+
+        /// <summary>
+        /// Nested relationships remain available to roles with read permission on the target entity,
+        /// whether configured explicitly or inherited.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("anonymous", false, "series", "comics", DisplayName = "Anonymous permission")]
+        [DataRow("authenticated", true, "booksNF", "authors", DisplayName = "Explicit permission")]
+        [DataRow("unconfigured_role", true, "booksNF", "authors", DisplayName = "Inherited permission")]
+        public async Task NestedRelationshipAllowsReadPermission(string role, bool isAuthenticated, string queryName, string relationship)
+        {
+            string query = $"{{ {queryName}(first: 1) {{ items {{ {relationship}(first: 1) {{ hasNextPage endCursor items {{ __typename }} }} }} }} }}";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, queryName, isAuthenticated, clientRoleHeader: role);
+
+            Assert.IsTrue(result.TryGetProperty("items", out _), result.ToString());
+        }
+
+        /// <summary>
         /// Endpoint-level boundary test for the GraphQL nested-filter depth guard.
         /// A filter nesting the maximum allowed number of relationship levels (20) executes and returns HTTP 200,
         /// while one additional level (21) is rejected with HTTP 400 and a DatabaseInputError code.

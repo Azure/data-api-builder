@@ -840,6 +840,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         runtimeConfigProvider,
                         GraphQLFilterParser);
 
+                    ValidateReadPermissionForNestedEntity(subquery.EntityName);
+
                     if (PaginationMetadata.IsPaginated)
                     {
                         // add the subquery metadata as children of items instead of the pagination metadata
@@ -877,6 +879,31 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               label: fieldName,
                               tableAlias: subqueryAlias));
                 }
+            }
+        }
+
+        /// <summary>
+        /// A relationship can be traversed only by a role which can read its target entity. This applies to
+        /// every selection on the relationship, including ones which reference none of the target's fields
+        /// such as hasNextPage or __typename.
+        /// </summary>
+        /// <param name="entityName">Target entity of the relationship.</param>
+        /// <exception cref="DataApiBuilderException">The role doesn't have read permission.</exception>
+        private void ValidateReadPermissionForNestedEntity(string entityName)
+        {
+            string role = Core.Authorization.AuthorizationResolver.GetRoleOfGraphQLRequest(_ctx!);
+
+            // As with root queries, 'authenticated' also has the access granted to 'anonymous'.
+            bool isReadAllowed = AuthorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, role, EntityActionOperation.Read)
+                || (role.Equals(Core.Authorization.AuthorizationResolver.ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase)
+                    && AuthorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, Core.Authorization.AuthorizationResolver.ROLE_ANONYMOUS, EntityActionOperation.Read));
+
+            if (!isReadAllowed)
+            {
+                throw new DataApiBuilderException(
+                    message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                    statusCode: HttpStatusCode.Forbidden,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
             }
         }
 

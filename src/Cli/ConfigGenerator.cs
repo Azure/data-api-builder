@@ -20,6 +20,7 @@ using Cli.Commands;
 using Cli.Telemetry;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Exporter;
 using Serilog;
 using static Cli.Utils;
 
@@ -3592,7 +3593,7 @@ namespace Cli
 
         /// <summary>
         /// This method will add the telemetry options to the config file. If the config file already has telemetry options,
-        /// it will overwrite the existing options.
+        /// only the options provided in the command are updated and the others keep their existing value.
         /// Data API builder consumes the config file with provided telemetry options to send telemetry to Application Insights.
         /// </summary>
         public static bool TryAddTelemetry(AddTelemetryOptions options, FileSystemRuntimeConfigLoader loader, IFileSystem fileSystem)
@@ -3616,32 +3617,34 @@ namespace Cli
                 return false;
             }
 
-            if (options.AppInsightsEnabled is CliBool.True && string.IsNullOrWhiteSpace(options.AppInsightsConnString))
+            ApplicationInsightsOptions? existingAppInsights = runtimeConfig.Runtime.Telemetry?.ApplicationInsights;
+            ApplicationInsightsOptions applicationInsightsOptions = new(
+                Enabled: options.AppInsightsEnabled is null ? existingAppInsights?.Enabled ?? false : options.AppInsightsEnabled is CliBool.True,
+                ConnectionString: options.AppInsightsConnString ?? existingAppInsights?.ConnectionString
+            );
+
+            OpenTelemetryOptions? existingOpenTelemetry = runtimeConfig.Runtime.Telemetry?.OpenTelemetry;
+            OpenTelemetryOptions openTelemetryOptions = new(
+                Enabled: options.OpenTelemetryEnabled is null ? existingOpenTelemetry?.Enabled ?? false : options.OpenTelemetryEnabled is CliBool.True,
+                Endpoint: options.OpenTelemetryEndpoint ?? existingOpenTelemetry?.Endpoint,
+                Headers: options.OpenTelemetryHeaders ?? existingOpenTelemetry?.Headers,
+                ExporterProtocol: options.OpenTelemetryExportProtocol ?? existingOpenTelemetry?.ExporterProtocol ?? OtlpExportProtocol.Grpc,
+                ServiceName: options.OpenTelemetryServiceName ?? existingOpenTelemetry?.ServiceName ?? "dab"
+            );
+
+            if (applicationInsightsOptions.Enabled && string.IsNullOrWhiteSpace(applicationInsightsOptions.ConnectionString))
             {
                 options.ProductTelemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Arguments);
                 _logger.LogError("Invalid Application Insights connection string provided.");
                 return false;
             }
 
-            if (options.OpenTelemetryEnabled is CliBool.True && string.IsNullOrWhiteSpace(options.OpenTelemetryEndpoint))
+            if (openTelemetryOptions.Enabled && string.IsNullOrWhiteSpace(openTelemetryOptions.Endpoint))
             {
                 options.ProductTelemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Arguments);
                 _logger.LogError("Invalid OTEL endpoint provided.");
                 return false;
             }
-
-            ApplicationInsightsOptions applicationInsightsOptions = new(
-                Enabled: options.AppInsightsEnabled is CliBool.True ? true : false,
-                ConnectionString: options.AppInsightsConnString
-            );
-
-            OpenTelemetryOptions openTelemetryOptions = new(
-                Enabled: options.OpenTelemetryEnabled is CliBool.True ? true : false,
-                Endpoint: options.OpenTelemetryEndpoint,
-                Headers: options.OpenTelemetryHeaders,
-                ExporterProtocol: options.OpenTelemetryExportProtocol,
-                ServiceName: options.OpenTelemetryServiceName
-            );
 
             runtimeConfig = runtimeConfig with
             {
@@ -3650,15 +3653,6 @@ namespace Cli
                     Telemetry = runtimeConfig.Runtime.Telemetry is null
                         ? new TelemetryOptions(ApplicationInsights: applicationInsightsOptions, OpenTelemetry: openTelemetryOptions)
                         : runtimeConfig.Runtime.Telemetry with { ApplicationInsights = applicationInsightsOptions, OpenTelemetry = openTelemetryOptions }
-                }
-            };
-            runtimeConfig = runtimeConfig with
-            {
-                Runtime = runtimeConfig.Runtime with
-                {
-                    Telemetry = runtimeConfig.Runtime.Telemetry is null
-                        ? new TelemetryOptions(ApplicationInsights: applicationInsightsOptions)
-                        : runtimeConfig.Runtime.Telemetry with { ApplicationInsights = applicationInsightsOptions }
                 }
             };
 

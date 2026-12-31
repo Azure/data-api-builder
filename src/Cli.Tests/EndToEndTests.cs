@@ -559,7 +559,8 @@ public class EndToEndTests
     }
 
     /// <summary>
-    /// Test to verify telemetry details are added to the config.
+    /// Test to verify telemetry details are added to the config,
+    /// and that a later add-telemetry command only changes the options it was given.
     /// </summary>
     [DataTestMethod]
     [DataRow("true", "InstrumentationKey=00000000", DisplayName = "Add Telemetry with connection string and enabled")]
@@ -599,6 +600,16 @@ public class EndToEndTests
         // if --app-insights-enabled is not provided, it will default to false
         Assert.AreEqual(appInsightsEnabled is null ? false : Boolean.Parse(appInsightsEnabled), updatedConfig.Runtime.Telemetry.ApplicationInsights.Enabled);
         Assert.AreEqual("InstrumentationKey=00000000", updatedConfig.Runtime.Telemetry.ApplicationInsights.ConnectionString);
+
+        // Adding only OTEL options must preserve the Application Insights options, and the OTEL options written by init.
+        string[] addOtelArgs = { "add-telemetry", "-c", TEST_RUNTIME_CONFIG_FILE, "--otel-enabled", "true", "--otel-endpoint", "http://localhost:4317" };
+        Assert.AreEqual(0, Program.Execute(addOtelArgs, _cliLogger!, _fileSystem!, _runtimeConfigLoader!));
+
+        Assert.IsTrue(_runtimeConfigLoader!.TryLoadConfig(TEST_RUNTIME_CONFIG_FILE, out RuntimeConfig? otelConfig));
+        Assert.AreEqual(updatedConfig.Runtime.Telemetry.ApplicationInsights, otelConfig.Runtime?.Telemetry?.ApplicationInsights);
+        Assert.AreEqual(true, otelConfig.Runtime?.Telemetry?.OpenTelemetry?.Enabled);
+        Assert.AreEqual("http://localhost:4317", otelConfig.Runtime?.Telemetry?.OpenTelemetry?.Endpoint);
+        Assert.AreEqual("@env('OTEL_SERVICE_NAME')", otelConfig.Runtime?.Telemetry?.OpenTelemetry?.ServiceName);
     }
 
     /// <summary>

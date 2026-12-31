@@ -968,7 +968,8 @@ namespace Cli.Tests.Telemetry
                 // Neutralize init's OTEL @env defaults through real CLI handlers before any
                 // preflight performs replacement. These fixture-only calls have no session.
                 Assert.AreEqual(CliReturnCode.SUCCESS, Execute(
-                    ["add-telemetry", "--config", ConfigPath, "--otel-enabled", "false", "--app-insights-enabled", "false"]));
+                    ["add-telemetry", "--config", ConfigPath, "--otel-enabled", "false", "--app-insights-enabled", "false",
+                        "--otel-endpoint", "http://localhost:4317", "--otel-headers", "key=value", "--otel-service-name", "dab"]));
                 Assert.AreEqual(CliReturnCode.SUCCESS, Execute(
                     ["configure", "--config", ConfigPath, "--runtime.health.enabled", "false", "--runtime.cache.enabled", "false",
                         "--runtime.telemetry.azure-log-analytics.enabled", "false", "--runtime.telemetry.file.enabled", "false"]));

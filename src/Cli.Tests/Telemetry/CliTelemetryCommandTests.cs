@@ -150,9 +150,11 @@ namespace Cli.Tests.Telemetry
             string[] telemetryArgs = ["add-telemetry", "--otel-enabled", "false", "--otel-protocol", "grpc", "--otel-service-name", "dab"];
             AddTelemetryOptions implicitTelemetry = ParseSuccess<AddTelemetryOptions>(["add-telemetry"]);
             AddTelemetryOptions explicitTelemetry = ParseSuccess<AddTelemetryOptions>(telemetryArgs);
-            Assert.AreEqual(implicitTelemetry.OpenTelemetryEnabled, explicitTelemetry.OpenTelemetryEnabled);
-            Assert.AreEqual(implicitTelemetry.OpenTelemetryExportProtocol, explicitTelemetry.OpenTelemetryExportProtocol);
-            Assert.AreEqual(implicitTelemetry.OpenTelemetryServiceName, explicitTelemetry.OpenTelemetryServiceName);
+            // Omitted add-telemetry options stay null so that the values already in the config can be preserved.
+            Assert.IsNull(implicitTelemetry.OpenTelemetryEnabled);
+            Assert.IsNull(implicitTelemetry.OpenTelemetryExportProtocol);
+            Assert.IsNull(implicitTelemetry.OpenTelemetryServiceName);
+            Assert.AreEqual(CliBool.False, explicitTelemetry.OpenTelemetryEnabled);
             AssertOptions(CliTelemetryCommand.Inspect(telemetryArgs), "otel-enabled", "otel-protocol", "otel-service-name");
         }
 

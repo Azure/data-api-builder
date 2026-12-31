@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using OpenTelemetry.Exporter;
+
 namespace Cli.Tests
 {
     /// <summary>
@@ -60,6 +62,8 @@ namespace Cli.Tests
                 Assert.IsNotNull(telemetryOptions.OpenTelemetry);
                 Assert.AreEqual(isTelemetryEnabled is CliBool.True ? true : false, telemetryOptions.OpenTelemetry.Enabled);
                 Assert.AreEqual(endpoint, telemetryOptions.OpenTelemetry.Endpoint);
+                Assert.AreEqual(OtlpExportProtocol.Grpc, telemetryOptions.OpenTelemetry.ExporterProtocol);
+                Assert.AreEqual("dab", telemetryOptions.OpenTelemetry.ServiceName);
             }
         }
 
@@ -113,6 +117,47 @@ namespace Cli.Tests
             Assert.IsNotNull(config.Runtime.Telemetry.OpenTelemetry);
             Assert.IsFalse(config.Runtime.Telemetry.OpenTelemetry.Enabled);
             Assert.AreEqual("http://localhost:4318", config.Runtime.Telemetry.OpenTelemetry.Endpoint);
+        }
+
+        /// <summary>
+        /// Verifies that OpenTelemetry options which are not provided keep the value already in the config,
+        /// and that explicitly clearing the endpoint of an enabled OpenTelemetry section is still rejected.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, true, DisplayName = "Adding only AppInsights options preserves all OpenTelemetry options.")]
+        [DataRow("http://localhost:4318", true, DisplayName = "Updating only the endpoint preserves the other OpenTelemetry options.")]
+        [DataRow("", false, DisplayName = "Fail to clear the endpoint while OpenTelemetry is enabled.")]
+        public void TestAddTelemetryPreservesOpenTelemetryOptionsNotProvided(string? endpoint, bool expectSuccess)
+        {
+            MockFileSystem fileSystem = FileSystemUtils.ProvisionMockFileSystem();
+            string configPath = "test-opentelemetry-config.json";
+            string runtimeSection = GenerateRuntimeSection(@"
+                ""telemetry"": {
+                    ""open-telemetry"": {
+                        ""enabled"": true,
+                        ""endpoint"": ""http://localhost:4317"",
+                        ""headers"": ""@env('OTEL_EXPORTER_OTLP_HEADERS')"",
+                        ""exporter-protocol"": ""httpprotobuf"",
+                        ""service-name"": ""my-service""
+                    }
+                }");
+            fileSystem.AddFile(configPath, new MockFileData($"{{{SAMPLE_SCHEMA_DATA_SOURCE},{runtimeSection}}}"));
+
+            bool isSuccess = ConfigGenerator.TryAddTelemetry(
+                new AddTelemetryOptions(appInsightsConnString: "InstrumentationKey=00000000", appInsightsEnabled: CliBool.True, openTelemetryEndpoint: endpoint, config: configPath),
+                new FileSystemRuntimeConfigLoader(fileSystem),
+                fileSystem);
+
+            Assert.AreEqual(expectSuccess, isSuccess);
+            Assert.IsTrue(RuntimeConfigLoader.TryParseConfig(fileSystem.File.ReadAllText(configPath), out RuntimeConfig? config));
+            Assert.AreEqual(
+                new OpenTelemetryOptions(
+                    Enabled: true,
+                    Endpoint: string.IsNullOrEmpty(endpoint) ? "http://localhost:4317" : endpoint,
+                    Headers: "@env('OTEL_EXPORTER_OTLP_HEADERS')",
+                    ExporterProtocol: OtlpExportProtocol.HttpProtobuf,
+                    ServiceName: "my-service"),
+                config.Runtime?.Telemetry?.OpenTelemetry);
         }
 
         /// <summary>

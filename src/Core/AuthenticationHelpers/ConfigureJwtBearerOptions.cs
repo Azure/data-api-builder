@@ -46,20 +46,32 @@ public class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearerOptions
         }
 
         // Only configure the options if this is the correct instance
+        ApplyJwtOptions(options, newAuthOptions);
+    }
+
+    /// <summary>
+    /// Applies the runtime config's JWT settings to JwtBearerOptions. Shared by the startup and
+    /// hot-reload configuration paths so that tokens are validated the same way in every host mode.
+    /// </summary>
+    /// <param name="options">Options to configure.</param>
+    /// <param name="authOptions">Authentication settings whose Jwt section is populated.</param>
+    public static void ApplyJwtOptions(JwtBearerOptions options, AuthenticationOptions authOptions)
+    {
         options.MapInboundClaims = false;
-        options.Audience = newAuthOptions.Jwt.Audience;
-        options.Authority = newAuthOptions.Jwt.Issuer;
+        options.Audience = authOptions.Jwt!.Audience;
+        options.Authority = authOptions.Jwt.Issuer;
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters()
         {
-            ValidAudience = newAuthOptions.Jwt.Audience,
-            ValidIssuer = newAuthOptions.Jwt.Issuer,
+            ValidAudience = authOptions.Jwt.Audience,
+            ValidIssuer = authOptions.Jwt.Issuer,
             // Instructs the asp.net core middleware to use the data in the "roles" claim for User.IsInRole()
             // See https://learn.microsoft.com/en-us/dotnet/api/system.security.claims.claimsprincipal.isinrole#remarks
             // This should eventually be configurable to address #2395
             RoleClaimType = AuthenticationOptions.ROLE_CLAIM_TYPE
         };
 
-        if (newAuthOptions.Provider.Equals("AzureAD") || newAuthOptions.Provider.Equals("EntraID"))
+        if (authOptions.Provider.Equals("AzureAD", StringComparison.OrdinalIgnoreCase) ||
+            authOptions.Provider.Equals("EntraID", StringComparison.OrdinalIgnoreCase))
         {
             // Enables the validation of the issuer of the signing keys
             // used by the Microsoft identity platform (AAD) against the issuer of the token.

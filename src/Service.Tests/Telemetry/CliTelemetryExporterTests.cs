@@ -12,6 +12,8 @@ using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
+using System.Reflection.Emit;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -846,36 +848,54 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         }
 
         [DataTestMethod]
-        [DataRow(ProductTelemetryBootstrap.OPT_OUT_VARIABLE, "1")]
-        [DataRow(ProductTelemetryBootstrap.OPT_OUT_VARIABLE, " true ")]
-        [DataRow(ProductTelemetryBootstrap.TEST_MODE_VARIABLE, null)]
-        [DataRow(ProductTelemetryBootstrap.TEST_MODE_VARIABLE, "false")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, null)]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, "false")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, "1")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, " true ")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE, null)]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE, "false")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE, "1")]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE, " true ")]
-        public void BootstrapVetoesBeforeReadingDestination(string variable, string? value)
+        [DataRow("1")]
+        [DataRow(" true ")]
+        [DataRow("TRUE")]
+        public void BootstrapOptOutVetoesBeforeReadingAnythingElse(string optOut)
         {
             Dictionary<string, string?> environment = BootstrapEnvironment();
-            environment[variable] = value;
+            environment[ProductTelemetryBootstrap.OPT_OUT_VARIABLE] = optOut;
             List<string> reads = [];
+            bool releaseRead = false;
             Assert.IsFalse(ProductTelemetryBootstrap.TryGetDestination(name =>
             {
                 reads.Add(name);
                 return environment.GetValueOrDefault(name);
+            }, () =>
+            {
+                releaseRead = true;
+                return NewDestination().ConnectionString;
             }, out ApplicationInsightsTelemetryDestination? destination));
             Assert.IsNull(destination);
-            Assert.IsFalse(reads.Contains(ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE));
-            if (variable == ProductTelemetryBootstrap.OPT_OUT_VARIABLE)
-            {
-                CollectionAssert.AreEqual(new[] { ProductTelemetryBootstrap.OPT_OUT_VARIABLE }, reads);
-            }
+            CollectionAssert.AreEqual(new[] { ProductTelemetryBootstrap.OPT_OUT_VARIABLE }, reads);
+            Assert.IsFalse(releaseRead);
+        }
 
-            Assert.AreEqual(value, environment[variable]);
+        [DataTestMethod]
+        [DataRow(null, null)]
+        [DataRow("false", "false")]
+        [DataRow("0", "1")]
+        [DataRow("", " true ")]
+        public void ReleaseDestinationIsOnByDefaultWithoutCustomerSettings(string? testMode, string? sdkStatistics)
+        {
+            string release = NewDestination().ConnectionString;
+            Dictionary<string, string?> environment = new()
+            {
+                [ProductTelemetryBootstrap.TEST_MODE_VARIABLE] = testMode,
+                [EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE] = sdkStatistics,
+                [EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE] = sdkStatistics,
+                [ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE] = NewDestination().ConnectionString,
+                ["APPLICATIONINSIGHTS_CONNECTION_STRING"] = NewDestination().ConnectionString
+            };
+            List<string> reads = [];
+            Assert.IsTrue(ProductTelemetryBootstrap.TryGetDestination(name =>
+            {
+                reads.Add(name);
+                return environment.GetValueOrDefault(name);
+            }, () => release, out ApplicationInsightsTelemetryDestination? destination));
+            Assert.AreEqual(release, destination.ConnectionString);
+            CollectionAssert.AreEqual(new[] { ProductTelemetryBootstrap.OPT_OUT_VARIABLE, ProductTelemetryBootstrap.TEST_MODE_VARIABLE }, reads,
+                "Release collection needs no customer setting and ignores the validation override and customer routing.");
         }
 
         [DataTestMethod]
@@ -883,56 +903,86 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         [DataRow("")]
         [DataRow("invalid-routing")]
         [DataRow("InstrumentationKey=01234567-89ab-cdef-0123-456789abcdef;IngestionEndpoint=http://cli.synthetic.invalid/")]
-        public void BootstrapRequiresValidatedProductRoutingWithoutCustomerFallback(string? connectionString)
+        public void BuildsWithoutAValidReleaseDestinationSendNothing(string? release)
         {
-            Dictionary<string, string?> environment = BootstrapEnvironment();
-            environment["APPLICATIONINSIGHTS_CONNECTION_STRING"] = environment[ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE];
-            environment[ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE] = connectionString;
+            Dictionary<string, string?> environment = new()
+            {
+                [ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE] = NewDestination().ConnectionString,
+                ["APPLICATIONINSIGHTS_CONNECTION_STRING"] = NewDestination().ConnectionString
+            };
             List<string> reads = [];
             Assert.IsFalse(ProductTelemetryBootstrap.TryGetDestination(name =>
             {
                 reads.Add(name);
                 return environment.GetValueOrDefault(name);
-            }, out ApplicationInsightsTelemetryDestination? destination));
+            }, () => release, out ApplicationInsightsTelemetryDestination? destination));
             Assert.IsNull(destination);
-            Assert.IsFalse(reads.Contains("APPLICATIONINSIGHTS_CONNECTION_STRING"));
+            CollectionAssert.AreEqual(new[] { ProductTelemetryBootstrap.OPT_OUT_VARIABLE, ProductTelemetryBootstrap.TEST_MODE_VARIABLE }, reads);
         }
 
         [TestMethod]
-        public void BootstrapAcceptsOnlyExplicitSyntheticRoutingAndBothStrictSdkOptOuts()
+        public void TestModeUsesOnlyItsExplicitDestination()
         {
             Dictionary<string, string?> environment = BootstrapEnvironment();
             environment[ProductTelemetryBootstrap.TEST_MODE_VARIABLE] = " true ";
-            environment[EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE] = "TRUE";
-            environment[EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE] = "TrUe";
             KeyValuePair<string, string?>[] original = environment.ToArray();
             List<string> reads = [];
+            bool releaseRead = false;
             Assert.IsTrue(ProductTelemetryBootstrap.TryGetDestination(name =>
             {
                 reads.Add(name);
                 return environment.GetValueOrDefault(name);
+            }, () =>
+            {
+                releaseRead = true;
+                return NewDestination().ConnectionString;
             }, out ApplicationInsightsTelemetryDestination? destination));
             Assert.AreEqual(environment[ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE], destination.ConnectionString);
             CollectionAssert.AreEqual(new[]
             {
                 ProductTelemetryBootstrap.OPT_OUT_VARIABLE,
                 ProductTelemetryBootstrap.TEST_MODE_VARIABLE,
-                EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE,
-                EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE,
                 ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE
             }, reads);
+            Assert.IsFalse(releaseRead);
             CollectionAssert.AreEqual(original, environment.ToArray());
         }
 
         [DataTestMethod]
-        [DataRow(ProductTelemetryBootstrap.OPT_OUT_VARIABLE)]
-        [DataRow(ProductTelemetryBootstrap.TEST_MODE_VARIABLE)]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE)]
-        [DataRow(EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE)]
-        [DataRow(ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE)]
-        public void BootstrapEnvironmentExceptionsFailClosed(string throwingVariable)
+        [DataRow(null)]
+        [DataRow("")]
+        [DataRow("invalid-routing")]
+        [DataRow("InstrumentationKey=01234567-89ab-cdef-0123-456789abcdef;IngestionEndpoint=http://cli.synthetic.invalid/")]
+        public void TestModeRequiresValidatedRoutingWithoutReleaseOrCustomerFallback(string? connectionString)
         {
             Dictionary<string, string?> environment = BootstrapEnvironment();
+            environment["APPLICATIONINSIGHTS_CONNECTION_STRING"] = environment[ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE];
+            environment[ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE] = connectionString;
+            List<string> reads = [];
+            bool releaseRead = false;
+            Assert.IsFalse(ProductTelemetryBootstrap.TryGetDestination(name =>
+            {
+                reads.Add(name);
+                return environment.GetValueOrDefault(name);
+            }, () =>
+            {
+                releaseRead = true;
+                return NewDestination().ConnectionString;
+            }, out ApplicationInsightsTelemetryDestination? destination));
+            Assert.IsNull(destination);
+            Assert.IsFalse(reads.Contains("APPLICATIONINSIGHTS_CONNECTION_STRING"));
+            Assert.IsFalse(releaseRead);
+        }
+
+        [DataTestMethod]
+        [DataRow(ProductTelemetryBootstrap.OPT_OUT_VARIABLE, "1")]
+        [DataRow(ProductTelemetryBootstrap.TEST_MODE_VARIABLE, "1")]
+        [DataRow(ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE, "1")]
+        [DataRow(null, null)]
+        public void BootstrapFailuresFailClosed(string? throwingVariable, string? testMode)
+        {
+            Dictionary<string, string?> environment = BootstrapEnvironment();
+            environment[ProductTelemetryBootstrap.TEST_MODE_VARIABLE] = testMode;
             List<string> reads = [];
             Assert.IsFalse(ProductTelemetryBootstrap.TryGetDestination(name =>
             {
@@ -940,13 +990,31 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 return name == throwingVariable
                     ? throw new InvalidOperationException("Synthetic environment failure.")
                     : environment.GetValueOrDefault(name);
-            }, out ApplicationInsightsTelemetryDestination? destination));
+            }, () => throwingVariable is null
+                ? throw new InvalidOperationException("Synthetic metadata failure.")
+                : NewDestination().ConnectionString, out ApplicationInsightsTelemetryDestination? destination));
             Assert.IsNull(destination);
-            Assert.AreEqual(throwingVariable, reads.Last());
-            if (throwingVariable != ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE)
+            if (throwingVariable is not null)
             {
-                Assert.IsFalse(reads.Contains(ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE));
+                Assert.AreEqual(throwingVariable, reads.Last());
             }
+        }
+
+        [TestMethod]
+        public void ReleaseDestinationIsReadOnlyFromItsMetadataKey()
+        {
+            string release = NewDestination().ConnectionString;
+            Assert.AreEqual(release, ProductTelemetryBootstrap.GetReleaseConnectionString(DefineAssembly(
+                ("Unrelated", NewDestination().ConnectionString), (ProductTelemetryBootstrap.RELEASE_CONNECTION_STRING_METADATA, release))));
+            Assert.IsNull(ProductTelemetryBootstrap.GetReleaseConnectionString(DefineAssembly(("Unrelated", release))));
+        }
+
+        private static Assembly DefineAssembly(params (string Key, string Value)[] metadata)
+        {
+            ConstructorInfo constructor = typeof(AssemblyMetadataAttribute).GetConstructor([typeof(string), typeof(string)])!;
+            return AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("ProductTelemetryMetadata" + Guid.NewGuid().ToString("N")),
+                AssemblyBuilderAccess.RunAndCollect,
+                metadata.Select(item => new CustomAttributeBuilder(constructor, [item.Key, item.Value])));
         }
 
         private static ApplicationInsightsTelemetryDestination NewDestination()
@@ -961,8 +1029,6 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
         {
             [ProductTelemetryBootstrap.OPT_OUT_VARIABLE] = null,
             [ProductTelemetryBootstrap.TEST_MODE_VARIABLE] = "1",
-            [EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE] = "true",
-            [EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE] = "true",
             [ProductTelemetryBootstrap.CONNECTION_STRING_VARIABLE] = NewDestination().ConnectionString
         };
 

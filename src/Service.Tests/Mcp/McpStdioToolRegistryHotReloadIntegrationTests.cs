@@ -141,6 +141,9 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                     notification.RootElement.GetProperty("method").GetString());
                 Assert.IsFalse(notification.RootElement.TryGetProperty("id", out _));
 
+                // In the host, the provider and the refresh service share one loader.
+                providerLoader.Object.RuntimeConfig = fileLoader.RuntimeConfig;
+
                 stdin.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
                 stdin.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}");
 

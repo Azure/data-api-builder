@@ -111,6 +111,28 @@ namespace Azure.DataApiBuilder.Mcp.Core
         }
 
         /// <summary>
+        /// Whether this tool was built from the entity in <paramref name="config"/>. False when
+        /// the configuration has been reloaded and the registry hasn't been rebuilt from it.
+        /// </summary>
+        internal bool IsBuiltFrom(RuntimeConfig config)
+        {
+            return config.Entities.TryGetValue(EntityName, out Entity? entity)
+                && ReferenceEquals(entity, _entity);
+        }
+
+        /// <summary>
+        /// Describes which configured roles may execute this tool, for detecting permission changes.
+        /// </summary>
+        internal string GetExecutePermissionSignature()
+        {
+            IEnumerable<string> roles = _entity.Permissions
+                .Select(permission => $"{permission.Role.ToLowerInvariant()}=" +
+                    permission.Actions.Any(action => action.Action is EntityActionOperation.Execute or EntityActionOperation.All))
+                .OrderBy(role => role, StringComparer.Ordinal);
+            return $"{ToolName}:{string.Join(',', roles)}";
+        }
+
+        /// <summary>
         /// Gets the metadata for this custom tool, including name, description, and input schema.
         /// </summary>
         public Tool GetToolMetadata()

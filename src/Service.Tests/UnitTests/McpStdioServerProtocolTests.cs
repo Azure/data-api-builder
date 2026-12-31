@@ -413,7 +413,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 Request(id: 1, method: "tools/list") + Environment.NewLine,
                 registry: registry,
                 configuration: configuration,
-                authorizationResolver: AuthorizationHelpers.InitAuthorizationResolver(config));
+                authorizationResolver: AuthorizationHelpers.InitAuthorizationResolver(config),
+                runtimeConfigProvider: McpServerConfigurationTests.CreateConfigProvider(config));
 
             await server.RunAsync(CancellationToken.None);
 

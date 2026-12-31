@@ -316,9 +316,11 @@ namespace Azure.DataApiBuilder.Mcp.Core
             string? stdioRole = GetStdioRole();
             HttpContext? httpContext = string.IsNullOrWhiteSpace(stdioRole) ? null : CreateStdioHttpContext(stdioRole);
             IAuthorizationResolver? authorizationResolver = _serviceProvider.GetService<IAuthorizationResolver>();
+            RuntimeConfig? currentConfig = null;
+            _serviceProvider.GetService<RuntimeConfigProvider>()?.TryGetLoadedConfig(out currentConfig);
 
             foreach (Tool tool in _toolRegistry.GetAdvertisedTools(
-                tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver)))
+                tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver, currentConfig)))
             {
                 toolsWire.Add(new
                 {

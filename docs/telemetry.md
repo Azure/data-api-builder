@@ -49,7 +49,7 @@ The connection string needs a nonempty GUID instrumentation key and an explicit 
 
 **Exclude `*.dab-telemetry.json` from Git, build artifacts and container images.** Do not copy a sidecar across independent deployments: the same API identity would be reused. This repository's [.gitignore](../.gitignore) covers Git only; DAB does not modify customer repositories or artifact/image exclusions. Delete only telemetry state you own when resetting identity.
 
-The CELA-approved notice shared by the engine and CLI:
+The approved notice shared by the engine and CLI:
 
 ```text
 Telemetry

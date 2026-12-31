@@ -72,10 +72,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             if (!isIncrementalUpdate)
             {
-                AddNullifiedUnspecifiedFields(columns, UpdateOperations, sourceDefinition);
+                AddNullifiedUnspecifiedFields(columns, UpdateOperations, sourceDefinition, httpContext);
             }
 
-            if (UpdateOperations.Count == 0)
+            if (UpdateOperations.Count == 0 && isIncrementalUpdate)
             {
                 throw new DataApiBuilderException(
                     message: "Update mutation does not update any values",

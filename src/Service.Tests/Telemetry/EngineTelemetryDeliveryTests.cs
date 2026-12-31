@@ -768,7 +768,9 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                     throw new InvalidOperationException("Synthetic cancellation callback failure.");
                 });
                 entered.TrySetResult();
-                Wait(releaseExport.Task, token);
+                // Keep the registration alive until the callback starts; cancellation
+                // alone can release the exporter before CancelAsync invokes the callback.
+                Wait(releaseExport.Task);
                 return true;
             });
             using EngineTelemetryDelivery delivery = new(() => exporter);
@@ -780,6 +782,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 await entered.Task.WaitAsync(_testTimeout);
                 await Task.Run(delivery.Dispose).WaitAsync(_testTimeout);
                 await callbackReentered.Task.WaitAsync(_testTimeout);
+                releaseExport.TrySetResult();
                 Assert.IsFalse(exporter.Disposed.Task.IsCompleted);
                 releaseCallback.TrySetResult();
                 await exporter.Disposed.Task.WaitAsync(_testTimeout);

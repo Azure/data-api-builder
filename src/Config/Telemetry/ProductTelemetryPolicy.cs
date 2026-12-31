@@ -15,7 +15,7 @@ public static class ProductTelemetryPolicy
     /// <summary>Validation override: sends to DAB_PRODUCT_TELEMETRY_CONNECTION_STRING instead of the release destination.</summary>
     public const string TEST_MODE_ENV_VAR = "DAB_PRODUCT_TELEMETRY_TEST_MODE";
 
-    /// <summary>CELA-approved disclosure shared by engine and CLI.</summary>
+    /// <summary>Disclosure shared by engine and CLI.</summary>
     public const string NOTICE_TEXT = "Telemetry\n"
         + "---------\n"
         + "Data API builder collects usage data to help Microsoft improve the product. It does not include your data, queries, names or connection strings. To opt out, set the DAB_TELEMETRY_OPT_OUT environment variable to 1 or true.\n"

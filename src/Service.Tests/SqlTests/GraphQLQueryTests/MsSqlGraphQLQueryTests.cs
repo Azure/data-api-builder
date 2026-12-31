@@ -47,6 +47,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { __typename } }", DisplayName = "Many-many item typename")]
         [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { id } }", DisplayName = "Many-many item field")]
         [DataRow("TestNestedFilterChained_EntityReadForbidden", "publishers { __typename }", DisplayName = "Many-one typename")]
+        [DataRow("TestFieldExcludedForAggregation", "authors { hasNextPage }", DisplayName = "Role absent from target entity")]
         public async Task NestedRelationshipRequiresReadPermission(string role, string selection)
         {
             string query = $"{{ booksNF(first: 1) {{ items {{ {selection} }} }} }}";
@@ -74,6 +75,40 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
             JsonElement result = await ExecuteGraphQLRequestAsync(query, queryName, isAuthenticated, clientRoleHeader: role);
 
             Assert.IsTrue(result.TryGetProperty("items", out _), result.ToString());
+        }
+
+        /// <summary>
+        /// An entity readable by 'anonymous' is readable through a relationship by every role,
+        /// even when the role's own permissions on it don't include read.
+        /// </summary>
+        [TestMethod]
+        public async Task NestedRelationshipAllowsPublicEntity()
+        {
+            string query = "{ booksNF(first: 1) { items { websiteplacement { __typename } } } }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "authenticated");
+
+            Assert.IsTrue(result.TryGetProperty("items", out _), result.ToString());
+        }
+
+        /// <summary>
+        /// Selections removed by @skip or @include don't require permissions.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("items { id authors @skip(if: true) { hasNextPage } }", DisplayName = "Skipped relationship")]
+        [DataRow("items { id authors @include(if: $no) { hasNextPage } }", DisplayName = "Variable-driven include")]
+        [DataRow("items { id ... @include(if: false) { authors { hasNextPage } } }", DisplayName = "Excluded inline fragment")]
+        [DataRow("items { id ...authorInfo @skip(if: true) }", DisplayName = "Excluded fragment spread")]
+        [DataRow("items @skip(if: true) { authors { hasNextPage } } hasNextPage", DisplayName = "Skipped items")]
+        public async Task NestedRelationshipExcludedByDirectiveIsNotAuthorized(string selection)
+        {
+            string query = (selection.Contains("$no") ? "query($no: Boolean = false) " : string.Empty)
+                + $"{{ booksNF(first: 1) {{ {selection} }} }}"
+                + (selection.Contains("...authorInfo") ? " fragment authorInfo on bookNF { authors { hasNextPage } }" : string.Empty);
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestNestedFilter_EntityReadForbidden");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
         }
 
         /// <summary>

@@ -227,7 +227,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             // SelectionSet will not be null when a field is not a leaf.
             // There may be another entity to resolve as a sub-query.
-            if (queryField != null && queryField.SelectionSet != null)
+            if (queryField != null && queryField.SelectionSet != null && !IsExcludedFromExecution(queryField))
             {
                 AddGraphQLFields(queryField.SelectionSet.Selections, runtimeConfigProvider);
             }
@@ -482,7 +482,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 {
                     ProcessGroupByField(queryField, ctx, authorizationResolver);
                 }
-                else
+                else if (!IsExcludedFromExecution(queryField))
                 {
                     AddGraphQLFields(queryField.SelectionSet.Selections, runtimeConfigProvider);
                 }
@@ -757,6 +757,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             foreach (ISelectionNode node in selections)
             {
+                // Fragments and relationships which won't be executed must not be queried or authorized.
+                if (node is not FieldNode { SelectionSet: null } && IsExcludedFromExecution(node))
+                {
+                    continue;
+                }
+
                 if (node.Kind == SyntaxKind.FragmentSpread)
                 {
                     if (_ctx == null)
@@ -883,6 +889,43 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
+        /// Whether a @skip or @include directive removes the selection from the request.
+        /// </summary>
+        private bool IsExcludedFromExecution(ISelectionNode node)
+        {
+            IReadOnlyList<DirectiveNode> directives = node switch
+            {
+                FieldNode field => field.Directives,
+                FragmentSpreadNode fragmentSpread => fragmentSpread.Directives,
+                InlineFragmentNode inlineFragment => inlineFragment.Directives,
+                _ => Array.Empty<DirectiveNode>()
+            };
+
+            foreach (DirectiveNode directive in directives)
+            {
+                bool isSkip = directive.Name.Value == "skip";
+                if (!isSkip && directive.Name.Value != "include")
+                {
+                    continue;
+                }
+
+                IValueNode condition = directive.Arguments.First(argument => argument.Name.Value == "if").Value;
+                if (condition is VariableNode variable)
+                {
+                    condition = _ctx!.Variables.GetValue<IValueNode>(variable.Name.Value);
+                }
+
+                // @skip excludes when true, @include excludes when false.
+                if (condition is BooleanValueNode boolean && boolean.Value == isSkip)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// A relationship can be traversed only by a role which can read its target entity. This applies to
         /// every selection on the relationship, including ones which reference none of the target's fields
         /// such as hasNextPage or __typename.
@@ -893,10 +936,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             string role = Core.Authorization.AuthorizationResolver.GetRoleOfGraphQLRequest(_ctx!);
 
-            // As with root queries, 'authenticated' also has the access granted to 'anonymous'.
-            bool isReadAllowed = AuthorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, role, EntityActionOperation.Read)
-                || (role.Equals(Core.Authorization.AuthorizationResolver.ROLE_AUTHENTICATED, StringComparison.OrdinalIgnoreCase)
-                    && AuthorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, Core.Authorization.AuthorizationResolver.ROLE_ANONYMOUS, EntityActionOperation.Read));
+            // Same rule as the @authorize directive of root queries, which is omitted (public) when
+            // 'anonymous' can read the entity.
+            List<string> readRoles = IAuthorizationResolver.GetRolesForOperation(
+                entityName,
+                EntityActionOperation.Read,
+                AuthorizationResolver.EntityPermissionsMap).ToList();
+            bool isReadAllowed = readRoles.Contains(Core.Authorization.AuthorizationResolver.ROLE_ANONYMOUS)
+                || AuthorizationResolver.IsRoleAllowedByDirective(role, readRoles);
 
             if (!isReadAllowed)
             {

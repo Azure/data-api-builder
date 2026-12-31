@@ -93,6 +93,27 @@ Example:
 `--data-source.options.set-session-context`.
 
 
+## Custom JWT roles
+
+For `runtime.host.authentication.provider: "Custom"`, the optional JWT settings
+below tell DAB where to read roles after validating a token:
+
+| JWT setting | Default | Examples |
+| --- | --- | --- |
+| `roles-path` | `roles` | `realm_access.roles`, `resource_access['dab-api'].roles`, `['https://example.com/roles']` |
+| `roles-format` | `array` | `array` for a JSON array, `string` for a single role, or `delimited-string` for a scope or role list |
+| `roles-delimiter` | A space | Set to `,` for a comma-separated role list. Only valid with `delimited-string`. |
+
+Use the corresponding `--runtime.host.authentication.jwt.roles-*` options
+with `dab configure`, or `--auth.roles-*` with `dab init`.
+
+Without `X-MS-API-ROLE`, a valid token uses the `Authenticated` role. When
+selecting a custom role, the header must match an extracted role exactly,
+including case. A missing claim or unmatched role returns 403; a claim whose
+value does not match the configured format returns 401. Use the request
+correlation ID to investigate role selection without logging tokens or raw
+claim values.
+
 ## Implementation Details
 
 1. Add the New `dab configure` options in `ConfigureOptions.cs` located at `src\Cli\Commands\ConfigureOptions.cs`.

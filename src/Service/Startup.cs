@@ -1175,6 +1175,7 @@ namespace Azure.DataApiBuilder.Service
                             // See https://learn.microsoft.com/en-us/dotnet/api/system.security.claims.claimsprincipal.isinrole#remarks
                             RoleClaimType = AuthenticationOptions.ROLE_CLAIM_TYPE
                         };
+                        options.ConfigureCustomJwtRoleExtraction(authOptions);
                     });
                 }
                 else if (authOptions.IsEasyAuthAuthenticationProvider())

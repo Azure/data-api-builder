@@ -1381,6 +1381,7 @@ public class RuntimeConfigValidator : IConfigValidator
     {
         foreach ((string entityName, Entity entity) in runtimeConfig.Entities)
         {
+            ValidateUniquePermissionRoles(entityName, entity);
             HashSet<EntityActionOperation> totalSupportedOperationsFromAllRoles = new();
             foreach (EntityPermission permissionSetting in entity.Permissions)
             {
@@ -2035,6 +2036,29 @@ public class RuntimeConfigValidator : IConfigValidator
 
             // Running only in developer mode to ensure fast and smooth startup in production.
             ValidatePermissionsInConfig(runtimeConfig);
+        }
+        else
+        {
+            // Duplicate roles are ambiguous at runtime even when the full permission validation is skipped.
+            foreach ((string entityName, Entity entity) in runtimeConfig.Entities)
+            {
+                ValidateUniquePermissionRoles(entityName, entity);
+            }
+        }
+    }
+
+    private void ValidateUniquePermissionRoles(string entityName, Entity entity)
+    {
+        HashSet<string> roleNames = new(StringComparer.OrdinalIgnoreCase);
+        foreach (EntityPermission permission in entity.Permissions)
+        {
+            if (!roleNames.Add(permission.Role))
+            {
+                HandleOrRecordException(new DataApiBuilderException(
+                    message: $"Duplicate role '{permission.Role}' defined for entity '{entityName}'. Role names must be unique per entity.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError));
+            }
         }
     }
 }

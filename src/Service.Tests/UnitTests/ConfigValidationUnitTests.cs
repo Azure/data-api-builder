@@ -45,6 +45,115 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             "Configure exactly one OBO credential method. DAB_OBO_CLIENT_SECRET and DAB_OBO_MANAGED_IDENTITY_CLIENT_ID cannot both be set.";
 
         /// <summary>
+        /// Duplicate role names on an entity are reported in both validation modes.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("jerry", EntityActionOperation.All, false)]
+        [DataRow("jerry", EntityActionOperation.Read, false)]
+        [DataRow("JERRY", EntityActionOperation.All, false)]
+        [DataRow("anonymous", EntityActionOperation.All, false)]
+        [DataRow("authenticated", EntityActionOperation.All, false)]
+        [DataRow("jerry", EntityActionOperation.All, true)]
+        [DataRow("JERRY", EntityActionOperation.Read, true)]
+        public void DuplicateRoleNamesAreRejected(string duplicateRole, EntityActionOperation operation, bool isValidateOnly)
+        {
+            string role = duplicateRole.ToLowerInvariant();
+            RuntimeConfig runtimeConfig = AuthorizationHelpers.InitRuntimeConfig(roleName: role);
+            Entity entity = runtimeConfig.Entities[AuthorizationHelpers.TEST_ENTITY];
+            runtimeConfig = runtimeConfig with
+            {
+                Entities = new(new Dictionary<string, Entity>
+                {
+                    [AuthorizationHelpers.TEST_ENTITY] = entity with
+                    {
+                        Permissions = new EntityPermission[]
+                        {
+                            new("anotherRole", new EntityAction[] { new(EntityActionOperation.Read, null, null) }),
+                            new(role, new EntityAction[] { new(EntityActionOperation.All, null, null) }),
+                            new(duplicateRole, new EntityAction[] { new(operation, null, null) })
+                        }
+                    }
+                })
+            };
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator(isValidateOnly);
+            DataApiBuilderException ex;
+            if (isValidateOnly)
+            {
+                configValidator.ValidatePermissionsInConfig(runtimeConfig);
+                Assert.AreEqual(1, configValidator.ConfigValidationExceptions.Count);
+                ex = (DataApiBuilderException)configValidator.ConfigValidationExceptions[0];
+            }
+            else
+            {
+                ex = Assert.ThrowsException<DataApiBuilderException>(() => configValidator.ValidatePermissionsInConfig(runtimeConfig));
+            }
+
+            Assert.AreEqual($"Duplicate role '{duplicateRole}' defined for entity '{AuthorizationHelpers.TEST_ENTITY}'. Role names must be unique per entity.", ex.Message);
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, ex.SubStatusCode);
+        }
+
+        [TestMethod]
+        public void DuplicateRoleNamesAreRejectedDuringProductionStartup()
+        {
+            RuntimeConfig runtimeConfig = AuthorizationHelpers.InitRuntimeConfig(roleName: "reader", operation: EntityActionOperation.Read);
+            runtimeConfig.Runtime.Host.Mode = HostMode.Production;
+            Entity entity = runtimeConfig.Entities[AuthorizationHelpers.TEST_ENTITY];
+            runtimeConfig = runtimeConfig with
+            {
+                Entities = new(new Dictionary<string, Entity>
+                {
+                    [AuthorizationHelpers.TEST_ENTITY] = entity with
+                    {
+                        Permissions = new EntityPermission[]
+                        {
+                            entity.Permissions[0],
+                            new("READER", new EntityAction[] { new(EntityActionOperation.Read, null, null) })
+                        }
+                    }
+                })
+            };
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+            DataApiBuilderException ex = Assert.ThrowsException<DataApiBuilderException>(
+                () => configValidator.ValidateEntityAndAutoentityConfigurations(runtimeConfig));
+
+            Assert.AreEqual($"Duplicate role 'READER' defined for entity '{AuthorizationHelpers.TEST_ENTITY}'. Role names must be unique per entity.", ex.Message);
+        }
+
+        /// <summary>
+        /// Distinct roles on an entity and the same role on different entities remain valid.
+        /// </summary>
+        [TestMethod]
+        public void UniqueRoleNamesPerEntityAreAllowed()
+        {
+            RuntimeConfig runtimeConfig = AuthorizationHelpers.InitRuntimeConfig(roleName: "jerry");
+            Entity entity = runtimeConfig.Entities[AuthorizationHelpers.TEST_ENTITY];
+            entity = entity with
+            {
+                Permissions = new EntityPermission[]
+                {
+                    entity.Permissions[0],
+                    new("anonymous", new EntityAction[] { new(EntityActionOperation.Read, null, null) })
+                }
+            };
+            runtimeConfig = runtimeConfig with
+            {
+                Entities = new(new Dictionary<string, Entity>
+                {
+                    [AuthorizationHelpers.TEST_ENTITY] = entity,
+                    ["AnotherEntity"] = entity
+                })
+            };
+            Assert.IsTrue(runtimeConfig.TryAddEntityNameToDataSourceName("AnotherEntity"));
+
+            RuntimeConfigValidator configValidator = InitializeRuntimeConfigValidator();
+            configValidator.ValidatePermissionsInConfig(runtimeConfig);
+            Assert.AreEqual(0, configValidator.ConfigValidationExceptions.Count);
+        }
+
+        /// <summary>
         /// Test method to validate that an appropriate exception is thrown when database policy tries to reference a field
         /// which is not accessible.
         /// </summary>

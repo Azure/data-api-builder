@@ -39,7 +39,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: host);
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsTrue(allowed, $"Loopback host '{host}' should be trusted. Reason: {reason}");
             Assert.IsNull(reason);
@@ -55,7 +55,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "attacker.com");
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsFalse(allowed, "Untrusted attacker host should be rejected.");
             StringAssert.Contains(reason, "Host header");
@@ -91,7 +91,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "localhost", port: 8087);
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsTrue(allowed, $"Loopback host with a port should be trusted. Reason: {reason}");
             Assert.IsNull(reason);
@@ -152,7 +152,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "localhost", origin: "http://attacker.com");
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsFalse(allowed, "Untrusted Origin should be rejected even with a trusted Host.");
             StringAssert.Contains(reason, "Origin header");
@@ -167,7 +167,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "localhost", port: 5000, origin: "http://localhost:5000");
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsTrue(allowed, $"Trusted Host and Origin should be allowed. Reason: {reason}");
             Assert.IsNull(reason);
@@ -183,7 +183,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "localhost", origin: "null");
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsFalse(allowed, "Opaque 'null' Origin should be rejected.");
             StringAssert.Contains(reason, "Origin header");
@@ -199,7 +199,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = BuildRequest(host: "127.0.0.1");
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsTrue(allowed, "A request with a trusted Host and no Origin should be allowed.");
             Assert.IsNull(reason);
@@ -214,7 +214,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             HttpRequest request = new DefaultHttpContext().Request;
 
             bool allowed = McpDnsRebindingProtectionMiddleware.IsRequestFromTrustedHost(
-                request, configuredAllowedHosts: null, out string reason);
+                request, configuredAllowedHosts: new List<string>(), out string reason);
 
             Assert.IsFalse(allowed, "An empty Host header should be rejected.");
             StringAssert.Contains(reason, "Host header");
@@ -230,7 +230,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [TestMethod]
         public async Task InvokeAsync_NonMcpPath_CallsNext()
         {
-            RuntimeConfigProvider provider = BuildProvider(BuildConfig());
+            RuntimeConfigProvider provider = BuildProvider(
+                BuildConfig(allowedHosts: new List<string> { "dab.contoso.com" }));
             (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
 
             HttpContext context = BuildContext(path: "/api/Book", host: "attacker.com");
@@ -246,7 +247,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [TestMethod]
         public async Task InvokeAsync_McpDisabled_CallsNext()
         {
-            RuntimeConfigProvider provider = BuildProvider(BuildConfig(mcpEnabled: false));
+            RuntimeConfigProvider provider = BuildProvider(
+                BuildConfig(mcpEnabled: false, allowedHosts: new List<string> { "dab.contoso.com" }));
             (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
 
             HttpContext context = BuildContext(path: MCP_PATH, host: "attacker.com");
@@ -256,20 +258,63 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         /// <summary>
-        /// A DNS rebinding request to the MCP path with an untrusted Host is rejected with 403
-        /// and does not reach the MCP endpoint.
+        /// When allowed-hosts is not in the config, requests to the MCP path are not restricted
+        /// by Host or Origin, so configs written before the property existed keep working.
         /// </summary>
-        [TestMethod]
-        public async Task InvokeAsync_McpPathUntrustedHost_ReturnsForbidden()
+        [DataTestMethod]
+        [DataRow("dab.contoso.com", null, DisplayName = "non-loopback host name")]
+        [DataRow("192.168.1.50", null, DisplayName = "LAN address")]
+        [DataRow("localhost", "https://app.contoso.com", DisplayName = "loopback host, non-loopback origin")]
+        [DataRow("dab.contoso.com", "https://app.contoso.com", DisplayName = "non-loopback host and origin")]
+        public async Task InvokeAsync_AllowedHostsOmitted_CallsNext(string host, string origin)
         {
             RuntimeConfigProvider provider = BuildProvider(BuildConfig());
             (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
 
-            HttpContext context = BuildContext(path: MCP_PATH, host: "attacker.com", origin: "http://attacker.com");
+            HttpContext context = BuildContext(path: MCP_PATH, host: host, origin: origin);
             await middleware.InvokeAsync(context, provider);
 
-            Assert.IsFalse(next.WasCalled, "The MCP endpoint must not be reached for an untrusted host.");
+            Assert.IsTrue(next.WasCalled, "Requests should not be restricted when allowed-hosts is omitted.");
+            Assert.AreEqual(StatusCodes.Status200OK, context.Response.StatusCode);
+        }
+
+        /// <summary>
+        /// With an explicit allowed-hosts list, a request to the MCP path with an untrusted Host
+        /// or Origin is rejected with 403 and does not reach the MCP endpoint.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("attacker.com", null, DisplayName = "untrusted host")]
+        [DataRow("attacker.com", "http://attacker.com", DisplayName = "untrusted host and origin")]
+        [DataRow("dab.contoso.com", "http://attacker.com", DisplayName = "trusted host, untrusted origin")]
+        public async Task InvokeAsync_McpPathUntrustedHostOrOrigin_ReturnsForbidden(string host, string origin)
+        {
+            RuntimeConfigProvider provider = BuildProvider(
+                BuildConfig(allowedHosts: new List<string> { "dab.contoso.com" }));
+            (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
+
+            HttpContext context = BuildContext(path: MCP_PATH, host: host, origin: origin);
+            await middleware.InvokeAsync(context, provider);
+
+            Assert.IsFalse(next.WasCalled, "The MCP endpoint must not be reached for an untrusted host or origin.");
             Assert.AreEqual(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+        }
+
+        /// <summary>
+        /// An explicit empty list is not the same as omitting allowed-hosts: only loopback
+        /// hosts are trusted.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("localhost", true, DisplayName = "loopback host is allowed")]
+        [DataRow("dab.contoso.com", false, DisplayName = "non-loopback host is rejected")]
+        public async Task InvokeAsync_EmptyAllowedHosts_TrustsLoopbackOnly(string host, bool isAllowed)
+        {
+            RuntimeConfigProvider provider = BuildProvider(BuildConfig(allowedHosts: new List<string>()));
+            (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
+
+            HttpContext context = BuildContext(path: MCP_PATH, host: host);
+            await middleware.InvokeAsync(context, provider);
+
+            Assert.AreEqual(isAllowed, next.WasCalled);
         }
 
         /// <summary>
@@ -278,7 +323,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [TestMethod]
         public async Task InvokeAsync_McpPathLoopbackHost_CallsNext()
         {
-            RuntimeConfigProvider provider = BuildProvider(BuildConfig());
+            RuntimeConfigProvider provider = BuildProvider(
+                BuildConfig(allowedHosts: new List<string> { "dab.contoso.com" }));
             (McpDnsRebindingProtectionMiddleware middleware, NextTracker next) = BuildMiddleware();
 
             HttpContext context = BuildContext(path: MCP_PATH, host: "localhost", port: 5000);

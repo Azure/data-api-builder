@@ -1026,8 +1026,8 @@ namespace Azure.DataApiBuilder.Service
 
             // Protect the browser-reachable MCP Streamable HTTP transport against DNS rebinding
             // attacks by validating the Host and Origin headers before the request reaches the
-            // MCP endpoint. Loopback hosts are always trusted; additional trusted hosts can be
-            // configured via runtime.mcp.allowed-hosts.
+            // MCP endpoint. Only applies when trusted hosts are configured via
+            // runtime.mcp.allowed-hosts, which allows all hosts by default.
             app.UseMiddleware<McpDnsRebindingProtectionMiddleware>();
 
             IRequestExecutorManager requestExecutorManager = app.ApplicationServices.GetRequiredService<IRequestExecutorManager>();

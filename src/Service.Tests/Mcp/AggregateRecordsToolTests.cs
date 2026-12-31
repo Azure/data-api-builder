@@ -544,7 +544,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"first\":0}", "InvalidArguments", DisplayName = "Page size must be positive")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"first\":1}", "InvalidArguments", DisplayName = "Page size requires group-by")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"after\":\"MA==\"}", "InvalidArguments", DisplayName = "Cursor requires page size")]
-        [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"after\":\"MA==\"}", "InvalidArguments", DisplayName = "Grouped cursor still requires page size")]
+        [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"after\":\"MA==\"}", "EntityNotFound", DisplayName = "Grouped cursor without page size reaches metadata resolution")]
         [DataRow("{\"entity\":\"Book\",\"function\":\"count\",\"groupby\":[\"title\"],\"having\":{\"in\":[]}}", "InvalidArguments", DisplayName = "Having in-list cannot be empty")]
         public async Task AggregateRecords_AdditionalArgumentEdges_ReturnExpectedError(string json, string expectedError)
         {
@@ -659,6 +659,179 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             AggregateRecordsTool.AggregateArguments parsed = (AggregateRecordsTool.AggregateArguments)parameters[3]!;
             Assert.AreEqual(expectedDirection, parsed.Orderby);
             CollectionAssert.AreEqual(new[] { "title" }, parsed.Groupby);
+        }
+
+        #endregion
+
+        #region Grouped Pagination Tests (Issue #3981)
+
+        /// <summary>
+        /// A grouped aggregation without 'first' uses the configured default page size, so the
+        /// response is paginated instead of returning up to default-page-size + 1 groups with no
+        /// sign that more exist. https://github.com/Azure/data-api-builder/issues/3981
+        /// </summary>
+        [DataTestMethod]
+        [DataRow(null, 100, DisplayName = "No pagination section uses the built-in default page size")]
+        [DataRow(25, 25, DisplayName = "Configured default-page-size is used")]
+        [DataRow(-1, 100000, DisplayName = "default-page-size -1 uses the max page size")]
+        public void TryParseAndValidateArguments_GroupByWithoutFirst_UsesDefaultPageSize(int? defaultPageSize, int expectedFirst)
+        {
+            PaginationOptions? pagination = defaultPageSize is null ? null : new PaginationOptions(DefaultPageSize: defaultPageSize);
+            AggregateRecordsTool.AggregateArguments parsed = ParseValidArguments(
+                "{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"]}",
+                CreateConfig(pagination: pagination));
+
+            Assert.AreEqual(expectedFirst, parsed.First);
+        }
+
+        /// <summary>
+        /// The follow-up request for the next page sends the same inputs plus the returned endCursor
+        /// as 'after'. When the first request omitted 'first', the follow-up does too, so it must
+        /// page with the default page size from the cursor's offset instead of being rejected.
+        /// </summary>
+        [TestMethod]
+        public void GroupByCursorWithoutFirst_ContinuesWithDefaultPageSize()
+        {
+            string after = Convert.ToBase64String(Encoding.UTF8.GetBytes("100"));
+            AggregateRecordsTool.AggregateArguments args = ParseValidArguments(
+                $"{{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"],\"after\":\"{after}\"}}",
+                CreateConfig());
+
+            Assert.AreEqual(100, args.First);
+            Assert.AreEqual(after, args.After);
+
+            SqlQueryStructure structure = CreateUninitializedQueryStructure();
+            Mock<IQueryBuilder> builder = new();
+            builder.Setup(x => x.QuoteIdentifier(It.IsAny<string>()))
+                .Returns((string value) => $"[{value}]");
+            InvokePrivate<string>(
+                "ApplyOrderByAndPagination",
+                "SELECT TOP 101 [title], sum([price]) AS [sum_price] FROM [books] GROUP BY [title] FOR JSON PATH",
+                args, structure, builder.Object, "price", "sum_price");
+
+            Assert.AreEqual(100, structure.Parameters["@param0"].Value);
+            Assert.AreEqual(101, structure.Parameters["@param1"].Value);
+
+            JsonArray rows = new();
+            for (int i = 101; i <= 120; i++)
+            {
+                rows.Add(new JsonObject { ["title"] = $"C{i}", ["sum_price"] = i });
+            }
+
+            CallToolResult result = InvokePrivateResponseBuilder(
+                "BuildPaginatedResponse", rows, args.First!.Value, args.After, "Book", null);
+            JsonElement page = ParseContent(result).GetProperty("result");
+
+            Assert.AreEqual(20, page.GetProperty("items").GetArrayLength());
+            Assert.IsFalse(page.GetProperty("hasNextPage").GetBoolean());
+        }
+
+        [TestMethod]
+        public void TryParseAndValidateArguments_WithoutGroupBy_LeavesFirstUnset()
+        {
+            AggregateRecordsTool.AggregateArguments parsed = ParseValidArguments(
+                "{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\"}",
+                CreateConfig(pagination: new PaginationOptions(DefaultPageSize: 25)));
+
+            Assert.IsNull(parsed.First);
+        }
+
+        [DataTestMethod]
+        [DataRow(10, DisplayName = "first below max-page-size")]
+        [DataRow(25, DisplayName = "first equal to max-page-size")]
+        public void TryParseAndValidateArguments_GroupByFirstWithinMaxPageSize_IsKept(int first)
+        {
+            AggregateRecordsTool.AggregateArguments parsed = ParseValidArguments(
+                $"{{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"],\"first\":{first}}}",
+                CreateConfig(pagination: new PaginationOptions(DefaultPageSize: 10, MaxPageSize: 25)));
+
+            Assert.AreEqual(first, parsed.First);
+        }
+
+        /// <summary>
+        /// Grouped aggregation rejects a 'first' above max-page-size, as read_records does.
+        /// </summary>
+        [TestMethod]
+        public async Task AggregateRecords_GroupByFirstAboveMaxPageSize_ReturnsInvalidArguments()
+        {
+            IServiceProvider sp = CreateServiceProvider(CreateConfig(pagination: new PaginationOptions(DefaultPageSize: 10, MaxPageSize: 25)));
+
+            CallToolResult result = await ExecuteToolAsync(
+                sp, "{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"],\"first\":120}");
+
+            string message = AssertErrorResult(result, "InvalidArguments");
+            StringAssert.Contains(message, "max page size of 25");
+            StringAssert.Contains(message, "120");
+        }
+
+        /// <summary>
+        /// End to end through SQL rewriting and response building: the default-page-size + 1
+        /// lookahead row is fetched with OFFSET/FETCH instead of TOP and trimmed from the response,
+        /// and hasNextPage reports that more groups exist.
+        /// </summary>
+        [TestMethod]
+        public void GroupByWithoutFirst_PagesDefaultPageSizeAndReportsNextPage()
+        {
+            AggregateRecordsTool.AggregateArguments args = ParseValidArguments(
+                "{\"entity\":\"Book\",\"function\":\"sum\",\"field\":\"price\",\"groupby\":[\"title\"]}",
+                CreateConfig());
+            SqlQueryStructure structure = CreateUninitializedQueryStructure();
+            Mock<IQueryBuilder> builder = new();
+            builder.Setup(x => x.QuoteIdentifier(It.IsAny<string>()))
+                .Returns((string value) => $"[{value}]");
+
+            string sql = InvokePrivate<string>(
+                "ApplyOrderByAndPagination",
+                "SELECT TOP 101 [title], sum([price]) AS [sum_price] FROM [books] GROUP BY [title] FOR JSON PATH",
+                args, structure, builder.Object, "price", "sum_price");
+
+            Assert.IsFalse(sql.Contains("TOP"), $"TOP must be removed when paginating. SQL: {sql}");
+            StringAssert.Contains(sql, "OFFSET @param0 ROWS FETCH NEXT @param1 ROWS ONLY FOR JSON PATH");
+            Assert.AreEqual(0, structure.Parameters["@param0"].Value);
+            Assert.AreEqual(101, structure.Parameters["@param1"].Value);
+
+            JsonArray rows = new();
+            for (int i = 1; i <= 101; i++)
+            {
+                rows.Add(new JsonObject { ["title"] = $"C{i}", ["sum_price"] = i });
+            }
+
+            CallToolResult result = InvokePrivateResponseBuilder(
+                "BuildPaginatedResponse", rows, args.First!.Value, args.After, "Book", null);
+            JsonElement page = ParseContent(result).GetProperty("result");
+
+            Assert.AreEqual(100, page.GetProperty("items").GetArrayLength());
+            Assert.IsTrue(page.GetProperty("hasNextPage").GetBoolean());
+            Assert.AreEqual("100", Encoding.UTF8.GetString(Convert.FromBase64String(page.GetProperty("endCursor").GetString()!)));
+        }
+
+        [TestMethod]
+        public void ApplyOrderByAndPagination_UnlimitedPageSize_DoesNotOverflowLookahead()
+        {
+            SqlQueryStructure structure = CreateUninitializedQueryStructure();
+            Mock<IQueryBuilder> builder = new();
+            builder.Setup(x => x.QuoteIdentifier(It.IsAny<string>()))
+                .Returns((string value) => $"[{value}]");
+            AggregateRecordsTool.AggregateArguments args = CreateAggregateArguments(
+                first: int.MaxValue,
+                groupby: new() { "category" });
+
+            InvokePrivate<string>(
+                "ApplyOrderByAndPagination", "SELECT value FOR JSON PATH", args, structure, builder.Object, "price", "sum_price");
+
+            Assert.AreEqual(int.MaxValue, structure.Parameters["@param1"].Value);
+        }
+
+        private static AggregateRecordsTool.AggregateArguments ParseValidArguments(string json, RuntimeConfig config)
+        {
+            using JsonDocument arguments = JsonDocument.Parse(json);
+            object?[] parameters = { arguments, config, "aggregate_records", null, null };
+
+            CallToolResult? error = InvokePrivateWithMutableArguments<CallToolResult?>(
+                "TryParseAndValidateArguments", parameters);
+
+            Assert.IsNull(error, error is null ? null : GetText(error));
+            return (AggregateRecordsTool.AggregateArguments)parameters[3]!;
         }
 
         #endregion
@@ -830,7 +1003,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         [DataTestMethod]
         [DataRow(0, true, 1, null, false, "first", DisplayName = "Page size without group-by is rejected")]
         [DataRow(0, true, null, "MA==", false, "after", DisplayName = "Cursor without group-by is rejected")]
-        [DataRow(1, true, null, "MA==", false, "first", DisplayName = "Cursor without page size is rejected")]
+        [DataRow(1, true, null, "MA==", true, null, DisplayName = "Grouped cursor without page size is allowed")]
         [DataRow(0, true, null, null, true, null, DisplayName = "Order-by without group-by is ignored")]
         public void ValidateGroupByDependencies_HandlesEveryDependency(
             int groupbyCount,
@@ -1298,7 +1471,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
 
         #region Test Infrastructure
 
-        private static RuntimeConfig CreateConfig(bool aggregateRecordsEnabled = true)
+        private static RuntimeConfig CreateConfig(bool aggregateRecordsEnabled = true, PaginationOptions? pagination = null)
         {
             Dictionary<string, Entity> entities = new()
             {
@@ -1335,7 +1508,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                             aggregateRecords: aggregateRecordsEnabled
                         )
                     ),
-                    Host: new(Cors: null, Authentication: null, Mode: HostMode.Development)
+                    Host: new(Cors: null, Authentication: null, Mode: HostMode.Development),
+                    Pagination: pagination
                 ),
                 Entities: new(entities)
             );

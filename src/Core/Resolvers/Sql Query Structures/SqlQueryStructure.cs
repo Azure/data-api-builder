@@ -886,8 +886,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
         }
 
-        private bool IsSelectionIncluded(IReadOnlyList<DirectiveNode> directives)
+        private bool IsSelectionIncluded(IReadOnlyList<DirectiveNode>? directives)
         {
+            if (directives is null)
+            {
+                return true;
+            }
+
             foreach (DirectiveNode directive in directives)
             {
                 string directiveName = directive.Name.Value;

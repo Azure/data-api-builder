@@ -38,6 +38,15 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             HttpContext context,
             IAuthorizationResolver authorizationResolver,
             ISqlMetadataProvider sqlMetadataProvider)
+            => ProcessAuthorizationPolicies(operationType, queryStructure, context, authorizationResolver, sqlMetadataProvider, inheritAnonymousRead: false);
+
+        internal static void ProcessAuthorizationPolicies(
+            EntityActionOperation operationType,
+            BaseQueryStructure queryStructure,
+            HttpContext context,
+            IAuthorizationResolver authorizationResolver,
+            ISqlMetadataProvider sqlMetadataProvider,
+            bool inheritAnonymousRead)
         {
             if (!context.Request.Headers.TryGetValue(AuthorizationResolver.CLIENT_ROLE_HEADER, out StringValues roleHeaderValue))
             {
@@ -53,6 +62,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             Dictionary<string, DatabaseObject> entitiesToProcess = new();
             if (queryStructure is BaseSqlQueryStructure baseSqlQueryStructure)
             {
+                if (inheritAnonymousRead && operationType is EntityActionOperation.Read
+                    && !authorizationResolver.AreRoleAndOperationDefinedForEntity(queryStructure.EntityName, clientRoleHeader, operationType)
+                    && authorizationResolver.AreRoleAndOperationDefinedForEntity(queryStructure.EntityName, AuthorizationResolver.ROLE_ANONYMOUS, operationType))
+                {
+                    clientRoleHeader = AuthorizationResolver.ROLE_ANONYMOUS;
+                }
+
                 ProcessFilter(
                     context: context,
                     authorizationResolver: authorizationResolver,

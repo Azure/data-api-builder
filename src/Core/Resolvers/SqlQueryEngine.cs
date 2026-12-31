@@ -328,7 +328,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             if (runtimeConfig.CanUseCache(dataSourceName))
             {
                 // Entity level cache behavior checks
-                bool dbPolicyConfigured = !string.IsNullOrEmpty(structure.DbPolicyPredicatesForOperations[EntityActionOperation.Read]);
+                bool dbPolicyConfigured = HasReadPolicy(structure);
                 bool entityCacheEnabled = runtimeConfig.IsEntityCachingEnabled(structure.EntityName);
 
                 // If a db policy is configured for the read operation in the context of the executing role, skip the cache.
@@ -360,6 +360,13 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 dataSourceName: dataSourceName);
 
             return response;
+        }
+
+        // Whether the query or any joined subquery has a read policy applied.
+        private static bool HasReadPolicy(SqlQueryStructure structure)
+        {
+            return !string.IsNullOrEmpty(structure.DbPolicyPredicatesForOperations[EntityActionOperation.Read])
+                || structure.JoinQueries.Values.Any(HasReadPolicy);
         }
 
         private async Task<JsonDocument?> GetResultInCacheScenario(

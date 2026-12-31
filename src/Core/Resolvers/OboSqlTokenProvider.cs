@@ -110,12 +110,18 @@ public sealed class OboSqlTokenProvider : IOboTokenProvider
                 subStatusCode: DataApiBuilderException.SubStatusCodes.OboAuthenticationFailure);
         }
 
+        string scope = $"{databaseAudience.TrimEnd('/')}/.default";
         string authContextHash = ComputeAuthorizationContextHash(principal);
-        string cacheKey = BuildCacheKey(subjectId, tenantId, authContextHash);
+        string cacheKey = BuildCacheKey(subjectId, tenantId, scope, authContextHash);
 
         try
         {
-            string[] scopes = [$"{databaseAudience.TrimEnd('/')}/.default"];
+            string[] scopes = [scope];
+
+            // Tokens stay in L1 only. These must be set on the call itself so that the lookup,
+            // which runs before the factory, also skips the distributed cache.
+            FusionCacheEntryOptions entryOptions = _cache.CreateEntryOptions(
+                options => options.SetSkipDistributedCache(true, true));
 
             // Track whether we had a cache hit for logging
             bool wasCacheMiss = false;
@@ -143,20 +149,20 @@ public sealed class OboSqlTokenProvider : IOboTokenProvider
                     TimeSpan tokenLifetime = result.ExpiresOn - DateTimeOffset.UtcNow;
                     TimeSpan cacheDuration = tokenLifetime - TimeSpan.FromMinutes(MIN_EARLY_REFRESH_MINUTES);
 
-                    // Ensure minimum cache duration of 1 minute
-                    if (cacheDuration < TimeSpan.FromMinutes(1))
+                    if (cacheDuration > TimeSpan.Zero)
                     {
-                        cacheDuration = TimeSpan.FromMinutes(1);
+                        // Set the cache duration based on actual token expiry
+                        ctx.Options.SetDuration(cacheDuration);
+
+                        // Enable eager refresh - token will be refreshed in background at threshold
+                        ctx.Options.SetEagerRefresh(EAGER_REFRESH_THRESHOLD);
                     }
-
-                    // Set the cache duration based on actual token expiry
-                    ctx.Options.SetDuration(cacheDuration);
-
-                    // Enable eager refresh - token will be refreshed in background at threshold
-                    ctx.Options.SetEagerRefresh(EAGER_REFRESH_THRESHOLD);
-
-                    // Ensure tokens stay in L1 only (no distributed cache for security)
-                    ctx.Options.SetSkipDistributedCache(true, true);
+                    else
+                    {
+                        // Expired or inside the refresh buffer: use for this request only.
+                        cacheDuration = TimeSpan.Zero;
+                        ctx.Options.SetSkipMemoryCacheWrite(true);
+                    }
 
                     _logger.LogInformation(
                         "{EventType}: OBO token ACQUIRED for subject {SubjectId} (traceId: {TraceId}). Expires: {ExpiresOn}, Cache TTL: {CacheDuration}.",
@@ -168,6 +174,7 @@ public sealed class OboSqlTokenProvider : IOboTokenProvider
 
                     return result.AccessToken;
                 },
+                options: entryOptions,
                 token: cancellationToken);
 
             if (!string.IsNullOrEmpty(accessToken) && !wasCacheMiss)
@@ -259,11 +266,12 @@ public sealed class OboSqlTokenProvider : IOboTokenProvider
     }
 
     /// <summary>
-    /// Builds the cache key from subject, tenant, and authorization context hash.
-    /// Format: obo:subjectId+tenantId+authContextHash
+    /// Builds the cache key from subject, tenant, token scope, and authorization context hash.
+    /// Format: obo:subjectId:tenantId:scope:authContextHash, with variable parts escaped
+    /// so that the delimiter is unambiguous.
     /// </summary>
-    private static string BuildCacheKey(string subjectId, string tenantId, string authContextHash)
+    private static string BuildCacheKey(string subjectId, string tenantId, string scope, string authContextHash)
     {
-        return $"{CACHE_KEY_PREFIX}{subjectId}{tenantId}{authContextHash}";
+        return $"{CACHE_KEY_PREFIX}{Uri.EscapeDataString(subjectId)}:{Uri.EscapeDataString(tenantId)}:{Uri.EscapeDataString(scope)}:{authContextHash}";
     }
 }

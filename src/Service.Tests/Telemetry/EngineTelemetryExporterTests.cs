@@ -242,6 +242,10 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             start.ArgumentList.Add("--logger:console;verbosity=minimal");
             start.ArgumentList.Add("--ResultsDirectory:" + Path.GetTempPath());
             start.Environment[COLD_START_WORKER] = mode;
+            start.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en-US";
+            start.Environment.Remove("APPLICATIONINSIGHTS_CLOUD_ROLE_NAME");
+            start.Environment.Remove("APPLICATIONINSIGHTS_CLOUD_ROLE_INSTANCE");
+            start.Environment.Remove("APPLICATIONINSIGHTS_COMPONENT_VERSION");
             foreach (string variable in new[] { EngineTelemetryApplicationInsightsExporter.STATSBEAT_DISABLED_VARIABLE, EngineTelemetryApplicationInsightsExporter.SDK_STATS_DISABLED_VARIABLE })
             {
                 if (initialValue is null)
@@ -263,8 +267,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 string result = await output;
                 string diagnostic = await error;
                 Assert.AreEqual(0, process.ExitCode, $"Cold-start {mode} worker ({initialValue ?? "unset"}) failed.\n" + result + diagnostic);
-                Assert.IsTrue(result.Contains("Passed:", StringComparison.Ordinal) && result.Contains("Total:", StringComparison.Ordinal),
-                    "A successful process with no selected tests is not evidence.");
+                StringAssert.Matches(result, new System.Text.RegularExpressions.Regex(@"Passed:\s*1\b.*Total:\s*1\b"),
+                    $"Expected exactly one passing cold-start test.\n{result}");
             }
             finally
             {

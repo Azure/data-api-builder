@@ -936,18 +936,18 @@ namespace Azure.DataApiBuilder.Core.Services
         }
 
         /// <summary>
-        /// Filters the exposed column names based on the superset of available fields across role permissions.
+        /// Filters the backing column names based on the superset of available fields across role permissions.
         /// A field is included if at least one role (or the specified role) has access to it.
         /// </summary>
         /// <param name="entity">The entity to check permissions for.</param>
-        /// <param name="exposedColumnNames">All exposed column names from the database.</param>
+        /// <param name="backingColumnNames">All backing column names from the database. Fields in permissions reference backing columns, not aliases.</param>
         /// <param name="role">Optional role to filter permissions. If null, returns superset of all roles.</param>
-        /// <returns>Filtered set of column names that are available based on permissions.</returns>
-        private static HashSet<string> FilterFieldsByPermissions(Entity entity, HashSet<string> exposedColumnNames, string? role = null)
+        /// <returns>Filtered set of backing column names that are available based on permissions.</returns>
+        private static HashSet<string> FilterFieldsByPermissions(Entity entity, HashSet<string> backingColumnNames, string? role = null)
         {
             if (entity?.Permissions is null || entity.Permissions.Length == 0)
             {
-                return exposedColumnNames;
+                return backingColumnNames;
             }
 
             HashSet<string> availableFields = new();
@@ -963,7 +963,7 @@ namespace Azure.DataApiBuilder.Core.Services
                 // If actions is not defined for a matching role, all fields are available
                 if (permission.Actions is null)
                 {
-                    return exposedColumnNames;
+                    return backingColumnNames;
                 }
 
                 foreach (EntityAction action in permission.Actions)
@@ -971,14 +971,14 @@ namespace Azure.DataApiBuilder.Core.Services
                     // If Fields is null, all fields are available for this action
                     if (action.Fields is null)
                     {
-                        availableFields.UnionWith(exposedColumnNames);
+                        availableFields.UnionWith(backingColumnNames);
                         continue;
                     }
 
                     // Determine included fields using ternary - either all fields or explicitly listed
                     HashSet<string> actionFields = (action.Fields.Include is null || action.Fields.Include.Contains("*"))
-                        ? new HashSet<string>(exposedColumnNames)
-                        : new HashSet<string>(action.Fields.Include.Where(f => exposedColumnNames.Contains(f)));
+                        ? new HashSet<string>(backingColumnNames)
+                        : new HashSet<string>(action.Fields.Include.Where(f => backingColumnNames.Contains(f)));
 
                     // Remove excluded fields
                     if (action.Fields.Exclude is not null && action.Fields.Exclude.Count > 0)
@@ -1317,10 +1317,11 @@ namespace Azure.DataApiBuilder.Core.Services
                 }
 
                 SourceDefinition sourceDefinition = metadataProvider.GetSourceDefinition(entityName);
-                HashSet<string> exposedColumnNames = GetExposedColumnNames(entityName, sourceDefinition.Columns.Keys.ToList(), metadataProvider);
 
-                // Filter fields based on the superset of permissions across all roles (or specific role)
-                exposedColumnNames = FilterFieldsByPermissions(entity, exposedColumnNames, role);
+                // Filter columns based on the superset of permissions across all roles (or specific role).
+                // Permissions reference backing columns, so filter before resolving the exposed names.
+                HashSet<string> availableColumnNames = FilterFieldsByPermissions(entity, sourceDefinition.Columns.Keys.ToHashSet(), role);
+                HashSet<string> exposedColumnNames = GetExposedColumnNames(entityName, availableColumnNames, metadataProvider);
 
                 // Get configured operations to determine which schemas to generate
                 Dictionary<OperationType, bool> configuredOps = GetConfiguredRestOperations(entity, dbObject, role);

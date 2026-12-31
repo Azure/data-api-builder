@@ -402,7 +402,54 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             StringAssert.Contains(serverUrl, "base");
         }
 
+        /// <summary>
+        /// Field permissions list backing column names, the schemas must list the exposed names of the allowed columns.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("id,title,publisher_id", "", "id,bookTitle,publisherId", DisplayName = "Aliased fields are documented when included")]
+        [DataRow("id,title", "", "id,bookTitle", DisplayName = "Aliased field that is not included is hidden")]
+        [DataRow(null, "title", "id,publisherId", DisplayName = "Aliased field is hidden when excluded")]
+        [DataRow("*", "publisher_id", "id,bookTitle", DisplayName = "Aliased field is hidden when excluded from the wildcard")]
+        [DataRow("id,title,publisher_id", "title", "id,publisherId", DisplayName = "Exclude wins over include for an aliased field")]
+        [DataRow("id,bookTitle", "", "id", DisplayName = "Alias in include is ignored like in the REST runtime")]
+        [DataRow(null, "bookTitle", "id,bookTitle,publisherId", DisplayName = "Alias in exclude is ignored like in the REST runtime")]
+        public void CreateDocument_FieldPermissionsWithAliases_SchemasListAllowedExposedNames(string? include, string exclude, string expected)
+        {
+            EntityActionFields fields = new(
+                Exclude: exclude.Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(),
+                Include: include?.Split(',').ToHashSet());
+            Dictionary<string, string> aliases = new() { ["title"] = "bookTitle", ["publisher_id"] = "publisherId" };
+            Dictionary<string, Entity> entities = new() { [ENTITY_NAME] = CreateTableEntity(restEnabled: true, fields) };
+            OpenApiDocumentor documentor = CreateDocumentor(entities, CreateBookMetadata(), aliases: aliases);
+
+            documentor.CreateDocument();
+
+            Assert.IsTrue(documentor.TryGetDocument(out string? document));
+            Assert.IsTrue(documentor.TryGetDocumentForRole("anonymous", out string? roleDocument));
+
+            string[] expectedFields = expected.Split(',');
+            foreach (string? json in new[] { document, roleDocument })
+            {
+                using JsonDocument doc = JsonDocument.Parse(json!);
+                JsonElement schemas = doc.RootElement.GetProperty("components").GetProperty("schemas");
+                CollectionAssert.AreEquivalent(expectedFields, GetPropertyNames(schemas, "Book"));
+
+                // The request body schemas leave out the auto-generated primary key.
+                string[] expectedBodyFields = expectedFields.Where(field => field != "id").ToArray();
+                CollectionAssert.AreEquivalent(expectedBodyFields, GetPropertyNames(schemas, "Book_NoAutoPK"));
+                CollectionAssert.AreEquivalent(expectedBodyFields, GetPropertyNames(schemas, "Book_NoPK"));
+            }
+        }
+
         #region Helpers
+
+        private static string[] GetPropertyNames(JsonElement schemas, string schemaName)
+        {
+            // The properties object is not serialized when the schema has no properties.
+            return schemas.GetProperty(schemaName).TryGetProperty("properties", out JsonElement properties)
+                ? properties.EnumerateObject().Select(property => property.Name).ToArray()
+                : Array.Empty<string>();
+        }
 
         private static SourceDefinition CreateSimpleSourceDefinition()
         {
@@ -419,7 +466,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             return CreateDocumentor(entities, CreateBookMetadata(), restEnabledGlobally: restEnabledGlobally);
         }
 
-        private static Entity CreateTableEntity(bool restEnabled)
+        private static Entity CreateTableEntity(bool restEnabled, EntityActionFields? fields = null)
         {
             return new Entity(
                 Source: new(ENTITY_NAME, EntitySourceType.Table, null, null),
@@ -430,7 +477,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 {
                     new EntityPermission(Role: "anonymous", Actions: new[]
                     {
-                        new EntityAction(Action: EntityActionOperation.All, Fields: null, Policy: null)
+                        new EntityAction(Action: EntityActionOperation.All, Fields: fields, Policy: null)
                     })
                 },
                 Mappings: null,
@@ -468,7 +515,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             bool restEnabledGlobally = true,
             bool requestBodyStrict = true,
             string? baseRoute = null,
-            string? mcpDescription = null)
+            string? mcpDescription = null,
+            Dictionary<string, string>? aliases = null)
         {
             Mock<ISqlMetadataProvider> mockMetadataProvider = new();
             mockMetadataProvider.Setup(x => x.EntityToDatabaseObject).Returns(dbObjects);
@@ -480,17 +528,17 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 mockMetadataProvider.Setup(x => x.GetSourceDefinition(entry.Key)).Returns(dbObject.SourceDefinition);
             }
 
-            // Column-name identity mappings (no aliasing) required by schema/path generation.
+            // Column-name mappings required by schema/path generation, identity unless an alias is provided.
             IEnumerable<string> columns = columnNames ?? new[] { "id", "title", "publisher_id" };
             foreach (string column in columns)
             {
-                string exposedName = column;
+                string exposedName = aliases?.GetValueOrDefault(column) ?? column;
                 string backingName = column;
                 mockMetadataProvider
                     .Setup(x => x.TryGetExposedColumnName(It.IsAny<string>(), column, out exposedName))
                     .Returns(true);
                 mockMetadataProvider
-                    .Setup(x => x.TryGetBackingColumn(It.IsAny<string>(), column, out backingName))
+                    .Setup(x => x.TryGetBackingColumn(It.IsAny<string>(), exposedName, out backingName))
                     .Returns(true);
             }
 

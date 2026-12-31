@@ -318,7 +318,8 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 {
                     name = tool.Name,
                     description = tool.Description,
-                    inputSchema = tool.InputSchema
+                    inputSchema = tool.InputSchema,
+                    annotations = tool.Annotations
                 });
             }
 

@@ -76,7 +76,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                 Entities: new(new Dictionary<string, Entity>()));
             builder.Services.AddSingleton(TestHelper.GenerateInMemoryRuntimeConfigProvider(config));
             McpToolRegistry registry = new();
-            registry.ReplaceAll([new ReadRecordsTool(), new AggregateRecordsTool()], config);
+            registry.ReplaceAll([new ReadRecordsTool(), new AggregateRecordsTool(), new DescribeEntitiesTool()], config);
             builder.Services.AddSingleton(registry);
             builder.Services.ConfigureMcpServer(instructions: null);
             builder.Services.PostConfigure<HttpServerTransportOptions>(options => options.Stateless = true);
@@ -100,10 +100,19 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
 
             JsonElement listed = await PostRpcAsync(client, 2, "tools/list", new { });
             JsonElement tools = listed.GetProperty("result").GetProperty("tools");
-            Assert.AreEqual(2, tools.GetArrayLength());
+            HashSet<string> expectedReadOnlyTools = new() { "read_records", "aggregate_records", "describe_entities" };
+            Assert.AreEqual(expectedReadOnlyTools.Count, tools.GetArrayLength());
             foreach (JsonElement tool in tools.EnumerateArray())
             {
-                string expectedType = tool.GetProperty("name").GetString() == "read_records" ? "array" : "string";
+                string name = tool.GetProperty("name").GetString()!;
+                Assert.IsTrue(expectedReadOnlyTools.Remove(name), $"Unexpected tool: {name}");
+                Assert.IsTrue(tool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), name);
+                if (name == "describe_entities")
+                {
+                    continue;
+                }
+
+                string expectedType = name == "read_records" ? "array" : "string";
                 Assert.AreEqual(expectedType, tool.GetProperty("inputSchema").GetProperty("properties")
                     .GetProperty("orderby").GetProperty("type").GetString());
             }

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System;
+using System.Text;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Service.Tests.Configuration;
@@ -39,6 +40,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         {
             MySqlConnectionStringBuilder connectionString = new(ConfigurationTests.GetConnectionStringFromEnvironmentConfig(TestCategory.MYSQL))
             {
+                NoBackslashEscapes = noBackslashEscapes,
                 Pooling = false
             };
             await using MySqlConnection connection = new(connectionString.ConnectionString);
@@ -50,8 +52,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             IQueryBuilder queryBuilder = new MySqlQueryBuilder();
             string pattern = SqlLikePattern.Create(Enum.Parse<LikeMatch>(match), search, queryBuilder.LikeEscapeCharacter);
-            command.CommandText = $"SELECT {queryBuilder.BuildLikePredicate("@value", "@pattern")}";
-            command.Parameters.AddWithValue("@value", value);
+            string storedValue = $"CONVERT(0x{Convert.ToHexString(Encoding.UTF8.GetBytes(value))} USING utf8mb4)";
+            command.CommandText = $"SELECT {queryBuilder.BuildLikePredicate(storedValue, "@pattern")}";
             command.Parameters.AddWithValue("@pattern", pattern);
             return Convert.ToBoolean(await command.ExecuteScalarAsync());
         }

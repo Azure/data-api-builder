@@ -32,7 +32,7 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
             $"CREATE TABLE {TABLE} (id int PRIMARY KEY, tenant int NOT NULL, label nvarchar(20) NOT NULL, " +
             "note nvarchar(20) NOT NULL, num AS CONVERT(int, note)); " +
             $"INSERT {TABLE} (id, tenant, label, note) VALUES (1, 1, 'public', '7'), (2, 2, 'private', 'text'); " +
-            $"CREATE TABLE {PARENT} (id int PRIMARY KEY); INSERT {PARENT} VALUES (1); " +
+            $"CREATE TABLE {PARENT} (id int PRIMARY KEY); INSERT {PARENT} VALUES (1), (2); " +
             $"CREATE TABLE {LINK_TABLE} (parent_id int NOT NULL, item_num int NOT NULL, PRIMARY KEY (parent_id, item_num)); INSERT {LINK_TABLE} VALUES (1, 7);";
 
         private const string CREATE_VIEW_QUERY =
@@ -107,7 +107,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                 queryName,
                 isAuthenticated: false);
 
-            SqlTestHelper.PerformTestEqualJsonStrings("[{\"children\":{\"items\":[{\"id\":1}]}}]", result.GetProperty("items").ToString());
+            SqlTestHelper.PerformTestEqualJsonStrings("[{\"children\":{\"items\":[{\"id\":1}]}},{\"children\":{\"items\":[]}}]", result.GetProperty("items").ToString());
+        }
+
+        [TestMethod]
+        public async Task GraphQLNestedFilterOnlyEvaluatesPermittedRows()
+        {
+            string queryName = PARENT.Pluralize();
+            JsonElement result = await ExecuteGraphQLRequestAsync(
+                $"{{ {queryName}(filter: {{ owned: {{ num: {{ gte: 0 }} }} }}) {{ items {{ id }} }} }}",
+                queryName,
+                isAuthenticated: false);
+
+            SqlTestHelper.PerformTestEqualJsonStrings("[{\"id\":1}]", result.GetProperty("items").ToString());
         }
 
         private static RuntimeConfig ConfigurePolicy(RuntimeConfig config)
@@ -139,10 +151,18 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestBootstrapTests
                 LinkingObject: LINK_TABLE,
                 LinkingSourceFields: new[] { "parent_id" },
                 LinkingTargetFields: new[] { "item_num" });
+            EntityRelationship owned = new(
+                Cardinality.Many,
+                TargetEntity: TABLE,
+                SourceFields: new[] { "id" },
+                TargetFields: new[] { "tenant" },
+                LinkingObject: null,
+                LinkingSourceFields: null,
+                LinkingTargetFields: null);
             entities[PARENT] = entities[PARENT] with
             {
                 Permissions = new[] { new EntityPermission(AuthorizationResolver.ROLE_ANONYMOUS, new[] { new EntityAction(EntityActionOperation.Read, null, new()) }) },
-                Relationships = new Dictionary<string, EntityRelationship> { ["children"] = children }
+                Relationships = new Dictionary<string, EntityRelationship> { ["children"] = children, ["owned"] = owned }
             };
 
             return config with { Entities = new RuntimeEntities(entities) };

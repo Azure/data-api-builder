@@ -37,10 +37,11 @@ public class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearerOptions
             return;
         }
 
-        AuthenticationOptions? newAuthOptions = _runtimeConfigProvider.GetConfig().Runtime?.Host?.Authentication;
+        HostOptions? host = _runtimeConfigProvider.GetConfig().Runtime?.Host;
+        AuthenticationOptions? newAuthOptions = host?.Authentication;
 
         // Don't configure JwtBearerOptions when JWT properties(issuer/audience) are excluded.
-        if (newAuthOptions is null || newAuthOptions.Jwt is null)
+        if (host is null || newAuthOptions is null || newAuthOptions.Jwt is null)
         {
             return;
         }
@@ -49,6 +50,8 @@ public class ConfigureJwtBearerOptions : IConfigureNamedOptions<JwtBearerOptions
         options.MapInboundClaims = false;
         options.Audience = newAuthOptions.Jwt.Audience;
         options.Authority = newAuthOptions.Jwt.Issuer;
+        // Require HTTPS for IdP metadata unless explicitly running in Development mode.
+        options.RequireHttpsMetadata = host.Mode is not HostMode.Development;
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters()
         {
             ValidAudience = newAuthOptions.Jwt.Audience,

@@ -13,7 +13,7 @@ Synthetic means **deliberately generated test activity**, not real customer usag
 | Test fixtures | Made-up configuration, rows, queries and errors. Recognizable sentinel values help detect accidental collection. |
 | Product test-mode switch | `DAB_PRODUCT_TELEMETRY_TEST_MODE` routes a process to an explicit validation destination instead of the release destination. It does not generate test data or change application requests. |
 | Internal controls | `EnableSyntheticCollection` / `enableSyntheticCollection` enable internal collectors and sessions for validation; their defaults are off. |
-| Event marker | Event/window objects have `IsSynthetic=false`, and the exporter writes `dab_is_synthetic=false`. Events from the initial rollout validation carry `true`; queries must exclude those from real-usage reporting, because Azure does not do that automatically. |
+| Event marker | CLI and engine event envelopes have `IsSynthetic=false`, and the exporter writes `dab_is_synthetic=false`. Events from the initial rollout validation carry `true`; queries must exclude those from real-usage reporting, because Azure does not do that automatically. |
 | Local exporter tests | Fake HTTP/exporters and names such as `synthetic.invalid` exercise serialization without contacting Azure. They are distinct from live-cloud tests. |
 | Live test-runner opt-in | `DAB_TELEMETRY_CLOUD_TEST=1` allows the `EngineTelemetryCloud` test to send to an explicitly supplied destination. This is a test-harness safeguard, not another customer-facing product setting. |
 

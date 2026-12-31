@@ -300,7 +300,11 @@ namespace Azure.DataApiBuilder.Service.Tests.Authentication
                 .Setup(c => c.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((byte[])null);
             Mock<IFusionCacheBackplane> backplane = new();
-            using FusionCache cache = new(new FusionCacheOptions());
+            // Run all cache operations inline so that none can happen before or after the assertions.
+            FusionCacheOptions cacheOptions = new() { WaitForInitialBackplaneSubscribe = true };
+            cacheOptions.DefaultEntryOptions.AllowBackgroundDistributedCacheOperations = false;
+            cacheOptions.DefaultEntryOptions.AllowBackgroundBackplaneOperations = false;
+            using FusionCache cache = new(cacheOptions);
             cache.SetupDistributedCache(distributedCache.Object, new FusionCacheSystemTextJsonSerializer());
             cache.SetupBackplane(backplane.Object);
             OboSqlTokenProvider provider = new(_msalMock.Object, _loggerMock.Object, cache);

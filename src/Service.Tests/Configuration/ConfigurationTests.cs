@@ -3588,6 +3588,44 @@ type Moon {
                 response: readerFragmentDeniedResponse.ToString(),
                 message: DataApiBuilderException.AUTHORIZATION_FAILURE,
                 statusCode: $"{DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed}");
+
+            foreach (string deniedQuery in new[]
+            {
+                "{ books { first: items { id } second: items { title } } }",
+                "{ books { items { id } } books { items { title } } }"
+            })
+            {
+                JsonElement repeatedDeniedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                    client,
+                    configProvider,
+                    query: deniedQuery,
+                    queryName: "books",
+                    authToken: readerToken,
+                    clientRoleHeader: "reader");
+
+                SqlTestHelper.TestForErrorInGraphQLResponse(
+                    response: repeatedDeniedResponse.ToString(),
+                    message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                    statusCode: $"{DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed}");
+            }
+
+            foreach (string allowedQuery in new[]
+            {
+                "{ books { __typename items @skip(if: true) { title } } }",
+                "{ books { items { id ...BookId } } } fragment BookId on book { id }",
+                "{ books { first: items { id } second: items { id } } }"
+            })
+            {
+                JsonElement repeatedAllowedResponse = await GraphQLRequestExecutor.PostGraphQLRequestAsync(
+                    client,
+                    configProvider,
+                    query: allowedQuery,
+                    queryName: "books",
+                    authToken: readerToken,
+                    clientRoleHeader: "reader");
+
+                Assert.AreEqual(JsonValueKind.Object, repeatedAllowedResponse.ValueKind, $"Unexpected response for {allowedQuery}: {repeatedAllowedResponse}");
+            }
         }
 
         /// <summary>

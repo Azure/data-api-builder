@@ -15,6 +15,7 @@ using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using Azure.DataApiBuilder.Service.Services;
+using HotChocolate.Execution.Processing;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
@@ -175,6 +176,20 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             ObjectField schemaField = _ctx.Selection.Field;
             FieldNode? queryField = _ctx.Selection.RequireFieldNode();
+            ReadOnlySpan<FieldSelectionNode> rootNodes = _ctx.Selection.SyntaxNodes;
+            if (rootNodes.Length > 1)
+            {
+                List<FieldNode> additionalRootNodes = new();
+                for (int i = 1; i < rootNodes.Length; i++)
+                {
+                    additionalRootNodes.Add(rootNodes[i].Node);
+                }
+
+                queryField = queryField.WithSelectionSet(new SelectionSetNode(
+                    (queryField.SelectionSet?.Selections ?? Array.Empty<ISelectionNode>())
+                        .Concat(additionalRootNodes.Where(n => n.SelectionSet is not null).SelectMany(n => n.SelectionSet!.Selections))
+                        .ToList()));
+            }
 
             IOutputType outputType = schemaField.Type;
             _underlyingFieldType = outputType.NamedType<ObjectType>();
@@ -185,8 +200,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             {
                 if (queryField != null && queryField.SelectionSet != null)
                 {
+                    queryField = MergeConnectionField(queryField);
+
                     // process pagination fields without overriding them
-                    ProcessPaginationFields(queryField.SelectionSet.Selections);
+                    ProcessPaginationFields(queryField.SelectionSet!.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
                     queryField = ExtractQueryField(queryField);
@@ -437,8 +454,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             {
                 if (queryField != null && queryField.SelectionSet != null)
                 {
+                    queryField = MergeConnectionField(queryField);
+
                     // process pagination fields without overriding them
-                    ProcessPaginationFields(queryField.SelectionSet.Selections);
+                    ProcessPaginationFields(queryField.SelectionSet!.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
                     queryField = ExtractQueryField(queryField);
@@ -755,51 +774,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         // TODO : This is inefficient and could lead to errors. we should rewrite this to use the ISelection API.
         private void AddGraphQLFields(IReadOnlyList<ISelectionNode> selections, RuntimeConfigProvider runtimeConfigProvider)
         {
-            foreach (ISelectionNode node in selections)
+            foreach (FieldNode field in GetMergedActiveFields(selections))
             {
-                if (node is IHasDirectives selection && !IsSelectionIncluded(selection.Directives))
-                {
-                    continue;
-                }
-
-                if (node.Kind == SyntaxKind.FragmentSpread)
-                {
-                    if (_ctx == null)
-                    {
-                        throw new DataApiBuilderException(
-                            message: "No GraphQL context exists",
-                            statusCode: HttpStatusCode.InternalServerError,
-                            subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
-                    }
-
-                    FragmentSpreadNode fragmentSpread = (FragmentSpreadNode)node;
-                    DocumentNode document = _ctx.Operation.Document;
-                    FragmentDefinitionNode fragmentDocumentNode = document.GetNodes()
-                        .Where(n => n.Kind == SyntaxKind.FragmentDefinition)
-                        .Cast<FragmentDefinitionNode>()
-                        .Where(n => n.Name.Value == fragmentSpread.Name.Value)
-                        .First();
-
-                    AddGraphQLFields(fragmentDocumentNode.SelectionSet.Selections, runtimeConfigProvider);
-                    continue;
-                }
-
-                if (node.Kind == SyntaxKind.InlineFragment)
-                {
-                    InlineFragmentNode inlineFragment = (InlineFragmentNode)node;
-                    AddGraphQLFields(inlineFragment.SelectionSet.Selections, runtimeConfigProvider);
-                    continue;
-                }
-
-                if (node.Kind != SyntaxKind.Field)
-                {
-                    throw new DataApiBuilderException(
-                        $"The current node has a SyntaxKind of {node.Kind} which is unsupported.",
-                        HttpStatusCode.InternalServerError,
-                        DataApiBuilderException.SubStatusCodes.NotSupported);
-                }
-
-                FieldNode field = (FieldNode)node;
                 string fieldName = field.Name.Value;
 
                 // Do not add reserved introspection fields prefixed with "__" to the SqlQueryStructure because those fields are handled by HotChocolate.
@@ -884,6 +860,134 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               tableAlias: subqueryAlias));
                 }
             }
+        }
+
+        /// <summary>
+        /// Flattens fragments and drops selections excluded by @skip/@include. Each named fragment is
+        /// expanded once per call, since repeating it adds no further fields.
+        /// </summary>
+        private List<FieldNode> CollectActiveFields(IReadOnlyList<ISelectionNode> selections)
+        {
+            List<FieldNode> fields = new();
+            CollectActiveFields(selections, new HashSet<string>(StringComparer.Ordinal), fields);
+            return fields;
+        }
+
+        private void CollectActiveFields(IReadOnlyList<ISelectionNode> selections, HashSet<string> visitedFragments, List<FieldNode> fields)
+        {
+            foreach (ISelectionNode node in selections)
+            {
+                if (node is IHasDirectives selection && !IsSelectionIncluded(selection.Directives))
+                {
+                    continue;
+                }
+
+                switch (node.Kind)
+                {
+                    case SyntaxKind.FragmentSpread:
+                        if (_ctx == null)
+                        {
+                            throw new DataApiBuilderException(
+                                message: "No GraphQL context exists",
+                                statusCode: HttpStatusCode.InternalServerError,
+                                subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
+                        }
+
+                        FragmentSpreadNode fragmentSpread = (FragmentSpreadNode)node;
+                        if (!visitedFragments.Add(fragmentSpread.Name.Value))
+                        {
+                            break;
+                        }
+
+                        FragmentDefinitionNode fragmentDefinition = _ctx.Operation.Document.GetNodes()
+                            .Where(n => n.Kind == SyntaxKind.FragmentDefinition)
+                            .Cast<FragmentDefinitionNode>()
+                            .First(n => n.Name.Value == fragmentSpread.Name.Value);
+                        CollectActiveFields(fragmentDefinition.SelectionSet.Selections, visitedFragments, fields);
+                        break;
+                    case SyntaxKind.InlineFragment:
+                        CollectActiveFields(((InlineFragmentNode)node).SelectionSet.Selections, visitedFragments, fields);
+                        break;
+                    case SyntaxKind.Field:
+                        fields.Add((FieldNode)node);
+                        break;
+                    default:
+                        throw new DataApiBuilderException(
+                            $"The current node has a SyntaxKind of {node.Kind} which is unsupported.",
+                            HttpStatusCode.InternalServerError,
+                            DataApiBuilderException.SubStatusCodes.NotSupported);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Returns the active fields of a selection set where repeated scalar fields are collapsed and
+        /// repeated relationship fields are combined into one field with merged child selections.
+        /// </summary>
+        private List<FieldNode> GetMergedActiveFields(IReadOnlyList<ISelectionNode> selections)
+        {
+            List<FieldNode> merged = new();
+            Dictionary<string, int> relationshipIndexes = new();
+            HashSet<string> scalarNames = new();
+            foreach (FieldNode field in CollectActiveFields(selections))
+            {
+                string name = field.Name.Value;
+                if (field.SelectionSet is null)
+                {
+                    if (scalarNames.Add(name))
+                    {
+                        merged.Add(field);
+                    }
+                }
+                else if (relationshipIndexes.TryGetValue(name, out int index))
+                {
+                    FieldNode existing = merged[index];
+                    merged[index] = existing.WithSelectionSet(
+                        new SelectionSetNode(existing.SelectionSet!.Selections.Concat(field.SelectionSet.Selections).ToList()));
+                }
+                else
+                {
+                    relationshipIndexes.Add(name, merged.Count);
+                    merged.Add(field);
+                }
+            }
+
+            return merged;
+        }
+
+        /// <summary>
+        /// Combines every occurrence of the items field so that all
+        /// active selections are validated and resolved together.
+        /// </summary>
+        private FieldNode MergeConnectionField(FieldNode field)
+        {
+            if (field.SelectionSet is null)
+            {
+                return field;
+            }
+
+            List<ISelectionNode> others = new();
+            List<ISelectionNode> itemSelections = new();
+            FieldNode? items = null;
+            foreach (FieldNode child in CollectActiveFields(field.SelectionSet.Selections))
+            {
+                if (child.Name.Value == QueryBuilder.PAGINATION_FIELD_NAME && child.SelectionSet is not null)
+                {
+                    items ??= child;
+                    itemSelections.AddRange(child.SelectionSet.Selections);
+                }
+                else
+                {
+                    others.Add(child);
+                }
+            }
+
+            if (items is not null)
+            {
+                others.Add(items.WithSelectionSet(new SelectionSetNode(itemSelections)));
+            }
+
+            return field.WithSelectionSet(new SelectionSetNode(others));
         }
 
         private bool IsSelectionIncluded(IReadOnlyList<DirectiveNode>? directives)

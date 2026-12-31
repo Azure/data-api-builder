@@ -155,7 +155,9 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 bool notify;
                 lock (_refreshLock)
                 {
-                    notify = _lastAppliedConfig is not null && ExecutePermissionsChanged(_lastAppliedConfig);
+                    // A pending flag means visibility already changed and may be changing back.
+                    notify = _lastAppliedConfig is not null &&
+                        (_notifyOnNextPublish || ExecutePermissionsChanged(_lastAppliedConfig));
                     _notifyOnNextPublish |= notify;
                 }
 

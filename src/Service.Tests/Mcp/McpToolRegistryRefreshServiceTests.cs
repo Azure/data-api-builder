@@ -248,6 +248,25 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
         }
 
         [TestMethod]
+        public void HotReload_ConsecutiveRejectedCandidates_NotifiesWhenVisibilityReturns()
+        {
+            RuntimeConfig currentConfig = CreateRuntimeConfig(("GetBook", "Tool"));
+            TestContext context = CreateContext(
+                () => currentConfig,
+                new TestMcpTool("read_records", ToolType.BuiltIn));
+            context.Service.EnsureInitialized();
+
+            // A case-only entity rename keeps the tool name but hides the retained tool.
+            currentConfig = CreateRuntimeConfig(("get_book", "Tool"), ("ReadRecords", "Conflicting custom tool"));
+            RaiseRegistryChanged(context.HotReloadEventHandler);
+            context.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Once);
+
+            currentConfig = CreateRuntimeConfig(("GetBook", "Tool"), ("ReadRecords", "Conflicting custom tool"));
+            RaiseRegistryChanged(context.HotReloadEventHandler);
+            context.Notifier.Verify(notifier => notifier.NotifyToolsListChanged(), Times.Exactly(2));
+        }
+
+        [TestMethod]
         public void EnsureInitialized_WithDuplicateToolName_Throws()
         {
             RuntimeConfig currentConfig = CreateRuntimeConfig(("ReadRecords", "Conflicting custom tool"));

@@ -135,7 +135,8 @@ namespace Azure.DataApiBuilder.Mcp.Core
             IEnumerable<string> roles = GetExecutePermissionsByRole()
                 .Select(role => $"{role.Key.ToLowerInvariant()}={role.Value}")
                 .OrderBy(role => role, StringComparer.Ordinal);
-            return $"{ToolName}:{string.Join(',', roles)}";
+            // Authorization looks up the exact entity name, so a case-only rename matters.
+            return $"{ToolName}|{EntityName}:{string.Join(',', roles)}";
         }
 
         // Mirrors AuthorizationResolver: the last entry for a role wins, and 'authenticated'

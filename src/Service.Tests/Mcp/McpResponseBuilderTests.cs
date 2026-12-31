@@ -122,6 +122,25 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             Assert.AreEqual(42m, Convert.ToDecimal(McpResponseBuilder.GetJsonValue(number)));
         }
 
+        [DataTestMethod]
+        [DataRow("9007199254740993", 9007199254740993L, DisplayName = "Above 2^53")]
+        [DataRow("-9007199254740993", -9007199254740993L, DisplayName = "Below -2^53")]
+        [DataRow("9223372036854775807", long.MaxValue, DisplayName = "Largest bigint")]
+        public void GetJsonValue_LargeInteger_KeepsExactValue(string json, long expected)
+        {
+            JsonElement number = JsonDocument.Parse(json).RootElement;
+
+            Assert.AreEqual(expected, McpResponseBuilder.GetJsonValue(number));
+        }
+
+        [TestMethod]
+        public void GetJsonValue_NonInteger_ReturnsDouble()
+        {
+            JsonElement number = JsonDocument.Parse("3.14").RootElement;
+
+            Assert.AreEqual(3.14, McpResponseBuilder.GetJsonValue(number));
+        }
+
         [TestMethod]
         public void GetJsonValue_ReturnsTypedAndRawValues()
         {

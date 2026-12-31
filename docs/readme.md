@@ -19,3 +19,39 @@ the requested projection does not prevent pagination.
 To retain pagination without exposing confidential keys, use an entity or database
 view with a non-sensitive unique key that the role is allowed to read. Do not grant
 read access to a confidential key solely to enable pagination.
+
+## GraphQL update arguments and primary keys
+
+SQL update mutations expose primary-key fields as arguments and accept update values
+through an input-object argument named `item`. An exposed primary-key field named
+exactly `item` conflicts with this argument and is rejected during schema generation.
+This also applies to any member of a composite primary key.
+
+Use field mappings to expose the key under another name, such as `itemId`. The
+database column does not need to be renamed. For a backing key column named `item`,
+configure the entity with:
+
+```json
+"mappings": {
+  "item": "itemId"
+}
+```
+
+The update payload remains `item`:
+
+```graphql
+mutation {
+  updateBook(itemId: 7, item: { title: "Updated" }) {
+    itemId
+    title
+  }
+}
+```
+
+The restriction applies only when a SQL update mutation is generated. Ordinary
+non-key fields named `item`, case-distinct names such as `Item`, and entities
+without update permissions are unaffected. Create and delete argument names are
+unchanged.
+
+Existing conflicting configurations require a mapping and schema regeneration;
+this validation does not rename fields or repair persisted schemas automatically.

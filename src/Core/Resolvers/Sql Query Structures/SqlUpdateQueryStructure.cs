@@ -117,7 +117,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     pkBackingColumn = name;
                 }
 
-                if (sourceDefinition.PrimaryKey.Contains(pkBackingColumn))
+                if (param.Key != UpdateAndPatchMutationBuilder.INPUT_ARGUMENT_NAME && sourceDefinition.PrimaryKey.Contains(pkBackingColumn))
                 {
                     Predicates.Add(CreatePredicateForParam(new KeyValuePair<string, object?>(pkBackingColumn, param.Value)));
                 }

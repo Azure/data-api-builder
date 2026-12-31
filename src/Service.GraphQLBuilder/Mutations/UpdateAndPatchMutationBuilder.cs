@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Net;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Service.Exceptions;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Directives;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using HotChocolate.Language;
@@ -251,6 +253,15 @@ namespace Azure.DataApiBuilder.Service.GraphQLBuilder.Mutations
 
             if (input != null)
             {
+                if (databaseType is not DatabaseType.CosmosDB_NoSQL &&
+                    idFields.Any(field => field.Name.Value == INPUT_ARGUMENT_NAME))
+                {
+                    throw new DataApiBuilderException(
+                        message: $"The exposed primary key field '{INPUT_ARGUMENT_NAME}' on entity '{dbEntityName}' conflicts with the GraphQL update payload argument. Use field mappings to rename the exposed primary key field, for example to 'itemId'.",
+                        statusCode: HttpStatusCode.BadRequest,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+                }
+
                 List<InputValueDefinitionNode> inputValues = new();
                 foreach (FieldDefinitionNode idField in idFields)
                 {

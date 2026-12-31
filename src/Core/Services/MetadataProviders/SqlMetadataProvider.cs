@@ -1543,6 +1543,7 @@ namespace Azure.DataApiBuilder.Core.Services
                     {
                         string backing = f.Name;
                         string exposed = string.IsNullOrWhiteSpace(f.Alias) ? backing : f.Alias!;
+                        EnsureUnambiguousFieldMapping(entityName, backing, exposed, backToExposed, exposedToBack);
                         backToExposed[backing] = exposed;
                         exposedToBack[exposed] = backing;
                     }
@@ -1555,6 +1556,12 @@ namespace Azure.DataApiBuilder.Core.Services
                     {
                         string backing = kvp.Key;
                         string exposed = kvp.Value;
+
+                        // Entries that fields precedence leaves unused cannot change the maps.
+                        if (!backToExposed.ContainsKey(backing) || !exposedToBack.ContainsKey(exposed))
+                        {
+                            EnsureUnambiguousFieldMapping(entityName, backing, exposed, backToExposed, exposedToBack);
+                        }
 
                         // If fields already provided an alias for this backing column, keep fields precedence.
                         if (!backToExposed.ContainsKey(backing))
@@ -1575,6 +1582,11 @@ namespace Azure.DataApiBuilder.Core.Services
                 {
                     if (!backToExposed.ContainsKey(backing))
                     {
+                        if (exposedToBack.TryGetValue(backing, out string? otherBacking))
+                        {
+                            throw CreateAmbiguousExposedNameException(entityName, backing, otherBacking, backing);
+                        }
+
                         backToExposed[backing] = backing;
                     }
 
@@ -1592,7 +1604,72 @@ namespace Azure.DataApiBuilder.Core.Services
             catch (Exception e)
             {
                 HandleOrRecordException(e);
+
+                // Only reached in validate-only mode: publish identity maps so that later validation
+                // steps can run and report the recorded error instead of failing on missing maps.
+                PublishIdentityFieldMaps(entityName);
             }
+        }
+
+        private void PublishIdentityFieldMaps(string entityName)
+        {
+            try
+            {
+                Dictionary<string, string> identityMap = new(StringComparer.OrdinalIgnoreCase);
+                foreach (string column in GetSourceDefinition(entityName).Columns.Keys)
+                {
+                    identityMap[column] = column;
+                }
+
+                EntityBackingColumnsToExposedNames[entityName] = identityMap;
+                EntityExposedNamesToBackingColumnNames[entityName] = new Dictionary<string, string>(identityMap, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception)
+            {
+                // The entity's source definition is unavailable; the original error is already recorded.
+            }
+        }
+
+        /// <summary>
+        /// Ensures that adding the given backing column and exposed name to the case-insensitive
+        /// field maps does not make either name resolve to a different column.
+        /// </summary>
+        private static void EnsureUnambiguousFieldMapping(
+            string entityName,
+            string backing,
+            string exposed,
+            Dictionary<string, string> backToExposed,
+            Dictionary<string, string> exposedToBack)
+        {
+            if (backToExposed.TryGetValue(backing, out string? existingExposed)
+                && exposedToBack.TryGetValue(existingExposed, out string? existingBacking)
+                && !string.Equals(existingBacking, backing, StringComparison.Ordinal))
+            {
+                throw new DataApiBuilderException(
+                    message: $"Entity '{entityName}' has field names '{existingBacking}' and '{backing}' that differ only by letter casing. " +
+                        "Field names must be unique regardless of casing.",
+                    statusCode: HttpStatusCode.ServiceUnavailable,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
+            }
+
+            if (exposedToBack.TryGetValue(exposed, out string? mappedBacking)
+                && !string.Equals(mappedBacking, backing, StringComparison.Ordinal))
+            {
+                throw CreateAmbiguousExposedNameException(entityName, exposed, mappedBacking, backing);
+            }
+        }
+
+        private static DataApiBuilderException CreateAmbiguousExposedNameException(
+            string entityName,
+            string exposed,
+            string firstBacking,
+            string secondBacking)
+        {
+            return new DataApiBuilderException(
+                message: $"Entity '{entityName}' exposes the name '{exposed}' for more than one column ('{firstBacking}' and '{secondBacking}'). " +
+                    "Exposed field names and aliases must be unique regardless of casing.",
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ConfigValidationError);
         }
 
         /// <summary>

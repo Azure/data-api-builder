@@ -504,6 +504,127 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsInstanceOfType<DataApiBuilderException>(provider.SqlMetadataExceptions[0]);
         }
 
+        /// <summary>
+        /// Field names, aliases, and unconfigured column names that collide when compared
+        /// without regard to casing cannot be represented by the entity field maps and are rejected.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("Id=id;PublicNote=b_owner;OwnerNote=B_OWNER", false, DisplayName = "Aliases differing only by casing")]
+        [DataRow("Id=id;PublicNote=b_owner;OwnerNote=B_OWNER", true, DisplayName = "Mapped names differing only by casing")]
+        [DataRow("Id=id;PublicNote=a_public;publicnote=b_owner", false, DisplayName = "Field names differing only by casing")]
+        [DataRow("Id=id;PublicNote=ownernote", false, DisplayName = "Alias matching an unconfigured column")]
+        public void GenerateExposedToBackingColumnMap_RecordsAmbiguousFieldNames(string fieldSpec, bool useMappings)
+        {
+            MsSqlMetadataProvider provider = CreateProviderForFieldMaps(fieldSpec, useMappings);
+            SetBaseField(provider, "_isValidateOnly", true);
+            SetBaseAutoProperty(provider, "SqlMetadataExceptions", new List<Exception>());
+
+            GetBaseMethod("GenerateExposedToBackingColumnMapUtil").Invoke(provider, new object[] { "Book" });
+
+            Assert.AreEqual(1, provider.SqlMetadataExceptions.Count);
+            DataApiBuilderException exception = (DataApiBuilderException)provider.SqlMetadataExceptions[0];
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, exception.SubStatusCode);
+            // Identity maps are published so later validation steps run and report the recorded error.
+            foreach (string column in new[] { "Id", "PublicNote", "OwnerNote" })
+            {
+                Assert.IsTrue(provider.TryGetExposedColumnName("Book", column, out string? exposed));
+                Assert.AreEqual(column, exposed);
+            }
+        }
+
+        /// <summary>
+        /// Legacy mappings that fields precedence leaves unused do not change the maps and are not rejected.
+        /// </summary>
+        [TestMethod]
+        public void GenerateExposedToBackingColumnMap_IgnoresLegacyMappingsOverriddenByFields()
+        {
+            MsSqlMetadataProvider provider = CreateProviderForFieldMaps(
+                "Id=bookId;PublicNote=publicNote", useMappings: false, legacyMappings: "Id=publicNote");
+
+            GetBaseMethod("GenerateExposedToBackingColumnMapUtil").Invoke(provider, new object[] { "Book" });
+
+            Assert.IsTrue(provider.TryGetExposedColumnName("Book", "Id", out string? exposedId));
+            Assert.AreEqual("bookId", exposedId);
+            Assert.IsTrue(provider.TryGetBackingColumn("Book", "publicNote", out string? backing));
+            Assert.AreEqual("PublicNote", backing);
+        }
+
+        /// <summary>
+        /// Distinct aliases and field names whose casing differs from the database column name
+        /// produce maps in which every column resolves back to itself.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("id=id;PublicNote=b_public;OWNERNOTE=b_owner", false)]
+        [DataRow("id=id;PublicNote=b_public;OWNERNOTE=b_owner", true)]
+        [DataRow("Id=id;PublicNote=PublicNote", false)]
+        public void GenerateExposedToBackingColumnMap_ResolvesEachColumnToItself(string fieldSpec, bool useMappings)
+        {
+            MsSqlMetadataProvider provider = CreateProviderForFieldMaps(fieldSpec, useMappings);
+
+            GetBaseMethod("GenerateExposedToBackingColumnMapUtil").Invoke(provider, new object[] { "Book" });
+
+            foreach (string column in new[] { "Id", "PublicNote", "OwnerNote" })
+            {
+                Assert.IsTrue(provider.TryGetExposedColumnName("Book", column, out string? exposed));
+                Assert.IsTrue(provider.TryGetBackingColumn("Book", exposed, out string? backing));
+                Assert.AreEqual(column, backing, ignoreCase: true);
+            }
+        }
+
+        private static MsSqlMetadataProvider CreateProviderForFieldMaps(string fieldSpec, bool useMappings, string? legacyMappings = null)
+        {
+            List<(string Name, string Alias)> pairs = new();
+            foreach (string pair in fieldSpec.Split(';'))
+            {
+                string[] parts = pair.Split('=');
+                pairs.Add((parts[0], parts[1]));
+            }
+
+            List<FieldMetadata>? fields = null;
+            Dictionary<string, string>? mappings = null;
+            if (useMappings)
+            {
+                mappings = new Dictionary<string, string>();
+                foreach ((string name, string alias) in pairs)
+                {
+                    mappings[name] = alias;
+                }
+            }
+            else
+            {
+                fields = new List<FieldMetadata>();
+                foreach ((string name, string alias) in pairs)
+                {
+                    fields.Add(new FieldMetadata { Name = name, Alias = alias });
+                }
+
+                if (legacyMappings is not null)
+                {
+                    mappings = new Dictionary<string, string>();
+                    foreach (string pair in legacyMappings.Split(';'))
+                    {
+                        string[] parts = pair.Split('=');
+                        mappings[parts[0]] = parts[1];
+                    }
+                }
+            }
+
+            Entity entity = new(
+                Source: new EntitySource("dbo.books", EntitySourceType.Table, null, null),
+                GraphQL: new EntityGraphQLOptions("Book", "Books"),
+                Fields: fields,
+                Rest: new EntityRestOptions(Enabled: true),
+                Permissions: Array.Empty<EntityPermission>(),
+                Mappings: mappings,
+                Relationships: null);
+
+            SourceDefinition definition = new();
+            definition.Columns["Id"] = new ColumnDefinition(typeof(int));
+            definition.Columns["PublicNote"] = new ColumnDefinition(typeof(string));
+            definition.Columns["OwnerNote"] = new ColumnDefinition(typeof(string));
+            return CreateProvider(new DatabaseTable("dbo", "books") { TableDefinition = definition }, entity);
+        }
+
         private static MsSqlMetadataProvider CreateProvider(
             DatabaseObject? databaseObject = null,
             Entity? entity = null)

@@ -24,11 +24,22 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
             await InitializeTestFixture();
         }
 
-        [Ignore]
+        /// <summary>
+        /// Test Nested Filter for Many-One relationship.
+        /// MySQL has no schemas, so the EXISTS subquery must reference the related
+        /// table without a schema qualifier. Regression test for an empty schema
+        /// qualifier (e.g. ``.`series`) causing an "Incorrect database name" error.
+        /// </summary>
         [TestMethod]
-        public void TestNestedFilterManyOne()
+        public async Task TestNestedFilterManyOne()
         {
-            throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
+            string existsPredicate = @"
+                EXISTS( SELECT 1
+                        FROM `series` AS `table1`
+                        WHERE `table1`.`name` = 'Foundation'
+                        AND `table0`.`series_id` = `table1`.`id` )";
+
+            await TestNestedFilterManyOne(existsPredicate, roleName: "authenticated");
         }
 
         [Ignore]
@@ -45,11 +56,46 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
             throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
         }
 
-        [Ignore]
+        /// <summary>
+        /// Test a field of the nested filter is null.
+        /// Verifies a relationship filter with a composite key join on MySQL,
+        /// where the related table is referenced without a schema qualifier.
+        /// Only stock (100, 99) has a null price. The additional stocks share either just the
+        /// categoryid or just the pieceid with it, so they are wrongly returned if one of the
+        /// two join predicates is missing.
+        /// </summary>
         [TestMethod]
-        public void TestNestedFilterFieldIsNull()
+        public async Task TestNestedFilterFieldIsNull()
         {
-            throw new System.NotImplementedException("Nested Filtering for MySQL is not yet implemented.");
+            // Seeded for this test only, since other tests rely on the stocks in the shared fixture.
+            string seedStocksSql = "INSERT INTO stocks(categoryid, pieceid, categoryName) VALUES (100, 1, 'SciFi'), (1, 99, 'Tales');";
+            string cleanupStocksSql = "DELETE FROM stocks WHERE (categoryid = 100 AND pieceid = 1) OR (categoryid = 1 AND pieceid = 99);";
+
+            string existsPredicate = @"
+                EXISTS( SELECT 1
+                        FROM `stocks_price` AS `table1`
+                        WHERE `table1`.`price` IS NULL
+                        AND `table1`.`categoryid` = `table0`.`categoryid`
+                        AND `table1`.`pieceid` = `table0`.`pieceid` )";
+
+            try
+            {
+                await _queryExecutor.ExecuteQueryAsync<object>(
+                    seedStocksSql,
+                    dataSourceName: string.Empty,
+                    parameters: null,
+                    dataReaderHandler: null);
+
+                await TestNestedFilterFieldIsNull(existsPredicate, roleName: "authenticated");
+            }
+            finally
+            {
+                await _queryExecutor.ExecuteQueryAsync<object>(
+                    cleanupStocksSql,
+                    dataSourceName: string.Empty,
+                    parameters: null,
+                    dataReaderHandler: null);
+            }
         }
 
         [Ignore]

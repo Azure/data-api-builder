@@ -41,8 +41,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                        structure.GetDbPolicyForOperation(EntityActionOperation.Read),
                        Build(structure.Predicates)));
 
+            string source = string.IsNullOrWhiteSpace(structure.DatabaseObject.SchemaName)
+                ? QuoteIdentifier(structure.DatabaseObject.Name)
+                : $"{QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)}";
+
             string query = $"SELECT 1 " +
-                   $"FROM {QuoteIdentifier(structure.DatabaseObject.SchemaName)}.{QuoteIdentifier(structure.DatabaseObject.Name)} " +
+                   $"FROM {source} " +
                    $"AS {QuoteIdentifier(structure.SourceAlias)}{Build(structure.Joins)} " +
                    $"WHERE {predicates}";
 

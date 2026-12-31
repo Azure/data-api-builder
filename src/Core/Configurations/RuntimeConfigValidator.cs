@@ -42,7 +42,8 @@ public class RuntimeConfigValidator : IConfigValidator
 
     // Regex used to extract all claimTypes in policy. It finds all the substrings which are
     // of the form @claims.*** delimited by space character,end of the line or end of the string.
-    private static readonly string _claimChars = @"@claims\.[^\s\)]*";
+    // String literals are matched first so that their contents are not treated as claim references.
+    private static readonly string _claimChars = @"'[^']*'?|(?<claim>@claims\.[^\s\)]*)";
 
     // List of databases that support row level policy with create action
     private static readonly HashSet<DatabaseType> _databaseTypesSupportingCreatePolicy =
@@ -1800,7 +1801,7 @@ public class RuntimeConfigValidator : IConfigValidator
     private void ValidateClaimsInPolicy(string policy, RuntimeConfig runtimeConfig)
     {
         // Find all the claimTypes from the policy
-        MatchCollection claimTypes = GetClaimTypesInPolicy(policy);
+        IEnumerable<Match> claimTypes = GetClaimTypesInPolicy(policy);
         bool isStaticWebAppsAuthConfigured = runtimeConfig.IsStaticWebAppsIdentityProvider;
 
         foreach (Match claimType in claimTypes)
@@ -1858,13 +1859,9 @@ public class RuntimeConfigValidator : IConfigValidator
     /// <param name="exclude">Array of fields which are not accessible to the user.</param>
     private void AreFieldsAccessible(string policy, HashSet<string>? includedFields, HashSet<string> excludedFields)
     {
-        // Pattern of field references in the policy
-        string fieldCharsRgx = @"@item\.[a-zA-Z0-9_]*";
-        MatchCollection fieldNameMatches = Regex.Matches(policy, fieldCharsRgx);
-
-        foreach (Match fieldNameMatch in fieldNameMatches)
+        foreach (string fieldName in AuthorizationResolver.GetFieldReferencesInDatabasePolicy(policy))
         {
-            if (!IsFieldAccessible(fieldNameMatch, includedFields, excludedFields))
+            if (!IsFieldAccessible(fieldName, includedFields, excludedFields))
             {
                 HandleOrRecordException(new DataApiBuilderException(
                     message: $"Not all the columns required by policy are accessible.",
@@ -1876,17 +1873,16 @@ public class RuntimeConfigValidator : IConfigValidator
     }
 
     /// <summary>
-    /// Helper method which takes in field prefixed with @item. directive and check if its
+    /// Helper method which takes in a field referenced through the @item. directive and check if its
     /// accessible based on include/exclude fields.
     /// </summary>
-    /// <param name="columnNameMatch"></param>
+    /// <param name="columnName">Name of the referenced field.</param>
     /// <param name="included">Set of fields which are accessible to the user.</param>
     /// <param name="excluded">Set of fields which are not accessible to the user.</param>
     /// <returns>Boolean value indicating whether the field is accessible or not.</returns>
     /// <exception cref="DataApiBuilderException">Throws exception if the field is not accessible.</exception>
-    private static bool IsFieldAccessible(Match columnNameMatch, HashSet<string>? includedFields, HashSet<string> excludedFields)
+    private static bool IsFieldAccessible(string columnName, HashSet<string>? includedFields, HashSet<string> excludedFields)
     {
-        string columnName = columnNameMatch.Value.Substring(AuthorizationResolver.FIELD_PREFIX.Length);
         if (excludedFields.Contains(columnName!) || excludedFields.Contains(AuthorizationResolver.WILDCARD) ||
             (includedFields is not null && !includedFields.Contains(AuthorizationResolver.WILDCARD) && !includedFields.Contains(columnName)))
         {
@@ -1904,9 +1900,9 @@ public class RuntimeConfigValidator : IConfigValidator
     /// </summary>
     /// <param name="policy">Policy from which the claimTypes are to be looked</param>
     /// <returns>Collection of all matches i.e. claimTypes.</returns>
-    private static MatchCollection GetClaimTypesInPolicy(string policy)
+    private static IEnumerable<Match> GetClaimTypesInPolicy(string policy)
     {
-        return Regex.Matches(policy, _claimChars);
+        return Regex.Matches(policy, _claimChars).Where(match => match.Groups["claim"].Success);
     }
 
     /// <summary>

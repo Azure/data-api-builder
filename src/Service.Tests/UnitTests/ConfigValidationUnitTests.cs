@@ -1101,6 +1101,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [DataRow("staticwebapps", "@claims.userDetails eq @item.col3", EntityActionOperation.Update, false, DisplayName = "SWA- Database Policy defined for Update passes")]
         [DataRow("StaticWebAPPs", "@claims.email eq @item.col3", EntityActionOperation.Delete, true, DisplayName = "SWA- Database Policy defined for Delete fails")]
         [DataRow("appService", "@claims.email eq @item.col3", EntityActionOperation.Delete, false, DisplayName = "AppService- Database Policy defined for Delete passes")]
+        [DataRow("StaticWebApps", "@item.col1 ne 'it''s/@claims.email'", EntityActionOperation.Read, false, DisplayName = "SWA- Claim text inside a string literal is not a claim reference")]
         public void TestInvalidClaimsForStaticWebApps(string authProvider, string dbPolicy, EntityActionOperation action, bool errorExpected)
         {
             RuntimeConfig runtimeConfig = AuthorizationHelpers.InitRuntimeConfig(
@@ -1981,6 +1982,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             DisplayName = "Empty array for included fields and empty db policy.")]
         [DataRow(@"""@item.id ne @claims.userId and @item.name eq @claims.userDetails""", true, @"[ ""id"", ""name"" ]", @"[ ""title"" ]", false,
             DisplayName = "All fields referenced by db policy present in included.")]
+        [DataRow(@"""@item.id ne 140 and @item.id ne 'tag/@item.name'""", true, @"[ ""id"" ]", @"[ ""name"" ]", false,
+            DisplayName = "Field reference text inside a string literal needs no field access.")]
         [DataRow(@"""@item.id ne @claims.userId and @item.name eq @claims.userDetails""", true, @"[ ""id"" ]", @"[""name""]", true,
             DisplayName = "One field referenced by db policy present in excluded.")]
         [DataRow(@"""@item.id ne @claims.userId and @item.name eq @claims.userDetails""", true, @"[]", @"[]", true,

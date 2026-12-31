@@ -355,7 +355,7 @@ public abstract class RuntimeConfigLoader
 
                     string updatedConnectionString = embedTelemetry
                         ? GetConnectionStringWithApplicationName(baseConnectionString, config, dataSource)
-                        : baseConnectionString;
+                        : ApplyPostgreSqlCommandTimeout(baseConnectionString, dataSource);
 
                     DataSource updatedDataSource = dataSource with { ConnectionString = updatedConnectionString };
                     config.UpdateDataSourceNameToDataSource(dataSourceName, updatedDataSource);
@@ -454,9 +454,11 @@ public abstract class RuntimeConfigLoader
     /// <param name="connectionString">Connection string for connecting to the database.</param>
     /// <param name="config">The fully-resolved runtime config used to compute the telemetry payload.</param>
     /// <param name="dataSource">The data source whose connection is being opened (selects the engine and per-pool fields).</param>
-    /// <returns>The connection string with the telemetry-bearing <c>Application Name</c> embedded.</returns>
+    /// <returns>The connection string with the telemetry-bearing <c>Application Name</c> embedded and any PostgreSQL command timeout override applied.</returns>
     public static string GetConnectionStringWithApplicationName(string connectionString, RuntimeConfig config, DataSource dataSource)
     {
+        connectionString = ApplyPostgreSqlCommandTimeout(connectionString, dataSource);
+
         // Hosted initialization and explicit overrides can supply a different connection string from
         // the one parsed into the config. Per-pool authentication telemetry must describe that string.
         dataSource = dataSource with { ConnectionString = connectionString };
@@ -467,6 +469,29 @@ public abstract class RuntimeConfigLoader
             DatabaseType.PostgreSQL => GetPgSqlConnectionStringWithApplicationName(connectionString, config, dataSource),
             _ => connectionString,
         };
+    }
+
+    private static string ApplyPostgreSqlCommandTimeout(string connectionString, DataSource dataSource)
+    {
+        if (dataSource.DatabaseType != DatabaseType.PostgreSQL ||
+            dataSource.PostgreSqlCommandTimeout is not int timeout ||
+            string.IsNullOrWhiteSpace(connectionString))
+        {
+            return connectionString;
+        }
+
+        try
+        {
+            return new NpgsqlConnectionStringBuilder(connectionString) { CommandTimeout = timeout }.ConnectionString;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new DataApiBuilderException(
+                message: DataApiBuilderException.CONNECTION_STRING_ERROR_MESSAGE,
+                statusCode: HttpStatusCode.ServiceUnavailable,
+                subStatusCode: DataApiBuilderException.SubStatusCodes.ErrorInInitialization,
+                innerException: ex);
+        }
     }
 
     /// <summary>

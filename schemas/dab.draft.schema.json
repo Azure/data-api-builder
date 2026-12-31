@@ -148,7 +148,33 @@
           "if": {
             "properties": {
               "database-type": {
-                "enum": ["mysql", "postgresql", "cosmosdb_postgresql"]
+                "const": "postgresql"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "options": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "command-timeout": {
+                    "type": "integer",
+                    "description": "PostgreSQL command execution timeout in seconds. Zero disables the timeout. If omitted, use the connection-string setting or, if absent, the provider default of 30 seconds.",
+                    "minimum": 0,
+                    "maximum": 2147483647
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "database-type": {
+                "enum": ["mysql", "cosmosdb_postgresql"]
               }
             }
           },

@@ -57,6 +57,11 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                 {
                     if (reader.TokenType is JsonTokenType.EndObject)
                     {
+                        if (databaseType != DatabaseType.PostgreSQL && datasourceOptions?.ContainsKey(DataSource.POSTGRESQL_COMMAND_TIMEOUT_OPTION) == true)
+                        {
+                            throw new JsonException("data-source.options.command-timeout is only supported for PostgreSQL.");
+                        }
+
                         return new DataSource(databaseType, connectionString, datasourceOptions, health)
                         {
                             UserDelegatedAuth = userDelegatedAuth
@@ -105,7 +110,16 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                                         string optionsSubproperty = reader.GetString()!;
                                         reader.Read();
                                         object? optionsSubpropertyValue;
-                                        if (reader.TokenType is JsonTokenType.String)
+                                        if (optionsSubproperty == DataSource.POSTGRESQL_COMMAND_TIMEOUT_OPTION)
+                                        {
+                                            if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int timeout) || timeout < 0)
+                                            {
+                                                throw new JsonException("data-source.options.command-timeout must be an integer between 0 and 2147483647.");
+                                            }
+
+                                            optionsSubpropertyValue = timeout;
+                                        }
+                                        else if (reader.TokenType is JsonTokenType.String)
                                         {
                                             // Determine whether to resolve the environment variable or keep as-is.
                                             string stringValue = reader.DeserializeString(_replacementSettings)!;

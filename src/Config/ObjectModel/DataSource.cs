@@ -20,6 +20,13 @@ public record DataSource(
     Dictionary<string, object?>? Options = null,
     DatasourceHealthCheckConfig? Health = null)
 {
+    internal const string POSTGRESQL_COMMAND_TIMEOUT_OPTION = "command-timeout";
+
+    internal int? PostgreSqlCommandTimeout =>
+        Options?.TryGetValue(POSTGRESQL_COMMAND_TIMEOUT_OPTION, out object? value) == true && value is int timeout
+            ? timeout
+            : null;
+
     [JsonIgnore]
     public bool IsDatasourceHealthEnabled =>
         Health is null || Health.Enabled;

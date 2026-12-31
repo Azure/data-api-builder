@@ -17,12 +17,73 @@ using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using Newtonsoft.Json.Linq;
+using Npgsql;
 
 namespace Azure.DataApiBuilder.Service.Tests.Configuration;
 
 [TestClass]
 public class RuntimeConfigLoaderTests
 {
+    [DataTestMethod]
+    [DataRow(true, "60", 60)]
+    [DataRow(false, "60", 60)]
+    [DataRow(false, "0", 0)]
+    [DataRow(true, null, 90)]
+    [DataRow(false, null, 90)]
+    public void PostgreSqlCommandTimeout_ReachesProvider(bool replaceEnvVar, string? timeout, int expectedTimeout)
+    {
+        JObject json = PostgreSqlTimeoutConfig("postgresql", timeout);
+        DeserializationVariableReplacementSettings settings = new(
+            doReplaceEnvVar: replaceEnvVar, doReplaceAkvVar: false);
+
+        Assert.IsTrue(RuntimeConfigLoader.TryParseConfig(json.ToString(), out RuntimeConfig? config,
+            out string? parseError, settings), parseError);
+        DataSource? dataSource = config?.DataSource;
+        Assert.IsNotNull(dataSource);
+
+        // Hosted initialization supplies the runtime connection string after parsing with replacement disabled.
+        string connectionString = replaceEnvVar
+            ? dataSource.ConnectionString
+            : RuntimeConfigLoader.GetConnectionStringWithApplicationName(dataSource.ConnectionString, config!, dataSource);
+
+        using NpgsqlConnection connection = new(connectionString);
+        using DbCommand command = connection.CreateCommand();
+        Assert.AreEqual(expectedTimeout, command.CommandTimeout);
+    }
+
+    [DataTestMethod]
+    [DataRow("postgresql", "-1", "must be an integer")]
+    [DataRow("postgresql", "2147483648", "must be an integer")]
+    [DataRow("postgresql", "1.5", "must be an integer")]
+    [DataRow("mysql", "60", "only supported for PostgreSQL")]
+    public void PostgreSqlCommandTimeout_RejectsInvalidConfiguration(string databaseType, string timeout, string error)
+    {
+        JObject json = PostgreSqlTimeoutConfig(databaseType, timeout);
+
+        Assert.IsFalse(RuntimeConfigLoader.TryParseConfig(json.ToString(), out _, out string? parseError));
+        StringAssert.Contains(parseError, error);
+    }
+
+    private static JObject PostgreSqlTimeoutConfig(string databaseType, string? timeout)
+    {
+        JObject dataSource = new()
+        {
+            ["database-type"] = databaseType,
+            ["connection-string"] = new NpgsqlConnectionStringBuilder { Host = "localhost", CommandTimeout = 90 }.ConnectionString
+        };
+        if (timeout is not null)
+        {
+            dataSource["options"] = new JObject { ["command-timeout"] = JToken.Parse(timeout) };
+        }
+
+        return new JObject
+        {
+            ["$schema"] = "https://github.com/Azure/data-api-builder/releases/latest/download/dab.draft.schema.json",
+            ["data-source"] = dataSource,
+            ["entities"] = new JObject()
+        };
+    }
+
     [DataTestMethod]
     [DataRow("dab-config.CosmosDb_NoSql.json")]
     [DataRow("dab-config.MsSql.json")]

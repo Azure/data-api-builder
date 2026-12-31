@@ -449,7 +449,7 @@ namespace Cli.Tests.Telemetry
             Assert.AreEqual(outcome, command.Properties["outcome"]);
             Assert.AreEqual(category, command.Properties["failure_category"]);
             Assert.AreNotEqual(Guid.Empty, command.SessionId);
-            Assert.IsTrue(command.IsSynthetic);
+            Assert.IsFalse(command.IsSynthetic);
             Assert.IsTrue(long.Parse(command.Properties["duration_ms"], System.Globalization.CultureInfo.InvariantCulture) >= 0);
             Assert.IsFalse(command.Properties.ContainsKey("dab_config_epoch"));
             AssertPrivateValuesAbsent(events);

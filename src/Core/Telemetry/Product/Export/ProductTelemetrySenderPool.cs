@@ -78,7 +78,7 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
             SenderEntry sender;
             lock (_sync)
             {
-                if (_disposed || lease.Sender is null || cancellationToken.IsCancellationRequested || !record.IsSynthetic)
+                if (_disposed || lease.Sender is null || cancellationToken.IsCancellationRequested)
                 {
                     return false;
                 }

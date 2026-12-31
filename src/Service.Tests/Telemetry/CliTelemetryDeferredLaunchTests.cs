@@ -620,7 +620,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreEqual(17, records.Select(record => record.EventId).Distinct().Count());
             CollectionAssert.AreEqual(Enumerable.Range(1, 17).Select(sequence => (long)sequence).ToArray(),
                 records.Select(record => record.Sequence).ToArray(), "Network arrival is independent; the original owner's sequence is serialized.");
-            Assert.IsTrue(records.All(record => record.SessionId == cli.SessionId && record.IsSynthetic));
+            Assert.IsTrue(records.All(record => record.SessionId == cli.SessionId && !record.IsSynthetic));
             AssertPrivateValuesAbsent(records);
         }
 
@@ -913,7 +913,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreEqual(launch.Installation.Stability, record.Properties["dab_installation_id_stability"]);
             Assert.AreEqual(source, record.Properties["launch_source"]);
             Assert.AreEqual("0", record.Properties["sender_dropped_events"]);
-            Assert.IsTrue(record.IsSynthetic);
+            Assert.IsFalse(record.IsSynthetic);
             Assert.IsFalse(record.Properties.ContainsKey("dab_config_epoch"));
         }
 

@@ -1532,7 +1532,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 Assert.AreNotEqual(Guid.Empty, record.EventId);
                 Assert.AreEqual(sessionId, record.SessionId);
                 Assert.AreEqual(index + 1L, record.Sequence);
-                Assert.IsTrue(record.IsSynthetic);
+                Assert.IsFalse(record.IsSynthetic);
                 Assert.AreEqual(TimeSpan.Zero, record.OccurredAt.Offset);
                 Assert.AreEqual("0", record.Properties["sender_dropped_events"]);
                 foreach (string key in new[] { "dab_version", "dotnet_version" })

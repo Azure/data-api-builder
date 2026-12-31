@@ -32,7 +32,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
             Assert.AreEqual("17", fields["dab_sequence"]);
             Assert.AreEqual("4", fields["dab_config_epoch"]);
             Assert.AreEqual("1", fields["dab_schema_version"]);
-            Assert.AreEqual("true", fields["dab_is_synthetic"]);
+            Assert.AreEqual("false", fields["dab_is_synthetic"]);
             Assert.AreEqual(record.OccurredAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture), fields["dab_occurred_at"]);
             Assert.AreEqual("mcp", fields["dab_api"]);
             Assert.AreEqual("3", fields["dab_count"]);

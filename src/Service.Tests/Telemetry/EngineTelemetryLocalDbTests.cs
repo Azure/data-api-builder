@@ -699,7 +699,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 Assert.AreEqual("graceful_shutdown", stopped.Properties["reason"]);
                 Assert.IsTrue(new[] { served, success }.All(record => record.Properties["api"] == "mcp" &&
                     record.Properties["transport"] == "stdio" && record.Properties["outcome"] == "success"));
-                Assert.IsTrue(records.All(record => record.IsSynthetic && record.SessionId == started.SessionId &&
+                Assert.IsTrue(records.All(record => !record.IsSynthetic && record.SessionId == started.SessionId &&
                     record.Properties["execution_mode"] == "mcp_stdio" && record.Properties["sender_dropped_events"] == "0"));
                 Assert.AreEqual(records.Length, records.Select(record => record.EventId).Distinct().Count());
                 Assert.AreEqual(1, identityResolutions);
@@ -935,7 +935,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Telemetry
                 served.Sequence < success.Sequence && success.Sequence < stopped.Sequence);
             Assert.AreEqual("http", served.Properties["transport"]);
             Assert.AreEqual("http", success.Properties["transport"]);
-            Assert.IsTrue(records.All(record => record.IsSynthetic && record.SessionId == started.SessionId &&
+            Assert.IsTrue(records.All(record => !record.IsSynthetic && record.SessionId == started.SessionId &&
                 record.Properties["sender_dropped_events"] == "0"));
             Assert.AreEqual(records.Length, records.Select(record => record.EventId).Distinct().Count());
 

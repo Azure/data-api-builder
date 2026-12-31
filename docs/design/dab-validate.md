@@ -11,6 +11,7 @@ The following types of validations are run on the config file (in the order spec
 2. **Config Properties Validation**: Validates that config properties such as datasource, runtime-section are correctly defined in the config. For example, both Rest and GraphQL should not be disabled.
 3. **Config permission Validation**: Validates semantic correctness of the permission defined for each entity. For example, `execute` permission is used only for stored-procedures.
    On MySQL, a database policy cannot be attached to `create`, including through `*` on a table or view. This is also checked when the runtime builds permissions in production. If a role does not need to create rows, grant the required actions explicitly and keep their database policies.
+   On Cosmos DB for NoSQL, a nonblank `policy.database` is supported only on `read`. Existing policies on `create`, `update` (replace or patch), `delete`, or `*` fail `dab validate` and startup in both host modes. Reload keeps the last valid configuration. Review these grants before upgrading: use a separate `read` action for the policy and grant writes without a policy only where unconditional writes are intended. A plain `*` still grants all actions.
 4. **Database connection Validation**: Validates that a proper connection can be estabilished with the database.
 5. **Entities metadata Validation**: Validates entites configuration against database. this check won't run if database connection fails. For example, checks if the specified entity is present in the DB or not.
 
@@ -45,6 +46,10 @@ The following types of validations are run on the config file (in the order spec
 6. Finally, when all the validation errors are collected, we log it in the console.
 7. If there are any kinds of validation errors `TryValidateConfig()` would return false, else true.
 
+
+## Cosmos DB for NoSQL mutation responses
+
+Read policies do not restrict writes. GraphQL returns a written document only if the effective role can read that version, and applies read permissions to the selected fields. When a read policy applies, DAB checks the resource ID and ETag against an uncached policy query. A successful write can therefore return an authorization error instead of data; do not retry the write on that basis. Delete returns no document.
 
 ## Example
 ![Invalid DAB config](../media/invalid-config.png)

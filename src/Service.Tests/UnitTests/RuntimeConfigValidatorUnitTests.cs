@@ -8,6 +8,7 @@ using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Config.ObjectModel.Embeddings;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.Tests.Authorization;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
@@ -22,6 +23,172 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     public class RuntimeConfigValidatorUnitTests
     {
         #region IsValidDatabasePolicyForAction
+
+        [DataTestMethod]
+        [DataRow(EntityActionOperation.Create, HostMode.Development)]
+        [DataRow(EntityActionOperation.Update, HostMode.Development)]
+        [DataRow(EntityActionOperation.Delete, HostMode.Production)]
+        [DataRow(EntityActionOperation.All, HostMode.Production)]
+        public void CosmosWritePoliciesFailValidationStartupAndReload(EntityActionOperation action, HostMode mode)
+        {
+            RuntimeConfig candidate = AuthorizationHelpers.InitRuntimeConfig(operation: action,
+                databasePolicy: "@item.id eq '1'", dbType: DatabaseType.CosmosDB_NoSQL);
+            candidate.Runtime!.Host!.Mode = mode;
+            RuntimeConfigValidator validator = CreateValidator();
+            DataApiBuilderException error = Assert.ThrowsException<DataApiBuilderException>(() => validator.ValidatePermissionsInConfig(candidate));
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, error.SubStatusCode);
+            StringAssert.Contains(error.Message, "policy.database");
+            Assert.ThrowsException<DataApiBuilderException>(() => validator.ValidateEntityAndAutoentityConfigurations(candidate));
+
+            RuntimeConfig valid = AuthorizationHelpers.InitRuntimeConfig(operation: EntityActionOperation.All,
+                databasePolicy: "  ", dbType: DatabaseType.CosmosDB_NoSQL);
+            valid.Runtime!.Host!.Mode = mode;
+            validator.ValidateEntityAndAutoentityConfigurations(valid);
+            FileSystemRuntimeConfigLoader loader = new(new MockFileSystem())
+            {
+                LastValidRuntimeConfig = valid,
+                RuntimeConfig = candidate,
+                IsNewConfigDetected = true
+            };
+            using RuntimeConfigProvider provider = new(loader);
+            Assert.ThrowsException<DataApiBuilderException>(provider.ValidateConfig);
+            Assert.AreSame(valid, provider.GetConfig());
+        }
+
+        [DataTestMethod]
+        [DataRow("development")]
+        [DataRow("production")]
+        public void CosmosReloadRejectsNullActionAndRestoresLastValidConfig(string mode)
+        {
+            string Config(string action) => $$"""
+                {
+                  "$schema": "{{RuntimeConfig.DEFAULT_CONFIG_SCHEMA_LINK}}",
+                  "data-source": {
+                    "database-type": "cosmosdb_nosql",
+                    "connection-string": "unused",
+                    "options": { "database": "catalog", "schema": "schema.gql" }
+                  },
+                  "runtime": { "host": { "mode": "{{mode}}" } },
+                  "entities": {
+                    "PlanetAlias": {
+                      "source": "catalog.planets",
+                      "permissions": [{ "role": "anonymous", "actions": [{{action}}] }]
+                    }
+                  }
+                }
+                """;
+
+            MockFileSystem files = new();
+            string path = files.Path.GetFullPath("cosmos-null-action.json");
+            files.AddFile(path, Config("\"read\""));
+            using FileSystemRuntimeConfigLoader loader = new(files, baseConfigFilePath: path, isCliLoader: true);
+            using RuntimeConfigProvider provider = new(loader);
+            RuntimeConfig original = provider.GetConfig();
+            files.File.WriteAllText(path, Config("null"));
+            Assert.IsTrue(loader.TryLoadKnownConfig(out RuntimeConfig? candidate));
+            Assert.IsNull(candidate!.Entities["PlanetAlias"].Permissions[0].Actions[0]);
+            loader.IsNewConfigDetected = true;
+
+            DataApiBuilderException error = Assert.ThrowsException<DataApiBuilderException>(provider.ValidateConfig);
+            Assert.AreEqual(DataApiBuilderException.SubStatusCodes.ConfigValidationError, error.SubStatusCode);
+            StringAssert.Contains(error.Message, "action:null specified for entity:PlanetAlias, role:anonymous");
+            Assert.AreSame(original, provider.GetConfig());
+            Assert.AreSame(original, loader.LastValidRuntimeConfig);
+
+            loader.ProcessHotReloadNotification();
+            Assert.AreSame(original, provider.GetConfig());
+        }
+
+        [DataTestMethod]
+        [DataRow("development", EntityActionOperation.Update)]
+        [DataRow("production", EntityActionOperation.Read)]
+        public void CosmosReloadAcceptsARepairAndRetainsItOnTheNextInvalidChange(string mode, EntityActionOperation expectedAction)
+        {
+            string Config(string action, string policy, string level) => $$"""
+                {
+                  "$schema": "{{RuntimeConfig.DEFAULT_CONFIG_SCHEMA_LINK}}",
+                  "data-source": {
+                    "database-type": "cosmosdb_nosql",
+                    "connection-string": "unused",
+                    "options": { "database": "catalog", "schema": "schema.gql" }
+                  },
+                  "runtime": {
+                    "host": { "mode": "{{mode}}" },
+                    "telemetry": { "log-level": { "default": "{{level}}" } },
+                    "rest": { "enabled": false },
+                    "graphql": { "enabled": true },
+                    "mcp": { "enabled": false }
+                  },
+                  "entities": {
+                    "Character": {
+                      "source": "catalog.characters",
+                      "permissions": [{ "role": "anonymous", "actions": ["read"] }]
+                    },
+                    "PlanetAlias": {
+                      "source": "catalog.planets",
+                      "permissions": [{ "role": "anonymous", "actions": [
+                        { "action": "{{action}}", "policy": { "database": "{{policy}}" } }
+                      ] }]
+                    },
+                    "Star": {
+                      "source": "catalog.stars",
+                      "permissions": [{ "role": "anonymous", "actions": ["read"] }]
+                    }
+                  }
+                }
+                """;
+
+            Startup.AddValidFilters();
+            MockFileSystem files = new();
+            string path = files.Path.GetFullPath("cosmos-reload.json");
+            const string policy = "@item.name eq 'Earth'";
+            files.AddFile(path, Config("read", policy, "information"));
+            Mock<ILogger<FileSystemRuntimeConfigLoader>> logger = new();
+            using FileSystemRuntimeConfigLoader loader = new(files, baseConfigFilePath: path, isCliLoader: true, logger: logger.Object);
+            using RuntimeConfigProvider provider = new(loader);
+            RuntimeConfig original = provider.GetConfig();
+
+            void Reject(string action, string expectedName)
+            {
+                RuntimeConfig previous = provider.GetConfig();
+                logger.Invocations.Clear();
+                files.File.WriteAllText(path, Config(action, policy, "error"));
+                loader.ProcessHotReloadNotification();
+                logger.Verify(l => l.Log(LogLevel.Error, It.IsAny<EventId>(),
+                    It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains("policy.database only for read")
+                        && state.ToString()!.Contains($"entity:PlanetAlias, role:anonymous, action:{expectedName}")),
+                    It.IsAny<System.Exception>(), It.IsAny<System.Func<It.IsAnyType, System.Exception, string>>()), Times.Once);
+                Assert.AreSame(previous, provider.GetConfig());
+                Assert.AreSame(previous, loader.LastValidRuntimeConfig);
+            }
+
+            Assert.AreEqual(LogLevel.Information, original.Runtime!.Telemetry!.LoggerLevel!["default"]);
+            Reject("update", "Update");
+            files.File.WriteAllText(path, Config("update", "", "warning"));
+            loader.ProcessHotReloadNotification();
+            RuntimeConfig repaired = provider.GetConfig();
+            // Production reload takes only the log level, not the candidate's permissions.
+            Assert.AreEqual(LogLevel.Warning, repaired.Runtime!.Telemetry!.LoggerLevel!["default"]);
+            EntityAction active = repaired.Entities["PlanetAlias"].Permissions[0].Actions[0];
+            Assert.AreEqual(expectedAction, active.Action);
+            Assert.AreEqual(mode == "production" ? policy : "", active.Policy!.Database);
+            Assert.AreSame(repaired, loader.LastValidRuntimeConfig);
+            Reject("delete", "Delete");
+            Assert.AreEqual(LogLevel.Warning, provider.GetConfig().Runtime!.Telemetry!.LoggerLevel!["default"]);
+        }
+
+        [DataTestMethod]
+        [DataRow(DatabaseType.MySQL, EntityActionOperation.Update)]
+        [DataRow(DatabaseType.MySQL, EntityActionOperation.Delete)]
+        [DataRow(DatabaseType.PostgreSQL, EntityActionOperation.All)]
+        public void CosmosWriteRestrictionsDoNotRejectSupportedRelationalPolicies(DatabaseType dbType, EntityActionOperation action)
+        {
+            RuntimeConfig config = AuthorizationHelpers.InitRuntimeConfig(operation: action,
+                databasePolicy: "@item.col1 eq 1", dbType: dbType);
+            CreateValidator().ValidatePermissionsInConfig(config);
+            Assert.AreEqual("@item.col1 eq 1", AuthorizationHelpers.InitAuthorizationResolver(config)
+                .GetDBPolicyForRequest("SampleEntity", "Reader", action == EntityActionOperation.All ? EntityActionOperation.Create : action));
+        }
 
         [TestMethod]
         public void IsValidDatabasePolicyForAction_CreateWithDatabasePolicy_ReturnsFalse()

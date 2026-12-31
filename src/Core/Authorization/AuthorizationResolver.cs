@@ -325,7 +325,7 @@ public class AuthorizationResolver : IAuthorizationResolver
                 EntityAction[] entityActions = permission.Actions;
                 foreach (EntityAction entityAction in entityActions)
                 {
-                    RuntimeConfigValidator.ValidateCreatePolicy(databaseType, entity.Source.Type, entityAction, entityName, role);
+                    RuntimeConfigValidator.ValidateDatabasePolicy(databaseType, entity.Source.Type, entityAction, entityName, role);
                     EntityActionOperation operation = entityAction.Action;
                     OperationMetadata operationToColumn = new();
 

@@ -6,10 +6,12 @@ using System.Text.Json;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Authorization;
+using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.Exceptions;
+using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Mutations;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using HotChocolate.Language;
@@ -27,27 +29,23 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         private readonly CosmosClientProvider _clientProvider;
         private readonly IMetadataProviderFactory _metadataProviderFactory;
         private readonly IAuthorizationResolver _authorizationResolver;
+        private readonly GQLFilterParser _filterParser;
 
         public CosmosMutationEngine(
             CosmosClientProvider clientProvider,
             IMetadataProviderFactory metadataProviderFactory,
-            IAuthorizationResolver authorizationResolver)
+            IAuthorizationResolver authorizationResolver,
+            GQLFilterParser filterParser)
         {
             _clientProvider = clientProvider;
             _metadataProviderFactory = metadataProviderFactory;
             _authorizationResolver = authorizationResolver;
+            _filterParser = filterParser;
         }
 
-        private async Task<JObject> ExecuteAsync(IMiddlewareContext context, IDictionary<string, object?> queryArgs, CosmosOperationMetadata resolver, string dataSourceName)
+        private async Task<JObject?> ExecuteAsync(IMiddlewareContext context, IDictionary<string, object?> queryArgs, CosmosOperationMetadata resolver, string dataSourceName)
         {
-            // TODO: add support for all mutation types
-            // we only support CreateOrUpdate (Upsert) for now
-
-            if (queryArgs == null)
-            {
-                // TODO: in which scenario the queryArgs is empty
-                throw new ArgumentNullException(nameof(queryArgs));
-            }
+            ArgumentNullException.ThrowIfNull(queryArgs);
 
             CosmosClient? client = _clientProvider.Clients[dataSourceName];
             if (client is null)
@@ -63,44 +61,96 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             ISqlMetadataProvider metadataProvider = _metadataProviderFactory.GetMetadataProvider(dataSourceName);
             // If authorization fails, an exception will be thrown and request execution halts.
-            string graphQLType = context.Selection.Field.Type.NamedType().Name;
-            string entityName = metadataProvider.GetEntityName(graphQLType);
+            string entityName = metadataProvider.GetEntityName(GraphQLUtils.GetEntityNameFromContext(context));
             AuthorizeMutation(context, queryArgs, entityName, resolver.OperationType);
 
-            JObject result;
-            if (resolver.OperationType == EntityActionOperation.Patch)
+            JObject? result = resolver.OperationType switch
             {
-                result = await HandlePatchAsync(queryArgs, container);
-            }
-            else
-            {
-                ItemResponse<JObject>? response = resolver.OperationType switch
-                {
-                    EntityActionOperation.UpdateGraphQL => await HandleUpdateAsync(queryArgs, container),
-                    EntityActionOperation.Create => await HandleCreateAsync(queryArgs, container),
-                    EntityActionOperation.Delete => await HandleDeleteAsync(queryArgs, container),
-                    _ => throw new NotSupportedException($"unsupported operation type: {resolver.OperationType}")
-                };
-
-                result = response.Resource;
-            }
+                EntityActionOperation.Patch => await HandlePatchAsync(queryArgs, container),
+                EntityActionOperation.UpdateGraphQL => (await HandleUpdateAsync(queryArgs, container)).Resource,
+                EntityActionOperation.Create => (await HandleCreateAsync(queryArgs, container)).Resource,
+                EntityActionOperation.Delete => (await HandleDeleteAsync(queryArgs, container)).Resource,
+                _ => throw new NotSupportedException($"unsupported operation type: {resolver.OperationType}")
+            };
 
             string roleName = AuthorizationResolver.GetRoleOfGraphQLRequest(context);
-
-            // The presence of READ permission is checked in the current role (with which the request is executed) as well as Anonymous role. This is because, for GraphQL requests,
-            // READ permission is inherited by other roles from Anonymous role when present.
-            bool isReadPermissionConfigured = _authorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, roleName, EntityActionOperation.Read)
-                                              || _authorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, AuthorizationResolver.ROLE_ANONYMOUS, EntityActionOperation.Read);
-
-            // Check read permission before returning the response to prevent unauthorized users from viewing the response.
-            if (!isReadPermissionConfigured)
+            if (!_authorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, roleName, EntityActionOperation.Read))
             {
-                throw new DataApiBuilderException(message: $"The mutation operation {context.Selection.Field.Name} was successful but the current user is unauthorized to view the response due to lack of read permissions",
-                                                  statusCode: HttpStatusCode.Forbidden,
-                                                  subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+                throw ResponseDenied();
             }
 
-            return result;
+            // A deleted item has no post-image. Never read a subsequent item with the same keys.
+            if (resolver.OperationType == EntityActionOperation.Delete || result is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                queryArgs.TryGetValue(QueryBuilder.PARTITION_KEY_FIELD_NAME, out object? partitionKey);
+                if (await CanReadResultAsync(context, metadataProvider, container, result, partitionKey?.ToString(), roleName))
+                {
+                    return result;
+                }
+            }
+            catch (Exception ex) when (ex is DataApiBuilderException or CosmosException or Microsoft.OData.ODataException
+                or ArgumentException or NotSupportedException or InvalidOperationException or TimeoutException)
+            {
+                throw ResponseDenied(ex);
+            }
+
+            throw ResponseDenied();
+
+            DataApiBuilderException ResponseDenied(Exception? cause = null) => new(
+                $"The mutation operation {context.Selection.Field.Name} was successful but the current user is unauthorized to view the response due to lack of read permissions",
+                HttpStatusCode.Forbidden, DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed, cause);
+        }
+
+        private async Task<bool> CanReadResultAsync(IMiddlewareContext context, ISqlMetadataProvider metadataProvider,
+            Container container, JObject result, string? partitionKey, string roleName)
+        {
+            string? id = result["id"]?.Value<string>();
+            CosmosQueryStructure read = new(context, new Dictionary<string, object?> { [QueryBuilder.ID_FIELD_NAME] = id },
+                _clientProvider.RuntimeConfigProvider, metadataProvider, _authorizationResolver, _filterParser);
+            if (read.ReadRole != roleName)
+            {
+                return false;
+            }
+
+            if (!read.HasReadPolicy)
+            {
+                return true;
+            }
+
+            // An id can recur across partitions, and a concurrent write can change policy eligibility.
+            // Query only identity and version, without using the read cache or replacing the write response.
+            if (string.IsNullOrWhiteSpace(id) || result["_rid"] is not JValue { Value: string rid } || string.IsNullOrWhiteSpace(rid)
+                || result["_etag"] is not JValue { Value: string etag } || string.IsNullOrWhiteSpace(etag))
+            {
+                return false;
+            }
+
+            read.Columns.Clear();
+            read.Columns.Add(new(string.Empty, read.SourceAlias, string.Empty, "_rid"));
+            read.Columns.Add(new(string.Empty, read.SourceAlias, string.Empty, "_etag"));
+            QueryDefinition query = new CosmosQueryBuilder().BuildQueryDefinition(read);
+            QueryRequestOptions options = new();
+            if (partitionKey is not null)
+            {
+                options.PartitionKey = new PartitionKey(partitionKey);
+            }
+
+            using FeedIterator<JObject> iterator = container.GetItemQueryIterator<JObject>(query, requestOptions: options);
+            while (iterator.HasMoreResults)
+            {
+                FeedResponse<JObject> page = await iterator.ReadNextAsync(context.RequestAborted);
+                if (page.Any(item => JToken.DeepEquals(item["_rid"], result["_rid"]) && JToken.DeepEquals(item["_etag"], result["_etag"])))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <inheritdoc/>
@@ -111,41 +161,21 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             EntityActionOperation mutationOperation)
         {
             string clientRole = AuthorizationResolver.GetRoleOfGraphQLRequest(context);
-            List<string> inputArgumentKeys;
-            if (mutationOperation != EntityActionOperation.Delete)
+            EntityActionOperation operation = mutationOperation switch
             {
-                inputArgumentKeys = BaseSqlQueryStructure.GetSubArgumentNamesFromGQLMutArguments(MutationBuilder.ITEM_INPUT_ARGUMENT_NAME, parameters);
-            }
-            else
-            {
-                inputArgumentKeys = parameters.Keys.ToList();
-            }
-
-            bool isAuthorized = mutationOperation switch
-            {
-                EntityActionOperation.UpdateGraphQL =>
-                    _authorizationResolver.AreColumnsAllowedForOperation(entityName,
-                        roleName: clientRole,
-                        operation: EntityActionOperation.Update,
-                        columns: inputArgumentKeys),
-                EntityActionOperation.Patch =>
-                    _authorizationResolver.AreColumnsAllowedForOperation(entityName,
-                        roleName: clientRole,
-                        operation: EntityActionOperation.Update,
-                        columns: inputArgumentKeys),
-                EntityActionOperation.Create =>
-                    _authorizationResolver.AreColumnsAllowedForOperation(entityName,
-                        roleName: clientRole,
-                        operation: mutationOperation,
-                        columns: inputArgumentKeys),
-                EntityActionOperation.Delete => true,// Field level authorization is not supported for delete mutations. A requestor must be authorized
-                                                     // to perform the delete operation on the entity to reach this point.
-                _ => throw new DataApiBuilderException(
-                                         message: "Invalid operation for GraphQL Mutation, must be Create, UpdateGraphQL, or Delete",
-                                         statusCode: HttpStatusCode.BadRequest,
-                                         subStatusCode: DataApiBuilderException.SubStatusCodes.BadRequest
-                                         ),
+                EntityActionOperation.UpdateGraphQL or EntityActionOperation.Patch => EntityActionOperation.Update,
+                EntityActionOperation.Create or EntityActionOperation.Delete => mutationOperation,
+                _ => throw new DataApiBuilderException("Invalid operation for GraphQL Mutation.",
+                    HttpStatusCode.BadRequest, DataApiBuilderException.SubStatusCodes.BadRequest)
             };
+
+            RuntimeConfigValidator.ValidateCosmosWritePolicy(entityName, clientRole, operation,
+                _authorizationResolver.GetDBPolicyForRequest(entityName, clientRole, operation));
+
+            bool isAuthorized = operation == EntityActionOperation.Delete
+                ? _authorizationResolver.AreRoleAndOperationDefinedForEntity(entityName, clientRole, operation)
+                : _authorizationResolver.AreColumnsAllowedForOperation(entityName, clientRole, operation,
+                    BaseSqlQueryStructure.GetSubArgumentNamesFromGQLMutArguments(MutationBuilder.ITEM_INPUT_ARGUMENT_NAME, parameters));
             if (!isAuthorized)
             {
                 throw new DataApiBuilderException(
@@ -327,7 +357,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 numberOfBatches++;
             }
 
-            TransactionalBatchResponse response = await batch.ExecuteAsync();
+            using TransactionalBatchResponse response = await batch.ExecuteAsync();
             if (!response.IsSuccessStatusCode)
             {
                 throw new DataApiBuilderException(
@@ -472,8 +502,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             string dataSourceName)
         {
             ISqlMetadataProvider metadataProvider = _metadataProviderFactory.GetMetadataProvider(dataSourceName);
-            string graphQLType = context.Selection.Field.Type.NamedType().Name;
-            string entityName = metadataProvider.GetEntityName(graphQLType);
+            string entityName = metadataProvider.GetEntityName(GraphQLUtils.GetEntityNameFromContext(context));
             string databaseName = metadataProvider.GetSchemaName(entityName);
             string containerName = metadataProvider.GetDatabaseObjectName(entityName);
 
@@ -482,12 +511,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 MutationBuilder.DetermineMutationOperationTypeBasedOnInputType(graphqlMutationName);
 
             CosmosOperationMetadata mutation = new(databaseName, containerName, mutationOperation);
-            // TODO: we are doing multiple round of serialization/deserialization
-            // fixme
-            JObject jObject = await ExecuteAsync(context, parameters, mutation, dataSourceName);
-#pragma warning disable CS8625 // Cannot convert null literal to non-nullable reference type.
-            return new Tuple<JsonDocument?, IMetadata?>((jObject is null) ? null! : JsonDocument.Parse(jObject.ToString()), null);
-#pragma warning restore CS8625 // Cannot convert null literal to non-nullable reference type.
+            JObject? jObject = await ExecuteAsync(context, parameters, mutation, dataSourceName);
+            return new Tuple<JsonDocument?, IMetadata?>(jObject is null ? null : JsonDocument.Parse(jObject.ToString()), null);
         }
 
         /// <summary>

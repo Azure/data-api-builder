@@ -319,7 +319,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             PaginationMetadata paginationMetadata,
             ISqlMetadataProvider sqlMetadataProvider,
             string EntityName,
-            RuntimeConfigProvider runtimeConfigProvider)
+            RuntimeConfigProvider runtimeConfigProvider,
+            IAuthorizationResolver authorizationResolver,
+            string roleName)
         {
             if (queryParams.TryGetValue(QueryBuilder.PAGINATION_TOKEN_ARGUMENT_NAME, out object? continuationObject))
             {
@@ -331,7 +333,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         paginationMetadata,
                         sqlMetadataProvider,
                         EntityName,
-                        runtimeConfigProvider);
+                        runtimeConfigProvider,
+                        authorizationResolver,
+                        roleName);
                 }
             }
 
@@ -340,15 +344,17 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
         /// <summary>
         /// Validate the value associated with $after, and return list of orderby columns
-        /// it represents.
+        /// it represents. Every cursor field must be readable by the caller's role, otherwise
+        /// a forged cursor acts as a comparison oracle on protected columns.
         /// </summary>
         public static IEnumerable<PaginationColumn> ParseAfterFromJsonString(
             string afterJsonString,
             PaginationMetadata paginationMetadata,
             ISqlMetadataProvider sqlMetadataProvider,
             string entityName,
-            RuntimeConfigProvider runtimeConfigProvider
-            )
+            RuntimeConfigProvider runtimeConfigProvider,
+            IAuthorizationResolver authorizationResolver,
+            string roleName)
         {
             List<PaginationColumn>? paginationCursorColumnsForQuery = new();
             IEnumerable<NextLinkField>? paginationCursorFieldsFromRequest;
@@ -446,6 +452,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 if (exposedFieldNameToBackingColumn.Count != orderByColumnCount)
                 {
                     throw new ArgumentException("After token contains extra columns not present in order by columns.");
+                }
+
+                if (!authorizationResolver.AreColumnsAllowedForOperation(entityName, roleName, EntityActionOperation.Read, exposedFieldNameToBackingColumn.Keys))
+                {
+                    throw new DataApiBuilderException(
+                        message: DataApiBuilderException.PAGINATION_FIELD_AUTHZ_FAILURE,
+                        statusCode: HttpStatusCode.Forbidden,
+                        subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
                 }
             }
             catch (Exception e) when (

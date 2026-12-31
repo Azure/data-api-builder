@@ -331,7 +331,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                                                                                   PaginationMetadata,
                                                                                   sqlMetadataProvider,
                                                                                   EntityName,
-                                                                                  runtimeConfigProvider));
+                                                                                  runtimeConfigProvider,
+                                                                                  authorizationResolver,
+                                                                                  httpContext?.Request.Headers[Authorization.AuthorizationResolver.CLIENT_ROLE_HEADER].ToString() ?? string.Empty));
             }
 
             AddColumnsForEndCursor();
@@ -549,7 +551,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // TableName, SourceAlias, Columns, and _limit
             if (PaginationMetadata.IsPaginated)
             {
-                AddPaginationPredicate(SqlPaginationUtil.ParseAfterFromQueryParams(queryParams, PaginationMetadata, sqlMetadataProvider, EntityName, runtimeConfigProvider));
+                AddPaginationPredicate(SqlPaginationUtil.ParseAfterFromQueryParams(
+                    queryParams,
+                    PaginationMetadata,
+                    sqlMetadataProvider,
+                    EntityName,
+                    runtimeConfigProvider,
+                    authorizationResolver,
+                    Authorization.AuthorizationResolver.GetRoleOfGraphQLRequest(ctx)));
 
                 if (PaginationMetadata.RequestedEndCursor)
                 {

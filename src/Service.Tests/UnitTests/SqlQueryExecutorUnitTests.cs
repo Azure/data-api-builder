@@ -66,7 +66,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         }
 
         /// <summary>
-        /// Entra ID authentication remains available after upgrading SqlClient.
+        /// SqlClient registers providers for the configured Entra ID authentication methods.
         /// </summary>
         [DataTestMethod]
         [DataRow(SqlAuthenticationMethod.ActiveDirectoryDefault)]

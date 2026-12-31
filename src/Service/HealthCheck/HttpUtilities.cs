@@ -15,6 +15,7 @@ using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Services;
 using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.GraphQLBuilder;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 
 namespace Azure.DataApiBuilder.Service.HealthCheck
@@ -66,6 +67,11 @@ namespace Azure.DataApiBuilder.Service.HealthCheck
                 try
                 {
                     connection.ConnectionString = Utilities.NormalizeConnectionString(connectionString, databaseType, _logger);
+                    if (connection is SqlConnection sqlConnection)
+                    {
+                        sqlConnection.RegisteredApplication = RegisteredApplication.DataApiBuilder;
+                    }
+
                     using (DbCommand command = connection.CreateCommand())
                     {
                         command.CommandText = query;

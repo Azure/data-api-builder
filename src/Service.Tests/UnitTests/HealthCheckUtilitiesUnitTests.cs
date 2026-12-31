@@ -5,11 +5,17 @@
 
 using System;
 using System.Collections.Generic;
+using System.Data.Common;
+using System.Net.Http;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Authorization;
+using Azure.DataApiBuilder.Core.Configurations;
+using Azure.DataApiBuilder.Core.Services.MetadataProviders;
 using Azure.DataApiBuilder.Service.HealthCheck;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
@@ -22,6 +28,32 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
     [TestClass]
     public class HealthCheckUtilitiesUnitTests
     {
+        [TestMethod]
+        [DataRow(DatabaseType.MSSQL)]
+        [DataRow(DatabaseType.DWSQL)]
+        public async Task ExecuteDbQueryAsync_SqlConnection_SetsRegisteredApplicationBeforeOpen(DatabaseType databaseType)
+        {
+            using SqlConnection connection = new();
+            Mock<DbProviderFactory> factory = new();
+            factory.Setup(f => f.CreateConnection()).Returns(connection);
+            Mock<RuntimeConfigLoader> loader = new(null, null);
+            using RuntimeConfigProvider configProvider = new(loader.Object);
+            using HttpClient client = new();
+            Mock<IHttpClientFactory> httpClientFactory = new();
+            httpClientFactory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(client);
+            HttpUtilities utilities = new(
+                new Mock<ILogger<HttpUtilities>>().Object,
+                new Mock<IMetadataProviderFactory>().Object,
+                configProvider,
+                httpClientFactory.Object);
+
+            // An empty connection string makes OpenAsync fail before any network access.
+            string? error = await utilities.ExecuteDbQueryAsync("SELECT 1", string.Empty, factory.Object, databaseType);
+
+            Assert.IsFalse(string.IsNullOrEmpty(error));
+            Assert.AreEqual(RegisteredApplication.DataApiBuilder, connection.RegisteredApplication);
+        }
+
         /// <summary>
         /// Tests that connection strings are properly normalized for supported database types.
         /// </summary>

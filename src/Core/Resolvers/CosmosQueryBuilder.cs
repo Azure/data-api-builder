@@ -69,6 +69,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         private string WrappedColumns(CosmosQueryStructure structure)
         {
+            // Preserve row existence when directives skip all fields or only page information was requested.
+            if (structure.Columns.Count == 0)
+            {
+                return "VALUE {}";
+            }
+
             return string.Join(
                 ", ",
                 structure.Columns

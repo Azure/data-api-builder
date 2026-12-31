@@ -5,17 +5,21 @@ using System.Diagnostics.CodeAnalysis;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Services;
-using Azure.DataApiBuilder.Core.Services.MetadataProviders;
+using Azure.DataApiBuilder.Service.Exceptions;
 using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
+using Azure.DataApiBuilder.Service.Services;
+using HotChocolate.Authorization;
 using HotChocolate.Execution.Processing;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
+using static Azure.DataApiBuilder.Core.Authorization.AuthorizationResolver;
 
 namespace Azure.DataApiBuilder.Core.Resolvers
 {
@@ -41,6 +45,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         public uint? MaxItemCount { get; internal set; }
         public string? PartitionKeyValue { get; internal set; }
         public List<OrderByColumn> OrderByColumns { get; internal set; }
+        internal bool HasReadPolicy => !string.IsNullOrEmpty(DbPolicyPredicatesForOperations.GetValueOrDefault(EntityActionOperation.Read));
+        internal ObjectType ModelType { get; set; }
+        internal string ReadRole { get; private set; }
 
         public RuntimeConfigProvider RuntimeConfigProvider { get; internal set; }
 
@@ -67,46 +74,47 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             Init(parameters);
         }
 
-        private static IEnumerable<LabelledColumn> GenerateQueryColumns(SelectionSetNode selectionSet, DocumentNode document, string tableName)
+        private void AddSelectedColumns(Selection selection)
         {
-            foreach (ISelectionNode selectionNode in selectionSet.Selections)
+            // Hot Chocolate's compiled selections expand fragments and preserve each alias of items.
+            foreach (Selection child in _context.GetSelections(ModelType, selection))
             {
-                if (selectionNode.Kind == SyntaxKind.FragmentSpread)
-                {
-                    FragmentSpreadNode fragmentSpread = (FragmentSpreadNode)selectionNode;
-                    FragmentDefinitionNode fragmentDocumentNode = document.GetNodes()
-                        .Where(n => n.Kind == SyntaxKind.FragmentDefinition)
-                        .Cast<FragmentDefinitionNode>()
-                        .Where(n => n.Name.Value == fragmentSpread.Name.Value)
-                        .First();
+                Columns.Add(new LabelledColumn(string.Empty, SourceAlias, string.Empty, child.Field.Name));
+            }
+        }
 
-                    foreach (LabelledColumn column in GenerateQueryColumns(fragmentDocumentNode.SelectionSet, document, tableName))
-                    {
-                        yield return column;
-                    }
-                }
-                else if (selectionNode.Kind == SyntaxKind.InlineFragment)
-                {
-                    InlineFragmentNode inlineFragment = (InlineFragmentNode)selectionNode;
-                    foreach (LabelledColumn column in GenerateQueryColumns(inlineFragment.SelectionSet, document, tableName))
-                    {
-                        yield return column;
-                    }
-                }
-                else
-                {
-                    yield return new LabelledColumn(
-                        tableSchema: string.Empty,
-                        tableName: tableName,
-                        columnName: string.Empty,
-                        label: selectionNode.GetNodes().First().ToString());
-                }
+        internal string ConfiguredEntity(ObjectType type) =>
+            MetadataProvider.GetEntityName(GraphQLUtils.TryExtractGraphQLFieldModelName(type.Directives, out string? modelName) ? modelName : type.Name);
+
+        internal void AuthorizeReadField(string fieldName, string failureMessage)
+        {
+            if (!ModelType.Fields.TryGetField(fieldName, out ObjectField? field) ||
+                !AuthorizationResolver.AreColumnsAllowedForOperation(EntityName, ReadRole, EntityActionOperation.Read, [fieldName]) ||
+                !AllowsDirectives(field.Directives))
+            {
+                throw new DataApiBuilderException(failureMessage, System.Net.HttpStatusCode.Forbidden,
+                    DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+            }
+        }
+
+        private bool AllowsDirectives(DirectiveCollection directives) => directives[GraphQLUtils.AUTHORIZE_DIRECTIVE].All(directive =>
+            GraphQLAuthorizationHandler.EvaluateDirective(_context.ContextData, directive.ToValue<AuthorizeDirective>(), AuthorizationResolver) == AuthorizeResult.Allowed);
+
+        internal void AuthorizeReadEntity(ObjectType type)
+        {
+            if (!AuthorizationResolver.AreRoleAndOperationDefinedForEntity(ConfiguredEntity(type), ReadRole, EntityActionOperation.Read) ||
+                !AllowsDirectives(type.Directives))
+            {
+                throw new DataApiBuilderException(DataApiBuilderException.AUTHORIZATION_FAILURE, System.Net.HttpStatusCode.Forbidden,
+                    DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
             }
         }
 
         [MemberNotNull(nameof(Container))]
         [MemberNotNull(nameof(Database))]
         [MemberNotNull(nameof(OrderByColumns))]
+        [MemberNotNull(nameof(ModelType))]
+        [MemberNotNull(nameof(ReadRole))]
         private void Init(IDictionary<string, object?> queryParams)
         {
             Selection selection = _context.Selection;
@@ -114,44 +122,37 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             IsPaginated = QueryBuilder.IsPaginationType(underlyingType);
             OrderByColumns = new();
-            FieldNode selectionFieldNode = selection.RequireFieldNode();
+            ModelType = IsPaginated ? underlyingType.Fields[QueryBuilder.PAGINATION_FIELD_NAME].Type.NamedType<ObjectType>() : underlyingType;
+            EntityName = ConfiguredEntity(ModelType);
+            Database = MetadataProvider.GetSchemaName(EntityName);
+            Container = MetadataProvider.GetDatabaseObjectName(EntityName);
+            HttpContext httpContext = GraphQLFilterParser.GetHttpContextFromMiddlewareContext(_context);
+            if (httpContext is null || !httpContext.Request.Headers.TryGetValue(CLIENT_ROLE_HEADER, out var role) ||
+                role.Count != 1 || string.IsNullOrWhiteSpace(role[0]))
+            {
+                throw new DataApiBuilderException(DataApiBuilderException.AUTHORIZATION_FAILURE, System.Net.HttpStatusCode.Forbidden,
+                    DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
+            }
+
+            ReadRole = role.ToString();
+            AuthorizeReadEntity(ModelType);
             if (IsPaginated)
             {
-                FieldNode? fieldNode = ExtractQueryField(selectionFieldNode);
-
-                if (fieldNode is not null)
+                foreach (Selection field in _context.GetSelections(underlyingType, selection))
                 {
-                    Columns.AddRange(GenerateQueryColumns(fieldNode.SelectionSet!, _context.Operation.Document, SourceAlias));
+                    if (field.Field.Name == QueryBuilder.PAGINATION_FIELD_NAME)
+                    {
+                        AddSelectedColumns(field);
+                    }
                 }
-
-                ObjectType realType = underlyingType.Fields[QueryBuilder.PAGINATION_FIELD_NAME].Type.NamedType<ObjectType>();
-                string entityName = MetadataProvider.GetEntityName(realType.Name);
-                EntityName = entityName;
-                Database = MetadataProvider.GetSchemaName(entityName);
-                Container = MetadataProvider.GetDatabaseObjectName(entityName);
             }
             else
             {
-                Columns.AddRange(GenerateQueryColumns(selectionFieldNode.SelectionSet!, _context.Operation.Document, SourceAlias));
-                string typeName = GraphQLUtils.TryExtractGraphQLFieldModelName(underlyingType.Directives, out string? modelName) ?
-                    modelName :
-                    underlyingType.Name;
-                string entityName = MetadataProvider.GetEntityName(typeName);
-                EntityName = entityName;
-                Database = MetadataProvider.GetSchemaName(entityName);
-                Container = MetadataProvider.GetDatabaseObjectName(entityName);
+                AddSelectedColumns(selection);
             }
 
-            HttpContext httpContext = GraphQLFilterParser.GetHttpContextFromMiddlewareContext(_context);
-            if (httpContext is not null)
-            {
-                AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(
-                    EntityActionOperation.Read,
-                    this,
-                    httpContext,
-                    AuthorizationResolver,
-                    (CosmosSqlMetadataProvider)MetadataProvider);
-            }
+            AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(
+                EntityActionOperation.Read, this, httpContext, AuthorizationResolver, MetadataProvider);
 
             RuntimeConfigProvider.TryGetConfig(out RuntimeConfig? runtimeConfig);
             // first and after will not be part of query parameters. They will be going into headers instead.
@@ -216,6 +217,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
             else
             {
+                // As with SQL by-key reads, lookup keys identify the item independently of the fields a role can read.
                 foreach (KeyValuePair<string, object?> parameter in queryParams)
                 {
                     Predicates.Add(new Predicate(
@@ -233,31 +235,21 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         private List<OrderByColumn> ProcessGraphQLOrderByArg(List<ObjectFieldNode> orderByFields)
         {
-            // Create list of primary key columns
-            // we always have the primary keys in
-            // the order by statement for the case
-            // of tie breaking and pagination
             List<OrderByColumn> orderByColumnsList = new();
+            InputObjectType inputType = ExecutionHelper.InputObjectTypeFromIInputField(_context.Selection.Field.Arguments[QueryBuilder.ORDER_BY_FIELD_NAME]);
 
             foreach (ObjectFieldNode field in orderByFields)
             {
-                if (field.Value is NullValueNode)
+                string fieldName = field.Name.Value;
+                object? direction = ExecutionHelper.ExtractValueFromIValueNode(field.Value, inputType.Fields[fieldName], _context.Variables);
+                if (direction is null)
                 {
                     continue;
                 }
 
-                string fieldName = field.Name.ToString();
-
-                EnumValueNode enumValue = (EnumValueNode)field.Value;
-
-                if (enumValue.Value == $"{OrderBy.DESC}")
-                {
-                    orderByColumnsList.Add(new OrderByColumn(tableSchema: string.Empty, _containerAlias, fieldName, direction: OrderBy.DESC));
-                }
-                else
-                {
-                    orderByColumnsList.Add(new OrderByColumn(tableSchema: string.Empty, _containerAlias, fieldName));
-                }
+                AuthorizeReadField(fieldName, DataApiBuilderException.GRAPHQL_ORDERBY_FIELD_AUTHZ_FAILURE);
+                orderByColumnsList.Add(new OrderByColumn(string.Empty, _containerAlias, fieldName,
+                    direction: Equals(direction, nameof(OrderBy.DESC)) ? OrderBy.DESC : OrderBy.ASC));
             }
 
             return orderByColumnsList;

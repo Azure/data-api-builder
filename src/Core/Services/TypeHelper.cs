@@ -186,19 +186,7 @@ namespace Azure.DataApiBuilder.Core.Services
         /// <exception cref="ArgumentException">Throws when the column</exception>
         public static EdmPrimitiveTypeKind GetEdmPrimitiveTypeFromITypeNode(ITypeNode columnSystemType)
         {
-            string graphQlType;
-            if (columnSystemType.IsListType())
-            {
-                graphQlType = ((ListTypeNode)columnSystemType).NamedType().Name.Value;
-            }
-            else if (columnSystemType.IsNonNullType())
-            {
-                graphQlType = ((NonNullTypeNode)columnSystemType).NamedType().Name.Value;
-            }
-            else
-            {
-                graphQlType = ((NamedTypeNode)columnSystemType).Name.Value;
-            }
+            string graphQlType = columnSystemType.NamedType().Name.Value;
 
             // https://graphql.org/learn/schema/#scalar-types
             EdmPrimitiveTypeKind type = graphQlType switch

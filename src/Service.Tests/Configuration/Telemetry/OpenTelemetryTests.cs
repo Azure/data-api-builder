@@ -2,14 +2,19 @@
 // Licensed under the MIT License.
 
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Service.Telemetry;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -170,5 +175,107 @@ public class OpenTelemetryTests
         // If tracerProvider and meterProvider are null, OTEL is disabled
         Assert.IsNull(tracerProvider, "TracerProvider should not be registered.");
         Assert.IsNull(meterProvider, "MeterProvider should not be registered.");
+    }
+
+    /// <summary>
+    /// Tests that a request reading from SQL Server produces a recorded SQL client span when Open Telemetry is enabled,
+    /// and that this span belongs to the trace received in the W3C traceparent header.
+    /// The listener below never samples by itself, so the span can only be recorded because
+    /// the OpenTelemetry TracerProvider subscribes to the SqlClient instrumentation activity source.
+    /// </summary>
+    [TestMethod]
+    public async Task TestOpenTelemetryRecordsSqlClientSpan()
+    {
+        // Arrange
+        SetUpTelemetryInConfig(CONFIG_WITH_TELEMETRY, true, "http://localhost:4317", "key=key", OtlpExportProtocol.Grpc);
+
+        ActivityTraceId incomingTraceId = ActivityTraceId.CreateRandom();
+        ActivitySpanId incomingParentSpanId = ActivitySpanId.CreateRandom();
+        TaskCompletionSource<Activity> recordedSqlActivity = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ActivityListener listener = new()
+        {
+            ShouldListenTo = source => source.Name == SqlClientStatusDescriptionProcessor.SQLCLIENT_ACTIVITY_SOURCE_NAME,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.None,
+            ActivityStopped = activity =>
+            {
+                if (activity.TraceId == incomingTraceId)
+                {
+                    recordedSqlActivity.TrySetResult(activity);
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        string[] args = new[]
+        {
+            $"--ConfigFileName={CONFIG_WITH_TELEMETRY}"
+        };
+        using TestServer server = new(Program.CreateWebHostBuilder(args));
+        Assert.IsNotNull(server.Services.GetService<TracerProvider>(), "TracerProvider should be registered.");
+        using HttpClient client = server.CreateClient();
+
+        using HttpRequestMessage request = new(HttpMethod.Get, "/api/Book");
+        request.Headers.Add("traceparent", $"00-{incomingTraceId.ToHexString()}-{incomingParentSpanId.ToHexString()}-01");
+
+        // Act
+        using HttpResponseMessage response = await client.SendAsync(request);
+
+        // Assert
+        Assert.IsTrue(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Task completedTask = await Task.WhenAny(recordedSqlActivity.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.AreSame(recordedSqlActivity.Task, completedTask, "A request reading from SQL Server should produce a SQL client span in the request's trace.");
+
+        Activity sqlActivity = await recordedSqlActivity.Task;
+        Assert.IsTrue(sqlActivity.Recorded, "The SQL span should be recorded.");
+        Assert.AreEqual(ActivityKind.Client, sqlActivity.Kind, "The span should be a client span.");
+    }
+
+    /// <summary>
+    /// Tests that a failed SQL command is exported with its error status and SQL error number,
+    /// but without the raw SQL Server message, which can contain customer values.
+    /// </summary>
+    [TestMethod]
+    public void TestOpenTelemetryOmitsRawSqlErrorMessageFromSqlClientSpan()
+    {
+        // Arrange
+        const string SENSITIVE_VALUE = "customer-value";
+        SetUpTelemetryInConfig(CONFIG_WITH_TELEMETRY, true, "http://localhost:4317", "key=key", OtlpExportProtocol.Grpc);
+
+        // Registered after Startup's processors, so it sees each span as an exporter would.
+        ConcurrentQueue<Activity> endedActivities = new();
+        string[] args = new[]
+        {
+            $"--ConfigFileName={CONFIG_WITH_TELEMETRY}"
+        };
+        using TestServer server = new(Program.CreateWebHostBuilder(args).ConfigureTestServices(services =>
+            services.ConfigureOpenTelemetryTracerProvider(tracing => tracing.AddProcessor(new CapturingProcessor(endedActivities)))));
+        Assert.IsNotNull(server.Services.GetService<TracerProvider>(), "TracerProvider should be registered.");
+
+        using SqlConnection connection = new(GetConnectionStringFromEnvironmentConfig(environment: TestCategory.MSSQL));
+        connection.Open();
+        using SqlCommand command = new($"SELECT CAST('{SENSITIVE_VALUE}' AS INT)", connection);
+
+        using Activity parent = new("test-parent");
+        parent.SetParentId(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        parent.Start();
+
+        // Act
+        SqlException exception = Assert.ThrowsException<SqlException>(() => command.ExecuteNonQuery());
+
+        // Assert
+        StringAssert.Contains(exception.Message, SENSITIVE_VALUE, "The raw SQL error should echo the value for this test to be meaningful.");
+        Activity sqlActivity = endedActivities.Single(activity =>
+            activity.TraceId == parent.TraceId
+            && activity.Source.Name == SqlClientStatusDescriptionProcessor.SQLCLIENT_ACTIVITY_SOURCE_NAME);
+        Assert.AreEqual(ActivityStatusCode.Error, sqlActivity.Status, "The error status should be kept.");
+        Assert.AreEqual(exception.Number.ToString(), sqlActivity.GetTagItem("db.response.status_code"), "The SQL error number should be kept.");
+        Assert.IsNull(sqlActivity.StatusDescription, "The raw SQL error message should be removed.");
+        Assert.IsFalse(sqlActivity.TagObjects.Any(tag => tag.Value?.ToString().Contains(SENSITIVE_VALUE) == true), "No tag should contain the raw value.");
+        Assert.IsFalse(sqlActivity.Events.Any(), "No exception event should be recorded.");
+    }
+
+    private sealed class CapturingProcessor(ConcurrentQueue<Activity> activities) : BaseProcessor<Activity>
+    {
+        public override void OnEnd(Activity activity) => activities.Enqueue(activity);
     }
 }

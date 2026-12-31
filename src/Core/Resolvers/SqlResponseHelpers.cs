@@ -242,7 +242,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <param name="context">RestRequestContext</param>
         /// <param name="dbOperationResultSet">Result set from the insert/upsert operation</param>
         /// <param name="sqlMetadataProvider">Metadataprovider for db on which to perform operation.</param>
-        /// <remarks> When one or more primary keys are not present an empty string will be returned.</remarks>
+        /// <remarks>Returns an empty string if a primary key is missing or contains a slash that the REST router cannot round-trip.</remarks>
         /// <returns>the primary key route e.g. /id/1/partition/2 where id and partition are primary keys.</returns>
         public static string ConstructPrimaryKeyRoute(RestRequestContext context, Dictionary<string, object?> dbOperationResultSetRow, ISqlMetadataProvider sqlMetadataProvider)
         {
@@ -262,9 +262,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     return string.Empty;
                 }
 
-                newPrimaryKeyRoute.Append(pkExposedName);
-                newPrimaryKeyRoute.Append("/");
-
                 if (!dbOperationResultSetRow.ContainsKey(pkExposedName))
                 {
                     // A primary key will not be present in the upsert/insert operation result set in the following two cases.
@@ -276,7 +273,16 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
                 // This code block is reached after the successful execution of database update/insert operations.
                 // So, it is a safe assumption that a non-null value will be present in the result set for a primary key.
-                newPrimaryKeyRoute.Append(dbOperationResultSetRow[pkExposedName]!.ToString());
+                string keyValue = dbOperationResultSetRow[pkExposedName]!.ToString()!;
+                // ASP.NET Core leaves encoded slashes in route values, so the URL could identify a different row.
+                if (pkExposedName.Contains('/') || keyValue.Contains('/'))
+                {
+                    return string.Empty;
+                }
+
+                newPrimaryKeyRoute.Append(Uri.EscapeDataString(pkExposedName));
+                newPrimaryKeyRoute.Append("/");
+                newPrimaryKeyRoute.Append(Uri.EscapeDataString(keyValue));
                 newPrimaryKeyRoute.Append("/");
             }
 
@@ -343,7 +349,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             HttpContext httpContext
             )
         {
-            string locationHeaderURL = string.Empty;
+            string? locationHeaderURL = null;
             using JsonDocument emptyResponseJsonDocument = JsonDocument.Parse("[]");
 
             // For PUT/PATCH requests where PKs are in the URL, the caller passes operationType as Upsert
@@ -353,6 +359,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // For POST requests, the primary key route will be empty in the following scenarios:
             // 1. When read action is not configured for the role.
             // 2. When the read action for the role does not have access to one or more PKs.
+            // 3. When a PK name or value contains a slash the REST router cannot round-trip.
             // When the computed primaryKeyRoute is non-empty and operationType is Insert, the Location header is populated.
             // Location is made up of three parts: the scheme/host from the request, the base route from config,
             // and the computed primary key route.

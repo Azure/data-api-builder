@@ -40,6 +40,20 @@ public class AutoConfigSimulateTests
     private const string UNSET_ENV_VAR_NAME = "DAB_TEST_UNSET_CONNECTION_SECRET";
 
     /// <summary>
+    /// Name of an environment variable a test sets to a whole connection string, referenced from the
+    /// config as @env('DAB_TEST_DB_CONNECTION').
+    /// </summary>
+    private const string CONNECTION_STRING_ENV_VAR_NAME = "DAB_TEST_DB_CONNECTION";
+
+    /// <summary>
+    /// Connection string whose password is read from Azure Key Vault. Like
+    /// <see cref="MSSQL_RESOLVED_CONNECTION_STRING"/>, it points at a port nothing listens on.
+    /// </summary>
+    private const string MSSQL_AKV_CONNECTION_STRING =
+        "Server=tcp:127.0.0.1,1;Persist Security Info=False;User ID=sa;" +
+        "Password=@akv('db-password');TrustServerCertificate=True;Connect Timeout=1;";
+
+    /// <summary>
     /// The OpenTelemetry environment variables that `dab init` always references from the generated
     /// config. They are normally unset, which is the scenario covered by issue #3791.
     /// </summary>
@@ -55,7 +69,7 @@ public class AutoConfigSimulateTests
     /// init-generated config references, so they may legitimately be set in the host environment.
     /// </summary>
     private static readonly string[] _mutatedEnvVarNames =
-        _openTelemetryEnvVarNames.Append(UNSET_ENV_VAR_NAME).ToArray();
+        _openTelemetryEnvVarNames.Append(UNSET_ENV_VAR_NAME).Append(CONNECTION_STRING_ENV_VAR_NAME).ToArray();
 
     private IFileSystem? _fileSystem;
     private FileSystemRuntimeConfigLoader? _runtimeConfigLoader;
@@ -67,6 +81,18 @@ public class AutoConfigSimulateTests
     /// </summary>
     private readonly Dictionary<string, string?> _originalEnvVarValues = new();
 
+    /// <summary>
+    /// The CLI logger factory in place before the test, restored in cleanup because some tests replace
+    /// it to capture the config loader's output.
+    /// </summary>
+    private ILoggerFactory? _originalCliLoggerFactory;
+
+    /// <summary>
+    /// A local .akv secrets file created by a test, deleted in cleanup. It lives on the real file
+    /// system because the loader checks a local vault endpoint with File.Exists.
+    /// </summary>
+    private string? _akvFilePath;
+
     [TestInitialize]
     public void TestInitialize()
     {
@@ -75,6 +101,7 @@ public class AutoConfigSimulateTests
             _originalEnvVarValues[name] = Environment.GetEnvironmentVariable(name);
         }
 
+        _originalCliLoggerFactory = Utils.LoggerFactoryForCli;
         _fileSystem = FileSystemUtils.ProvisionMockFileSystem();
         // isCliLoader mirrors how the CLI builds its loader. Without it a successful load starts a
         // hot-reload file watcher against the mock file system, whose retries add seconds per test.
@@ -94,6 +121,18 @@ public class AutoConfigSimulateTests
         }
 
         _originalEnvVarValues.Clear();
+
+        if (_originalCliLoggerFactory is not null)
+        {
+            Utils.LoggerFactoryForCli = _originalCliLoggerFactory;
+        }
+
+        if (_akvFilePath is not null)
+        {
+            File.Delete(_akvFilePath);
+            _akvFilePath = null;
+        }
+
         _fileSystem = null;
         _runtimeConfigLoader = null;
     }
@@ -176,14 +215,41 @@ public class AutoConfigSimulateTests
 
         Mock<ILogger<ConfigGenerator>> loggerMock = new();
         SetLoggerForCliConfigGenerator(loggerMock.Object);
+        Mock<ILogger> loaderLoggerMock = CaptureConfigLoaderOutput();
 
         AutoConfigSimulateOptions options = new(config: MISSING_CONFIG_FILE);
 
         // Act
         bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
 
-        // Assert: the loader already reported the missing file, so no duplicate generic error.
+        // Assert: the loader's own diagnostic reaches the user exactly once, with no duplicate generic error.
         Assert.IsFalse(success);
+        AssertErrorLogged(loaderLoggerMock, $"Unable to find config file: {MISSING_CONFIG_FILE} does not exist.");
+        AssertErrorNotLogged(loggerMock, "Failed to read the config file");
+    }
+
+    /// <summary>
+    /// A config file that is not valid JSON fails to parse. The loader's parse diagnostic must reach
+    /// the user, and the generic fallback must stay silent rather than reporting the failure twice.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_MalformedConfigFile_LogsParseErrorOnly()
+    {
+        // Arrange: a truncated JSON document.
+        _fileSystem!.File.WriteAllText(TEST_RUNTIME_CONFIG_FILE, "{ \"data-source\": ");
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+        Mock<ILogger> loaderLoggerMock = CaptureConfigLoaderOutput();
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success);
+        AssertErrorLogged(loaderLoggerMock, "Deserialization of the configuration file failed.");
         AssertErrorNotLogged(loggerMock, "Failed to read the config file");
     }
 
@@ -219,7 +285,115 @@ public class AutoConfigSimulateTests
 
         // Assert
         Assert.IsFalse(success);
-        AssertErrorLogged(loggerMock, "unresolved @env() or @akv() reference");
+        AssertErrorLogged(loggerMock, $"references the environment variable '{UNSET_ENV_VAR_NAME}', which is not set");
+        AssertErrorNotLogged(loggerMock, "Failed to query the database");
+    }
+
+    /// <summary>
+    /// A resolved credential may legitimately contain placeholder-like text. Here the whole connection
+    /// string comes from @env('DAB_TEST_DB_CONNECTION') and its password contains "@env('" with no
+    /// closing delimiter. The loader resolved the only reference in the config, so the simulation must
+    /// not report it as unresolved and proceeds to the database query stage.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_ResolvedCredentialContainingPlaceholderText_ReachesQueryStage()
+    {
+        // Arrange
+        ClearOpenTelemetryEnvironmentVariables();
+        Environment.SetEnvironmentVariable(
+            CONNECTION_STRING_ENV_VAR_NAME,
+            "Server=tcp:127.0.0.1,1;User ID=sa;Password=p@env('x;TrustServerCertificate=True;Connect Timeout=1;");
+        GenerateConfigWithAutoentity("@env('" + CONNECTION_STRING_ENV_VAR_NAME + "')");
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
+        AssertErrorLogged(loggerMock, "Failed to query the database");
+        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+    }
+
+    /// <summary>
+    /// An @akv() reference in the connection string is resolved from the configured vault, like
+    /// `dab start` does. A local .akv file holding the secret lets the simulation reach the query stage.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_AkvSecretInConfiguredVault_ReachesQueryStage()
+    {
+        // Arrange
+        ClearOpenTelemetryEnvironmentVariables();
+        GenerateConfigWithAutoentity(MSSQL_AKV_CONNECTION_STRING);
+        ConfigureLocalAkvFile("db-password=placeholder");
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
+        AssertErrorLogged(loggerMock, "Failed to query the database");
+        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+    }
+
+    /// <summary>
+    /// An @akv() reference whose secret is missing from the configured vault is rejected with
+    /// vault-specific guidance rather than advice to set an environment variable.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_AkvSecretMissingFromConfiguredVault_Fails()
+    {
+        // Arrange: the vault exists but does not hold 'db-password'.
+        ClearOpenTelemetryEnvironmentVariables();
+        GenerateConfigWithAutoentity(MSSQL_AKV_CONNECTION_STRING);
+        ConfigureLocalAkvFile("other-secret=placeholder");
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success);
+        AssertErrorLogged(loggerMock, "references the Azure Key Vault secret 'db-password', which could not be found");
+        AssertErrorNotLogged(loggerMock, "environment variable");
+        AssertErrorNotLogged(loggerMock, "Failed to query the database");
+    }
+
+    /// <summary>
+    /// An @akv() reference in a config with no `azure-key-vault` section cannot be resolved, and the
+    /// error says the vault is missing.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_AkvReferenceWithoutConfiguredVault_Fails()
+    {
+        // Arrange
+        ClearOpenTelemetryEnvironmentVariables();
+        GenerateConfigWithAutoentity(MSSQL_AKV_CONNECTION_STRING);
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success);
+        AssertErrorLogged(loggerMock, "no 'azure-key-vault' section");
         AssertErrorNotLogged(loggerMock, "Failed to query the database");
     }
 
@@ -416,6 +590,51 @@ public class AutoConfigSimulateTests
     }
 
     /// <summary>
+    /// Generates an MSSQL config with the given connection string and a single autoentities definition.
+    /// </summary>
+    /// <param name="connectionString">The connection string written to the generated config.</param>
+    private void GenerateConfigWithAutoentity(string connectionString)
+    {
+        Assert.IsTrue(TryGenerateConfig(CreateInitOptionsForMsSql(connectionString), _runtimeConfigLoader!, _fileSystem!));
+
+        AutoConfigOptions autoConfigOptions = new(
+            definitionName: "books-filter",
+            patternsInclude: new[] { "dbo.books" },
+            config: TEST_RUNTIME_CONFIG_FILE);
+        Assert.IsTrue(ConfigGenerator.TryConfigureAutoentities(autoConfigOptions, _runtimeConfigLoader!, _fileSystem!));
+    }
+
+    /// <summary>
+    /// Writes a local .akv secrets file and points the config's `azure-key-vault` endpoint at it.
+    /// </summary>
+    /// <param name="secrets">The file contents, as key=value lines.</param>
+    private void ConfigureLocalAkvFile(string secrets)
+    {
+        _akvFilePath = Path.Combine(Path.GetTempPath(), $"dab-simulate-{Guid.NewGuid():N}.akv");
+        File.WriteAllText(_akvFilePath, secrets);
+
+        JObject config = JObject.Parse(_fileSystem!.File.ReadAllText(TEST_RUNTIME_CONFIG_FILE));
+        config["azure-key-vault"] = new JObject { ["endpoint"] = _akvFilePath };
+        _fileSystem.File.WriteAllText(TEST_RUNTIME_CONFIG_FILE, config.ToString());
+    }
+
+    /// <summary>
+    /// Routes the loggers the CLI creates (including the config loader's, attached when a load fails)
+    /// to a mock, and drains log entries other tests left buffered so they cannot be counted here.
+    /// </summary>
+    /// <returns>The mock receiving the config loader's output.</returns>
+    private static Mock<ILogger> CaptureConfigLoaderOutput()
+    {
+        LogBuffer.Instance.FlushToLogger(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        Mock<ILogger> loaderLoggerMock = new();
+        Mock<ILoggerFactory> loggerFactoryMock = new();
+        loggerFactoryMock.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(loaderLoggerMock.Object);
+        Utils.LoggerFactoryForCli = loggerFactoryMock.Object;
+        return loaderLoggerMock;
+    }
+
+    /// <summary>
     /// Unsets the OpenTelemetry environment variables referenced by an init-generated config so the
     /// tests deterministically exercise the unresolved @env() scenario.
     /// </summary>
@@ -432,7 +651,8 @@ public class AutoConfigSimulateTests
     /// </summary>
     /// <param name="loggerMock">The mocked logger the command wrote to.</param>
     /// <param name="expectedMessageFragment">Fragment expected in the logged error message.</param>
-    private static void AssertErrorLogged(Mock<ILogger<ConfigGenerator>> loggerMock, string expectedMessageFragment)
+    private static void AssertErrorLogged<TLogger>(Mock<TLogger> loggerMock, string expectedMessageFragment)
+        where TLogger : class, ILogger
     {
         loggerMock.Verify(
             x => x.Log(
@@ -450,7 +670,8 @@ public class AutoConfigSimulateTests
     /// </summary>
     /// <param name="loggerMock">The mocked logger the command wrote to.</param>
     /// <param name="unexpectedMessageFragment">Fragment that must not appear in any logged error.</param>
-    private static void AssertErrorNotLogged(Mock<ILogger<ConfigGenerator>> loggerMock, string unexpectedMessageFragment)
+    private static void AssertErrorNotLogged<TLogger>(Mock<TLogger> loggerMock, string unexpectedMessageFragment)
+        where TLogger : class, ILogger
     {
         loggerMock.Verify(
             x => x.Log(

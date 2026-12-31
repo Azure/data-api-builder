@@ -90,7 +90,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
             else
             {
-                insertQuery += "DEFAULT VALUES ";
+                // DEFAULT VALUES has no WHERE clause. An empty SELECT list also inserts all defaults and can be filtered.
+                insertQuery += dbPolicyPredicates.Equals(BASE_PREDICATE)
+                    ? "DEFAULT VALUES"
+                    : $"SELECT WHERE {dbPolicyPredicates}";
             }
 
             return $"{insertQuery} RETURNING {Build(structure.OutputColumns)}";

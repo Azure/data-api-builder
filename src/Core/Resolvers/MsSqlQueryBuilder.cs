@@ -101,6 +101,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 }
                 else
                 {
+                    // DEFAULT VALUES has no WHERE clause, so the database policy must guard the statement.
+                    if (!dbPolicypredicates.Equals(BASE_PREDICATE))
+                    {
+                        insertQuery.Append($"IF {dbPolicypredicates} ");
+                    }
+
                     insertQuery.Append($"INSERT INTO {tableName} OUTPUT " +
                         $"{MakeOutputColumns(structure.OutputColumns, OutputQualifier.Inserted.ToString(), sourceDefinition)} DEFAULT VALUES");
                 }

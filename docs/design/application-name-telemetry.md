@@ -25,7 +25,8 @@ It is opt-out (`DAB_TELEMETRY_APPNAME_OPT_OUT=1`), carries no secrets or identif
 
 SQL Server and DWSQL connections also set
 `SqlConnection.RegisteredApplication = RegisteredApplication.DataApiBuilder` before opening,
-including metadata discovery and CLI autoentity discovery. This requires SqlClient 7.1 or later;
+including metadata discovery, direct database health checks, and CLI autoentity discovery.
+This requires SqlClient 7.1 or later;
 the Azure authentication extension remains included to preserve Entra ID authentication support.
 
 This fixed product identifier is independent of the application-name token and its opt-out.

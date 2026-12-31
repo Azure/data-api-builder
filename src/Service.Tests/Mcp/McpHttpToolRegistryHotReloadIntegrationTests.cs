@@ -203,7 +203,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
                     TimeSpan.FromSeconds(10));
 
                 JsonElement afterFailure = await ListToolsAsync(client, sessionId, requestId: 6);
-                AssertTool(afterFailure, "latest_book", "Latest");
+                // latest_book's entity is gone from the current config, so it is no longer executable or listed.
+                Assert.IsFalse(HasTool(afterFailure, "latest_book"));
                 Assert.IsFalse(HasTool(afterFailure, "duplicate_tool"));
 
                 await WriteConfigAsync(

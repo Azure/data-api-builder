@@ -51,6 +51,7 @@ namespace Azure.DataApiBuilder.Mcp.Core
             ImmutableDictionary<string, IMcpTool>.Builder toolBuilder =
                 ImmutableDictionary.CreateBuilder<string, IMcpTool>(StringComparer.OrdinalIgnoreCase);
             List<Tool> advertisedMetadata = new();
+            List<string> permissionSignatures = new();
 
             foreach (IMcpTool tool in tools)
             {
@@ -74,6 +75,10 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 if (tool.IsEnabled(config))
                 {
                     advertisedMetadata.Add(metadata);
+                    if (tool is DynamicCustomTool customTool)
+                    {
+                        permissionSignatures.Add(customTool.GetExecutePermissionSignature());
+                    }
                 }
             }
 
@@ -83,7 +88,8 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 Tools: toolBuilder.ToImmutable(),
                 AdvertisedToolCount: advertisedTools.Length,
                 DiscoveryJson: discoveryJson,
-                DiscoveryCanonicalJson: CreateDiscoveryCanonicalJson(discoveryJson));
+                DiscoveryCanonicalJson: CreateDiscoveryCanonicalJson(discoveryJson),
+                PermissionSignature: string.Join(';', permissionSignatures.Order(StringComparer.Ordinal)));
         }
 
         /// <summary>
@@ -101,7 +107,8 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     Tools: candidate.Tools,
                     AdvertisedToolCount: candidate.AdvertisedToolCount,
                     DiscoveryJson: candidate.DiscoveryJson,
-                    DiscoveryCanonicalJson: candidate.DiscoveryCanonicalJson);
+                    DiscoveryCanonicalJson: candidate.DiscoveryCanonicalJson,
+                    PermissionSignature: candidate.PermissionSignature);
 
                 Interlocked.Exchange(ref _snapshot, replacement);
 
@@ -110,7 +117,11 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     DiscoveryChanged: !string.Equals(
                         current.DiscoveryCanonicalJson,
                         replacement.DiscoveryCanonicalJson,
-                        StringComparison.Ordinal),
+                        StringComparison.Ordinal)
+                        || !string.Equals(
+                            current.PermissionSignature,
+                            replacement.PermissionSignature,
+                            StringComparison.Ordinal),
                     RegisteredToolCount: replacement.Tools.Count,
                     AdvertisedToolCount: replacement.AdvertisedToolCount);
             }
@@ -128,7 +139,23 @@ namespace Azure.DataApiBuilder.Mcp.Core
         /// </remarks>
         public IReadOnlyList<Tool> GetAdvertisedTools()
         {
+            return CloneAdvertisedTools(Volatile.Read(ref _snapshot));
+        }
+
+        /// <summary>
+        /// Gets the advertised metadata for the tools accepted by <paramref name="isVisible"/>.
+        /// Metadata and tool instances come from the same snapshot.
+        /// </summary>
+        internal IReadOnlyList<Tool> GetAdvertisedTools(Func<IMcpTool, bool> isVisible)
+        {
             McpToolRegistrySnapshot snapshot = Volatile.Read(ref _snapshot);
+            return CloneAdvertisedTools(snapshot)
+                .Where(metadata => isVisible(snapshot.Tools[metadata.Name]))
+                .ToList();
+        }
+
+        private static Tool[] CloneAdvertisedTools(McpToolRegistrySnapshot snapshot)
+        {
             return JsonSerializer.Deserialize<Tool[]>(
                 snapshot.DiscoveryJson,
                 _discoveryJsonOptions)
@@ -358,14 +385,16 @@ namespace Azure.DataApiBuilder.Mcp.Core
             ImmutableDictionary<string, IMcpTool> Tools,
             int AdvertisedToolCount,
             string DiscoveryJson,
-            string DiscoveryCanonicalJson)
+            string DiscoveryCanonicalJson,
+            string PermissionSignature)
         {
             public static McpToolRegistrySnapshot Empty { get; } = new(
                 Version: 0,
                 Tools: ImmutableDictionary.Create<string, IMcpTool>(StringComparer.OrdinalIgnoreCase),
                 AdvertisedToolCount: 0,
                 DiscoveryJson: "[]",
-                DiscoveryCanonicalJson: "[]");
+                DiscoveryCanonicalJson: "[]",
+                PermissionSignature: string.Empty);
         }
     }
 
@@ -385,5 +414,6 @@ namespace Azure.DataApiBuilder.Mcp.Core
         ImmutableDictionary<string, IMcpTool> Tools,
         int AdvertisedToolCount,
         string DiscoveryJson,
-        string DiscoveryCanonicalJson);
+        string DiscoveryCanonicalJson,
+        string PermissionSignature);
 }

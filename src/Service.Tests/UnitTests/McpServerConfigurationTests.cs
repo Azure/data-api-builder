@@ -9,12 +9,16 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Mcp.Core;
 using Azure.DataApiBuilder.Mcp.Model;
+using Azure.DataApiBuilder.Service.Tests.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -129,6 +133,105 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.IsTrue(
                 registry.TryGetTool("disabled_tool", out _),
                 "Disabled tools remain registered for structured execution-time errors.");
+        }
+
+        [DataTestMethod]
+        [DataRow("anonymous", "public_proc", DisplayName = "Anonymous sees only its own custom tool")]
+        [DataRow("admin", "admin_proc,public_proc", DisplayName = "Named role sees explicit and inherited custom tools")]
+        [DataRow("reader", "public_proc", DisplayName = "Unlisted role sees inherited custom tools only")]
+        [DataRow(null, "", DisplayName = "No role context sees no custom tools")]
+        public async Task ListToolsHandler_ListsOnlyCustomToolsExecutableByRole(string? role, string expectedCustomTools)
+        {
+            (RuntimeConfig config, McpToolRegistry registry) = CreateCustomToolRegistry();
+
+#pragma warning disable ASPDEPR004 // TestServer uses the legacy in-memory web-host builder.
+            IWebHostBuilder hostBuilder = new WebHostBuilder()
+#pragma warning restore ASPDEPR004
+                .ConfigureServices(services =>
+                {
+                    services.AddRouting();
+                    services.AddLogging();
+                    services.AddHttpContextAccessor();
+                    services.AddSingleton<IAuthorizationResolver>(AuthorizationHelpers.InitAuthorizationResolver(config));
+                    services.AddSingleton(registry);
+                    services.ConfigureMcpServer(instructions: null);
+                })
+                .Configure(app =>
+                {
+                    app.Use((context, next) =>
+                    {
+                        string requestRole = context.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER].ToString();
+                        context.User = new ClaimsPrincipal(new ClaimsIdentity(
+                            new[] { new Claim(ClaimTypes.Role, requestRole) }, "test"));
+                        return next(context);
+                    });
+                    app.UseRouting();
+                    app.UseEndpoints(endpoints => endpoints.MapMcp("/mcp"));
+                });
+            using TestServer server = new(hostBuilder);
+            using HttpClient client = server.CreateClient();
+            if (role is not null)
+            {
+                client.DefaultRequestHeaders.Add(AuthorizationResolver.CLIENT_ROLE_HEADER, role);
+            }
+
+            using HttpRequestMessage initializeRequest = CreateRequest(
+                sessionId: null,
+                new
+                {
+                    jsonrpc = "2.0",
+                    id = 1,
+                    method = "initialize",
+                    @params = new
+                    {
+                        protocolVersion = "2025-11-25",
+                        capabilities = new { },
+                        clientInfo = new { name = "role-test", version = "1.0" }
+                    }
+                });
+            using HttpResponseMessage initializeResponse = await client.SendAsync(initializeRequest);
+            string sessionId = initializeResponse.Headers.GetValues("Mcp-Session-Id").Single();
+
+            using HttpRequestMessage listRequest = CreateRequest(
+                sessionId,
+                new { jsonrpc = "2.0", id = 2, method = "tools/list", @params = new { } });
+            using HttpResponseMessage listResponse = await client.SendAsync(listRequest);
+            using JsonDocument payload = JsonDocument.Parse(GetJsonPayload(await listResponse.Content.ReadAsStringAsync()));
+
+            string[] names = payload.RootElement.GetProperty("result").GetProperty("tools")
+                .EnumerateArray()
+                .Select(tool => tool.GetProperty("name").GetString()!)
+                .ToArray();
+            Assert.AreEqual(expectedCustomTools, string.Join(',', names));
+        }
+
+        internal static (RuntimeConfig Config, McpToolRegistry Registry) CreateCustomToolRegistry()
+        {
+            Dictionary<string, Entity> entities = new()
+            {
+                ["AdminProc"] = CreateProcedure("AdminProc", role: "admin"),
+                ["PublicProc"] = CreateProcedure("PublicProc", role: "anonymous")
+            };
+            RuntimeConfig config = CreateRuntimeConfig() with { Entities = new(entities) };
+            McpToolRegistry registry = new();
+            registry.ReplaceAll(entities.Select(e => new DynamicCustomTool(e.Key, e.Value)), config);
+            return (config, registry);
+        }
+
+        private static Entity CreateProcedure(string name, string role)
+        {
+            return new Entity(
+                Source: new(name, EntitySourceType.StoredProcedure, Parameters: null, KeyFields: null),
+                GraphQL: new(name, name),
+                Fields: null,
+                Rest: new(Enabled: false),
+                Permissions: new[]
+                {
+                    new EntityPermission(role, new[] { new EntityAction(EntityActionOperation.Execute, null, null) })
+                },
+                Mappings: null,
+                Relationships: null,
+                Mcp: new EntityMcpOptions(customToolEnabled: true, dmlToolsEnabled: false));
         }
 
         private static HttpRequestMessage CreateRequest(string? sessionId, object payload)

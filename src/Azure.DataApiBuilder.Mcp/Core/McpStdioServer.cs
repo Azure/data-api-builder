@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Config.Telemetry;
 using Azure.DataApiBuilder.Core.AuthenticationHelpers.AuthenticationSimulator;
@@ -312,7 +313,12 @@ namespace Azure.DataApiBuilder.Mcp.Core
 
             List<object> toolsWire = new();
 
-            foreach (Tool tool in _toolRegistry.GetAdvertisedTools())
+            string? stdioRole = GetStdioRole();
+            HttpContext? httpContext = string.IsNullOrWhiteSpace(stdioRole) ? null : CreateStdioHttpContext(stdioRole);
+            IAuthorizationResolver? authorizationResolver = _serviceProvider.GetService<IAuthorizationResolver>();
+
+            foreach (Tool tool in _toolRegistry.GetAdvertisedTools(
+                tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver)))
             {
                 toolsWire.Add(new
                 {
@@ -569,23 +575,14 @@ namespace Azure.DataApiBuilder.Mcp.Core
                 // helpers that read IHttpContextAccessor will see the role. We also ensure the
                 // Simulator authentication handler can authenticate the user by flowing the
                 // Authorization header commonly used in tests/simulator scenarios.
-                IConfiguration? configuration = _serviceProvider.GetService<IConfiguration>();
-                string? stdioRole = configuration?.GetValue<string>("MCP:Role");
+                string? stdioRole = GetStdioRole();
                 if (!string.IsNullOrWhiteSpace(stdioRole))
                 {
                     IServiceScopeFactory scopeFactory = _serviceProvider.GetRequiredService<IServiceScopeFactory>();
                     using IServiceScope scope = scopeFactory.CreateScope();
                     IServiceProvider scopedProvider = scope.ServiceProvider;
 
-                    // Create a default HttpContext and set the client role header
-                    DefaultHttpContext httpContext = new();
-                    httpContext.Request.Headers["X-MS-API-ROLE"] = stdioRole;
-
-                    // Build a simulator-style identity with the given role
-                    ClaimsIdentity identity = new(
-                        authenticationType: SimulatorAuthenticationDefaults.AUTHENTICATIONSCHEME);
-                    identity.AddClaim(new Claim(ClaimTypes.Role, stdioRole));
-                    httpContext.User = new ClaimsPrincipal(identity);
+                    HttpContext httpContext = CreateStdioHttpContext(stdioRole);
 
                     // If IHttpContextAccessor is registered, populate it for downstream code.
                     IHttpContextAccessor? httpContextAccessor = scopedProvider.GetService<IHttpContextAccessor>();
@@ -617,6 +614,28 @@ namespace Azure.DataApiBuilder.Mcp.Core
             {
                 argsDoc?.Dispose();
             }
+        }
+
+        private string? GetStdioRole()
+        {
+            return _serviceProvider.GetService<IConfiguration>()?.GetValue<string>("MCP:Role");
+        }
+
+        /// <summary>
+        /// Creates the request context which represents the configured stdio role.
+        /// </summary>
+        private static DefaultHttpContext CreateStdioHttpContext(string role)
+        {
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Headers["X-MS-API-ROLE"] = role;
+
+            // Build a simulator-style identity with the given role
+            ClaimsIdentity identity = new(
+                authenticationType: SimulatorAuthenticationDefaults.AUTHENTICATIONSCHEME);
+            identity.AddClaim(new Claim(ClaimTypes.Role, role));
+            httpContext.User = new ClaimsPrincipal(identity);
+
+            return httpContext;
         }
 
         private async Task ExecuteAndWriteToolResponseAsync(JsonElement? id, IMcpTool tool, string toolName,

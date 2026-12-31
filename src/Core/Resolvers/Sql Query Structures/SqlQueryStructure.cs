@@ -189,7 +189,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     ProcessPaginationFields(queryField.SelectionSet.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
-                    queryField = ExtractQueryField(queryField);
+                    queryField = ExtractExecutedQueryField(queryField);
                 }
 
                 schemaField = ExtractItemsSchemaField(schemaField);
@@ -441,7 +441,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     ProcessPaginationFields(queryField.SelectionSet.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
-                    queryField = ExtractQueryField(queryField);
+                    queryField = ExtractExecutedQueryField(queryField);
                 }
 
                 schemaField = ExtractItemsSchemaField(schemaField);
@@ -834,6 +834,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                             subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
                     }
 
+                    // Authorize before the subquery is built, so that its arguments aren't processed for a denied role.
+                    ValidateReadPermissionForNestedEntity(GetRelationshipTargetEntityName(subschemaField));
+
                     IDictionary<string, object?> subqueryParams = ExecutionHelper.GetParametersFromSchemaAndQueryFields(subschemaField, field, _ctx.Variables);
                     SqlQueryStructure subquery = new(
                         _ctx,
@@ -845,8 +848,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         Counter,
                         runtimeConfigProvider,
                         GraphQLFilterParser);
-
-                    ValidateReadPermissionForNestedEntity(subquery.EntityName);
 
                     if (PaginationMetadata.IsPaginated)
                     {
@@ -886,6 +887,37 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               tableAlias: subqueryAlias));
                 }
             }
+        }
+
+        private static string GetRelationshipTargetEntityName(ObjectField relationshipField)
+        {
+            ObjectType targetType = relationshipField.Type.NamedType<ObjectType>();
+            if (QueryBuilder.IsPaginationType(targetType))
+            {
+                targetType = ExtractItemsSchemaField(relationshipField).Type.NamedType<ObjectType>();
+            }
+
+            return GraphQLUtils.TryExtractGraphQLFieldModelName(targetType.Directives, out string? modelName)
+                ? modelName
+                : targetType.Name;
+        }
+
+        /// <summary>
+        /// ExtractQueryField keeps the last 'items' selection of a connection. When that one is excluded
+        /// by a directive, use an aliased 'items' selection which is executed instead.
+        /// </summary>
+        private FieldNode? ExtractExecutedQueryField(FieldNode connectionField)
+        {
+            FieldNode? queryField = ExtractQueryField(connectionField);
+            if (queryField?.Name.Value != QueryBuilder.PAGINATION_FIELD_NAME || !IsExcludedFromExecution(queryField))
+            {
+                return queryField;
+            }
+
+            return connectionField.SelectionSet!.Selections
+                .OfType<FieldNode>()
+                .LastOrDefault(field => field.Name.Value == QueryBuilder.PAGINATION_FIELD_NAME && !IsExcludedFromExecution(field))
+                ?? queryField;
         }
 
         /// <summary>

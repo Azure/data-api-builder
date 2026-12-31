@@ -48,6 +48,8 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { id } }", DisplayName = "Many-many item field")]
         [DataRow("TestNestedFilterChained_EntityReadForbidden", "publishers { __typename }", DisplayName = "Many-one typename")]
         [DataRow("TestFieldExcludedForAggregation", "authors { hasNextPage }", DisplayName = "Role absent from target entity")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors(after: \"W10=\") { hasNextPage }", DisplayName = "Denied before arguments are processed")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "... on bookNF { id } authors { hasNextPage }", DisplayName = "Relationship after a fragment")]
         public async Task NestedRelationshipRequiresReadPermission(string role, string selection)
         {
             string query = $"{{ booksNF(first: 1) {{ items {{ {selection} }} }} }}";
@@ -109,6 +111,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
             JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestNestedFilter_EntityReadForbidden");
 
             Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// An excluded 'items' alias doesn't affect the columns fetched for an executed one.
+        /// </summary>
+        [TestMethod]
+        public async Task ExcludedItemsAliasDoesNotAffectExecutedItems()
+        {
+            string query = "{ booksNF(first: 1) { visible: items { title } hidden: items @skip(if: true) { title } } }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true);
+
+            Assert.AreEqual(JsonValueKind.String, result.GetProperty("visible")[0].GetProperty("title").ValueKind, result.ToString());
         }
 
         /// <summary>

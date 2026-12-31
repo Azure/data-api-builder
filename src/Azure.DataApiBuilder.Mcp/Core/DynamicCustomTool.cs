@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Core.Models;
 using Azure.DataApiBuilder.Core.Resolvers;
@@ -111,25 +112,49 @@ namespace Azure.DataApiBuilder.Mcp.Core
         }
 
         /// <summary>
-        /// Whether this tool was built from the entity in <paramref name="config"/>. False when
-        /// the configuration has been reloaded and the registry hasn't been rebuilt from it.
+        /// Whether the configuration this tool was built from lets <paramref name="roleName"/> execute it.
         /// </summary>
-        internal bool IsBuiltFrom(RuntimeConfig config)
+        internal bool AllowsExecute(string roleName)
         {
-            return config.Entities.TryGetValue(EntityName, out Entity? entity)
-                && ReferenceEquals(entity, _entity);
+            Dictionary<string, bool> roles = GetExecutePermissionsByRole();
+            if (roles.TryGetValue(roleName, out bool allowed))
+            {
+                return allowed;
+            }
+
+            // A named role that isn't configured inherits from 'authenticated'.
+            return !roleName.Equals(AuthorizationResolver.ROLE_ANONYMOUS, StringComparison.OrdinalIgnoreCase)
+                && roles.GetValueOrDefault(AuthorizationResolver.ROLE_AUTHENTICATED);
         }
 
         /// <summary>
-        /// Describes which configured roles may execute this tool, for detecting permission changes.
+        /// Describes which roles may execute this tool, for detecting permission changes.
         /// </summary>
         internal string GetExecutePermissionSignature()
         {
-            IEnumerable<string> roles = _entity.Permissions
-                .Select(permission => $"{permission.Role.ToLowerInvariant()}=" +
-                    permission.Actions.Any(action => action.Action is EntityActionOperation.Execute or EntityActionOperation.All))
+            IEnumerable<string> roles = GetExecutePermissionsByRole()
+                .Select(role => $"{role.Key.ToLowerInvariant()}={role.Value}")
                 .OrderBy(role => role, StringComparer.Ordinal);
             return $"{ToolName}:{string.Join(',', roles)}";
+        }
+
+        // Mirrors AuthorizationResolver: the last entry for a role wins, and 'authenticated'
+        // inherits from 'anonymous' when it isn't configured.
+        private Dictionary<string, bool> GetExecutePermissionsByRole()
+        {
+            Dictionary<string, bool> roles = new(StringComparer.OrdinalIgnoreCase);
+            foreach (EntityPermission permission in _entity.Permissions)
+            {
+                roles[permission.Role] = permission.Actions.Any(
+                    action => action.Action is EntityActionOperation.Execute or EntityActionOperation.All);
+            }
+
+            if (roles.TryGetValue(AuthorizationResolver.ROLE_ANONYMOUS, out bool anonymousAllowed))
+            {
+                roles.TryAdd(AuthorizationResolver.ROLE_AUTHENTICATED, anonymousAllowed);
+            }
+
+            return roles;
         }
 
         /// <summary>

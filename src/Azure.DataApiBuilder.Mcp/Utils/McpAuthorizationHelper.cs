@@ -73,14 +73,14 @@ namespace Azure.DataApiBuilder.Mcp.Utils
         /// <summary>
         /// Determines whether a tool is included in <c>tools/list</c> for the current role.
         /// Stored-procedure custom tools require the same Execute permission as their invocation,
-        /// and must match the current configuration, which is what permissions are evaluated from.
+        /// both currently and in the configuration the tool was built from, so that a list request
+        /// overlapping a reload never pairs metadata with permissions it wasn't published with.
         /// Other tools are always listed.
         /// </summary>
         internal static bool IsToolListable(
             IMcpTool tool,
             HttpContext? httpContext,
-            IAuthorizationResolver? authorizationResolver,
-            RuntimeConfig? currentConfig)
+            IAuthorizationResolver? authorizationResolver)
         {
             if (tool is not DynamicCustomTool customTool)
             {
@@ -88,11 +88,10 @@ namespace Azure.DataApiBuilder.Mcp.Utils
             }
 
             return authorizationResolver is not null
-                && currentConfig is not null
-                && customTool.IsBuiltFrom(currentConfig)
                 && ValidateRoleContext(httpContext, authorizationResolver, out _)
                 && TryResolveAuthorizedRole(
-                    httpContext!, authorizationResolver, customTool.EntityName, EntityActionOperation.Execute, out _, out _);
+                    httpContext!, authorizationResolver, customTool.EntityName, EntityActionOperation.Execute, out string? role, out _)
+                && customTool.AllowsExecute(role!);
         }
 
         /// <summary>

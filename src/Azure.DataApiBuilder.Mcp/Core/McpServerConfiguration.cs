@@ -3,8 +3,6 @@
 
 using System.Text.Json;
 using Azure.DataApiBuilder.Auth;
-using Azure.DataApiBuilder.Config.ObjectModel;
-using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Mcp.Model;
 using Azure.DataApiBuilder.Mcp.Utils;
 using Microsoft.AspNetCore.Http;
@@ -36,13 +34,11 @@ namespace Azure.DataApiBuilder.Mcp.Core
 
                 HttpContext? httpContext = request.Services?.GetService<IHttpContextAccessor>()?.HttpContext;
                 IAuthorizationResolver? authorizationResolver = request.Services?.GetService<IAuthorizationResolver>();
-                RuntimeConfig? config = null;
-                request.Services?.GetService<RuntimeConfigProvider>()?.TryGetLoadedConfig(out config);
 
                 return ValueTask.FromResult(new ListToolsResult
                 {
                     Tools = toolRegistry
-                        .GetAdvertisedTools(tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver, config))
+                        .GetAdvertisedTools(tool => McpAuthorizationHelper.IsToolListable(tool, httpContext, authorizationResolver))
                         .ToList()
                 });
             })

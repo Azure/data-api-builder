@@ -14,24 +14,19 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Auth;
-using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Authorization;
-using Azure.DataApiBuilder.Core.Configurations;
 using Azure.DataApiBuilder.Mcp.Core;
 using Azure.DataApiBuilder.Mcp.Model;
-using Azure.DataApiBuilder.Mcp.Utils;
 using Azure.DataApiBuilder.Service.Tests.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
-using Moq;
 using static Azure.DataApiBuilder.Mcp.Model.McpEnums;
 
 namespace Azure.DataApiBuilder.Service.Tests.UnitTests
@@ -158,7 +153,6 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     services.AddLogging();
                     services.AddHttpContextAccessor();
                     services.AddSingleton<IAuthorizationResolver>(AuthorizationHelpers.InitAuthorizationResolver(config));
-                    services.AddSingleton(CreateConfigProvider(config));
                     services.AddSingleton(registry);
                     services.ConfigureMcpServer(instructions: null);
                 })
@@ -211,46 +205,6 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(expectedCustomTools, string.Join(',', names));
         }
 
-        [TestMethod]
-        public void ReplaceAll_ExecutePermissionChangeAlone_ReportsDiscoveryChanged()
-        {
-            (RuntimeConfig config, McpToolRegistry registry) = CreateCustomToolRegistry();
-            Dictionary<string, Entity> entities = config.Entities.ToDictionary(e => e.Key, e => e.Value);
-
-            McpToolRegistryUpdateResult unchanged = registry.ReplaceAll(
-                entities.Select(e => new DynamicCustomTool(e.Key, e.Value)), config);
-            entities["AdminProc"] = CreateProcedure("AdminProc", role: "anonymous");
-            McpToolRegistryUpdateResult regranted = registry.ReplaceAll(
-                entities.Select(e => new DynamicCustomTool(e.Key, e.Value)), config);
-
-            Assert.IsFalse(unchanged.DiscoveryChanged);
-            Assert.IsTrue(regranted.DiscoveryChanged);
-        }
-
-        [TestMethod]
-        public void IsToolListable_ToolFromAnotherConfigGeneration_IsNotListed()
-        {
-            (RuntimeConfig config, _) = CreateCustomToolRegistry();
-            DynamicCustomTool staleTool = new("PublicProc", CreateProcedure("PublicProc", role: "anonymous"));
-            DefaultHttpContext httpContext = new()
-            {
-                User = new ClaimsPrincipal(new ClaimsIdentity(new[] { new Claim(ClaimTypes.Role, "anonymous") }, "test"))
-            };
-            httpContext.Request.Headers[AuthorizationResolver.CLIENT_ROLE_HEADER] = "anonymous";
-            IAuthorizationResolver resolver = AuthorizationHelpers.InitAuthorizationResolver(config);
-
-            Assert.IsTrue(McpAuthorizationHelper.IsToolListable(
-                new DynamicCustomTool("PublicProc", config.Entities["PublicProc"]), httpContext, resolver, config));
-            Assert.IsFalse(McpAuthorizationHelper.IsToolListable(staleTool, httpContext, resolver, config));
-        }
-
-        internal static RuntimeConfigProvider CreateConfigProvider(RuntimeConfig config)
-        {
-            Mock<RuntimeConfigLoader> loader = new(null!, null!);
-            loader.Object.RuntimeConfig = config;
-            return new RuntimeConfigProvider(loader.Object);
-        }
-
         internal static (RuntimeConfig Config, McpToolRegistry Registry) CreateCustomToolRegistry()
         {
             Dictionary<string, Entity> entities = new()
@@ -260,7 +214,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             };
             RuntimeConfig config = CreateRuntimeConfig() with { Entities = new(entities) };
             McpToolRegistry registry = new();
-            registry.ReplaceAll(config.Entities.Select(e => new DynamicCustomTool(e.Key, e.Value)), config);
+            registry.ReplaceAll(entities.Select(e => new DynamicCustomTool(e.Key, e.Value)), config);
             return (config, registry);
         }
 

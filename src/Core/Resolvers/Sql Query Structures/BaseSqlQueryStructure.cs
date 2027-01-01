@@ -705,10 +705,34 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <returns>The parameter value parsed to the specified system type</returns>
         /// <exception cref="DataApiBuilderException">Raised when the conversion of parameter value to the specified system type fails. The error message returned will be different in development
         /// and production modes. In production mode, the error message returned will be generic so as to not reveal information about the database object backing the entity</exception>
-        protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType)
+        protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(fieldValue, fieldName, systemType, isConfigDefault: false);
+
+        /// <summary>
+        /// Converts a stored procedure's configured default, accepting invariant integer text.
+        /// </summary>
+        protected object GetConfigDefaultAsSystemType(object fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(GetScalarParameterString(fieldValue), fieldName, systemType, isConfigDefault: true);
+
+        private object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType, bool isConfigDefault)
         {
             try
             {
+                if (isConfigDefault)
+                {
+                    // Legacy JSON numeric defaults use invariant formatting. Preserve support
+                    // for localized integer strings by falling back to the existing parser.
+                    switch (systemType.Name)
+                    {
+                        case "Int16" when short.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out short shortValue):
+                            return shortValue;
+                        case "Int32" when int.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intValue):
+                            return intValue;
+                        case "Int64" when long.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long longValue):
+                            return longValue;
+                    }
+                }
+
                 return ParseParamAsSystemType(fieldValue, systemType);
             }
             catch (Exception e) when (e is FormatException || e is ArgumentNullException || e is OverflowException)

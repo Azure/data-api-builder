@@ -226,7 +226,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // Since dbPolicy is nothing but filters to be added by virtue of database policy, we prefix it with
                 // ?$filter= so that it conforms with the format followed by other filter predicates.
                 // This enables the ODataVisitor helpers to parse the policy text properly.
-                string dbPolicyClause = $"?{RequestParser.FILTER_URL}={dbPolicy.Policy}";
+                // The policy is escaped so that URI decoding hands the parser the text exactly as configured.
+                string dbPolicyClause = $"?{RequestParser.FILTER_URL}={Uri.EscapeDataString(dbPolicy.Policy)}";
 
                 // Parse and save the values that are needed to later generate SQL query predicates
                 // FilterClauseInDbPolicy is an Abstract Syntax Tree representing the parsed policy text.

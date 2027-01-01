@@ -372,6 +372,18 @@ public class AuthorizationResolver : IAuthorizationResolver
                     if (entityAction.Policy is not null && entityAction.Policy.Database is not null)
                     {
                         operationToColumn.DatabasePolicy = entityAction.Policy.Database;
+
+                        // Some text used to be rewritten or URI-decoded, so flag policies whose meaning differs now.
+                        if (HasTextPreviouslyRewritten(entityAction.Policy.Database))
+                        {
+                            // Error level, because the production default log level hides warnings.
+                            _logger?.LogError(
+                                "The database policy for entity {Entity} and role {Role} contains text that is now read literally: " +
+                                "a percent-encoded sequence, '+' (previously read as a space), or @item./@claims. inside quotes. " +
+                                "Verify that the policy still filters as intended.",
+                                entityName,
+                                role);
+                        }
                     }
 
                     // Calculate the set of allowed backing column names.
@@ -583,6 +595,13 @@ public class AuthorizationResolver : IAuthorizationResolver
         return operation is EntityActionOperation.All ? EntityAction.ValidPermissionOperations : new List<EntityActionOperation> { operation };
     }
 
+    private static bool HasTextPreviouslyRewritten(string policy)
+    {
+        return Regex.IsMatch(policy, @"%[0-9A-Fa-f]{2}|\+")
+            || Regex.Matches(policy, "'[^']*'").Any(literal =>
+                literal.Value.Contains(FIELD_PREFIX) || literal.Value.Contains(CLAIM_PREFIX));
+    }
+
     /// <summary>
     /// From the given parameters, processes the included and excluded column permissions to output
     /// a list of columns that are "allowed".
@@ -790,25 +809,34 @@ public class AuthorizationResolver : IAuthorizationResolver
     /// <exception cref="DataApiBuilderException"></exception>
     private static ResolvedDatabasePolicy GetPolicyWithClaimValues(string policy, Dictionary<string, List<Claim>> claimsInRequestContext)
     {
-        // Regex used to extract all claimTypes in policy. It finds all the substrings which are
-        // of the form @claims.*** where *** contains characters from a-zA-Z0-9._ .
-        string claimCharsRgx = @"@claims\.[a-zA-Z0-9_\.]*";
+        // Matches a string literal, an @claims.*** reference (*** contains characters from a-zA-Z0-9._),
+        // or the @item. directive. Matching literals first keeps their contents from being rewritten.
+        // A doubled (escaped) quote matches as two adjacent literals.
+        string policyTokenRgx = @"(?<literal>'[^']*'?)|(?<claim>@claims\.[a-zA-Z0-9_\.]*)|" + Regex.Escape(FIELD_PREFIX);
 
         Dictionary<string, object?> claimValues = new();
         int claimIndex = 0;
 
-        // Replace claim references with inert OData aliases. The raw values remain out of
-        // the policy URI and are later injected directly into the parsed AST.
-        string processedPolicy = Regex.Replace(policy, claimCharsRgx,
-            (claimTypeMatch) =>
+        // Replace claim references with inert OData aliases and remove @item. directives.
+        // The raw claim values remain out of the policy URI and are later injected directly into the parsed AST.
+        string processedPolicy = Regex.Replace(policy, policyTokenRgx,
+            (tokenMatch) =>
             {
+                if (tokenMatch.Groups["literal"].Success)
+                {
+                    return tokenMatch.Value;
+                }
+
+                if (!tokenMatch.Groups["claim"].Success)
+                {
+                    return string.Empty;
+                }
+
                 string claimAlias = $"@dabClaim{claimIndex++}";
-                claimValues.Add(claimAlias, GetClaimValueFromClaim(claimTypeMatch, claimsInRequestContext));
+                claimValues.Add(claimAlias, GetClaimValueFromClaim(tokenMatch, claimsInRequestContext));
                 return claimAlias;
             });
 
-        // Remove occurrences of @item. directives
-        processedPolicy = processedPolicy.Replace(FIELD_PREFIX, "");
         return new ResolvedDatabasePolicy(processedPolicy, claimValues);
     }
 
@@ -861,10 +889,8 @@ public class AuthorizationResolver : IAuthorizationResolver
                 index++;
             }
 
-            if (index > fieldStart)
-            {
-                yield return policy[fieldStart..index];
-            }
+            // An empty name is returned too, so that restricted field lists reject it.
+            yield return policy[fieldStart..index];
         }
     }
 

@@ -7,8 +7,6 @@ using System.Data;
 using System.Linq;
 using System.Net;
 using System.Security.Claims;
-using System.Security.Cryptography;
-using System.Text;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
@@ -38,19 +36,15 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         private const string ROLE_NAME = AuthorizationHelpers.TEST_ROLE;
         private const EntityActionOperation OPERATION = EntityActionOperation.Read;
 
-        /// <summary>Verifies a configured policy with no parsed filter is audited and rejected in production.</summary>
+        /// <summary>
+        /// Verifies that query option syntax in a policy is parsed as filter text and rejected in every host mode,
+        /// rather than being read as additional query options that leave no filter.
+        /// </summary>
         [DataTestMethod]
-        [DataRow(HostMode.Development, "@item.&$top=1", DisplayName = "Development empty filter with top logs a warning")]
-        [DataRow(HostMode.Production, "@item.&$top=1", DisplayName = "Production empty filter with top logs an error and fails")]
-        [DataRow(HostMode.Development, "@item.&$skip=1", DisplayName = "Development empty filter with skip logs a warning")]
-        [DataRow(HostMode.Production, "@item.&$skip=1", DisplayName = "Production empty filter with skip logs an error and fails")]
-        [DataRow(HostMode.Development, "@item.&$orderby=id", DisplayName = "Development empty filter with orderby logs a warning")]
-        [DataRow(HostMode.Production, "@item.&$orderby=id", DisplayName = "Production empty filter with orderby logs an error and fails")]
-        [DataRow(HostMode.Development, "@item.&$select=id", DisplayName = "Development empty filter with select logs a warning")]
-        [DataRow(HostMode.Production, "@item.&$select=id", DisplayName = "Production empty filter with select logs an error and fails")]
-        [DataRow(HostMode.Development, "@item.&$top=1&$skip=1", DisplayName = "Development empty filter with multiple options logs a warning")]
-        [DataRow(HostMode.Production, "@item.&$top=1&$skip=1", DisplayName = "Production empty filter with multiple options logs an error and fails")]
-        public void ProcessAuthorizationPolicies_NullParsedPolicy_AuditsAccordingToHostMode(HostMode hostMode, string policy)
+        [DataRow(HostMode.Development, "@item.&$top=1", DisplayName = "Development policy with query option is rejected")]
+        [DataRow(HostMode.Production, "@item.&$top=1", DisplayName = "Production policy with query option is rejected")]
+        [DataRow(HostMode.Production, "@item.intCol eq 1&$top=1", DisplayName = "Query option after a filter is rejected")]
+        public void ProcessAuthorizationPolicies_QueryOptionSyntaxInPolicy_IsRejected(HostMode hostMode, string policy)
         {
             RuntimeConfig config = AuthorizationHelpers.InitRuntimeConfig(
                 entityName: ENTITY_NAME, roleName: ROLE_NAME, operation: OPERATION, databasePolicy: policy);
@@ -65,37 +59,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Mock<ISqlMetadataProvider> metadataProvider = CreateMetadataProvider();
             TestSqlQueryStructure structure = new(metadataProvider.Object, resolver);
 
-            ResolvedDatabasePolicy resolvedPolicy = resolver.ResolveDBPolicy(ENTITY_NAME, ROLE_NAME, OPERATION, context);
-            Assert.IsFalse(string.IsNullOrWhiteSpace(resolvedPolicy.Policy));
-            Assert.IsNull(AuthorizationPolicyHelpers.GetDBPolicyClauseForQueryStructure(
-                resolvedPolicy,
-                ENTITY_NAME,
-                $"{ENTITY_NAME}.{metadataProvider.Object.EntityToDatabaseObject[ENTITY_NAME].FullName}",
-                metadataProvider.Object));
+            DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(() =>
+                AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(OPERATION, structure, context, resolver, metadataProvider.Object));
 
-            if (hostMode == HostMode.Production)
-            {
-                DataApiBuilderException exception = Assert.ThrowsException<DataApiBuilderException>(() =>
-                    AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(OPERATION, structure, context, resolver, metadataProvider.Object));
-                Assert.AreEqual(HttpStatusCode.Forbidden, exception.StatusCode);
-                Assert.AreEqual(DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure, exception.SubStatusCode);
-            }
-            else
-            {
-                AuthorizationPolicyHelpers.ProcessAuthorizationPolicies(OPERATION, structure, context, resolver, metadataProvider.Object);
-            }
-
-            var log = logger.Invocations.Single(invocation => invocation.Method.Name == nameof(ILogger.Log));
-            Assert.AreEqual(hostMode == HostMode.Development ? LogLevel.Warning : LogLevel.Error, log.Arguments[0]);
-            Dictionary<string, object?> audit = ((IEnumerable<KeyValuePair<string, object?>>)log.Arguments[2])
-                .ToDictionary(property => property.Key, property => property.Value);
-            Assert.AreEqual(ENTITY_NAME, audit["Entity"]);
-            Assert.AreEqual(ROLE_NAME, audit["Role"]);
-            Assert.AreEqual(OPERATION, audit["Operation"]);
-            Assert.AreEqual(policy, audit["PolicyText"]);
-            Assert.AreEqual(false, audit["DbPolicyApplied"]);
-            Assert.AreEqual(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(policy))), audit["PredicateHash"]);
-            Assert.IsFalse(string.IsNullOrWhiteSpace((string)audit["Reason"]!));
+            Assert.AreEqual(HttpStatusCode.BadRequest, exception.StatusCode);
             AssertParameterValues(structure);
         }
 

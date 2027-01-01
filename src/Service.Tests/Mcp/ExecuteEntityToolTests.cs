@@ -164,6 +164,7 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             Assert.IsTrue(capturedContext.ResolvedParameters.ContainsKey("publisher_id"));
             Assert.AreEqual("defaultTitle", capturedContext.ResolvedParameters["title"]);
             Assert.AreEqual("999", capturedContext.ResolvedParameters["publisher_id"]);
+            Assert.AreEqual(0, capturedContext.RequestSuppliedParameters.Count);
         }
 
         /// <summary>
@@ -190,6 +191,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Mcp
             Assert.AreEqual("UserTitle", capturedContext!.ResolvedParameters["title"]);
             // publisher_id should get the config default since user didn't supply it
             Assert.AreEqual("999", capturedContext.ResolvedParameters["publisher_id"]);
+            Assert.AreEqual(1, capturedContext.RequestSuppliedParameters.Count);
+            Assert.AreEqual("UserTitle", capturedContext.RequestSuppliedParameters["title"]);
         }
 
         /// <summary>

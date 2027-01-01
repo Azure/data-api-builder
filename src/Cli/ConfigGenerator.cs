@@ -6,6 +6,7 @@ using System.Data;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Abstractions;
 using System.Text;
+using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.Converters;
 using Azure.DataApiBuilder.Config.NamingPolicies;
@@ -3947,6 +3948,51 @@ namespace Cli
         private const string AUTOENTITIES_COLUMN_SCHEMA = "schema";
 
         /// <summary>
+        /// Checks that the Ignore-mode load left no @env()/@akv() reference unresolved in the connection string.
+        /// The references come from the same load that produced the connection string, recorded during its
+        /// substitution, so they include references introduced by an earlier substitution (for example an @akv()
+        /// reference inside an environment variable's value), while a resolved credential that merely contains
+        /// placeholder-like text (for example a password containing "@env('") is accepted.
+        /// </summary>
+        /// <param name="unresolvedReferences">The references the load left unresolved in the connection string.</param>
+        /// <param name="azureKeyVaultOptions">The `azure-key-vault` options from the loaded config, if any.</param>
+        /// <param name="errorMessage">An actionable message describing the unresolved reference, if any.</param>
+        /// <returns>True if no reference was left unresolved; otherwise, false.</returns>
+        private static bool TryValidateConnectionStringReferences(
+            IReadOnlyList<string> unresolvedReferences,
+            AzureKeyVaultOptions? azureKeyVaultOptions,
+            [NotNullWhen(false)] out string? errorMessage)
+        {
+            errorMessage = null;
+            if (unresolvedReferences.Count == 0)
+            {
+                return true;
+            }
+
+            string reference = unresolvedReferences[0];
+            if (Regex.IsMatch(reference, $"^{DeserializationVariableReplacementSettings.OUTER_ENV_PATTERN}$"))
+            {
+                string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_ENV_PATTERN).Value[1..^1];
+                errorMessage =
+                    $"The connection string references the environment variable '{name}', which is not set. " +
+                    "Set it (or provide it in a .env file) before running the simulation.";
+            }
+            else
+            {
+                string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_AKV_PATTERN).Value[1..^1];
+                errorMessage = azureKeyVaultOptions is null
+                    ? $"The connection string references the Azure Key Vault secret '{name}', but the config has no " +
+                      "'azure-key-vault' section to resolve it from. Configure 'azure-key-vault' (a vault endpoint or a local .akv file) " +
+                      "before running the simulation."
+                    : $"The connection string references the Azure Key Vault secret '{name}', which could not be found " +
+                      $"in the vault configured under 'azure-key-vault' ({azureKeyVaultOptions.Endpoint}). Make sure the secret exists there " +
+                      "and that you have access to it before running the simulation.";
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Simulates the autoentities generation by querying the database and displaying
         /// which entities would be created for each autoentities filter definition.
         /// When an output file path is provided, results are written as CSV; otherwise they are printed to the console.
@@ -3962,12 +4008,37 @@ namespace Cli
                 return false;
             }
 
-            // Load config with env var replacement so the connection string is fully resolved.
-            DeserializationVariableReplacementSettings replacementSettings = new(doReplaceEnvVar: true);
+            // Load config with @env() and @akv() replacement, exactly like the engine, which only ever loads
+            // through TryLoadKnownConfig(replaceEnvVar: true): both replacements on, in Ignore mode. AKV
+            // replacement resolves secrets from the vault configured under `azure-key-vault` (remote or a
+            // local .akv file). Unresolved references must NOT abort the load: a config produced by
+            // `dab init` always carries OpenTelemetry @env() placeholders that are typically unset, so
+            // Throw here would reject configs that `dab start` accepts and runs. References that stay
+            // unresolved in the connection string are caught by the explicit check below.
+            DeserializationVariableReplacementSettings replacementSettings = new(
+                doReplaceEnvVar: true,
+                doReplaceAkvVar: true,
+                envFailureMode: EnvironmentVariableReplacementFailureMode.Ignore);
             if (!CliTelemetryHosting.TryLoadConfiguration(loader, fileSystem, runtimeConfigFile,
                 options.ProductTelemetry, out RuntimeConfig? runtimeConfig, replacementSettings: replacementSettings))
             {
-                _logger.LogError("Failed to read the config file: {runtimeConfigFile}.", runtimeConfigFile);
+                // The loader buffers its logs until a logger is attached, and only the `start` verb attaches
+                // one. Attach and drain here so the underlying parse failure reaches the user instead of
+                // being dropped along with the generic message below.
+                loader.SetLogger(LoggerFactoryForCli.CreateLogger<FileSystemRuntimeConfigLoader>());
+                loader.FlushLogBuffer();
+
+                // The loader explains the two failures it can attribute: a parse error (flagged by
+                // IsParseErrorEmitted) and a missing file (TryGetConfigFileBasedOnCliPrecedence does not
+                // check that a user-provided path exists, so it reaches the loader). The flush above has
+                // now delivered whichever it logged, so emit the generic fallback only for the case the
+                // loader stays silent on - a config file that exists but is empty - rather than reporting
+                // the same failure twice.
+                if (!loader.IsParseErrorEmitted && fileSystem.File.Exists(runtimeConfigFile))
+                {
+                    _logger.LogError("Failed to read the config file: {runtimeConfigFile}.", runtimeConfigFile);
+                }
+
                 return false;
             }
 
@@ -3990,6 +4061,16 @@ namespace Cli
             {
                 options.ProductTelemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Configuration);
                 _logger.LogError("Connection string is missing or empty in config file.");
+                return false;
+            }
+
+            // The config is loaded in Ignore mode, so an @env()/@akv() reference that was not resolved is
+            // left in place verbatim rather than failing the load. Such a placeholder would be sent to the
+            // database as a literal, producing a confusing connection error, so reject it here instead.
+            if (!TryValidateConnectionStringReferences(replacementSettings.UnresolvedConnectionStringReferences, runtimeConfig.AzureKeyVault, out string? referenceError))
+            {
+                options.ProductTelemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Configuration);
+                _logger.LogError("{ReferenceError}", referenceError);
                 return false;
             }
 

@@ -95,7 +95,8 @@ namespace Cli.Tests.Telemetry
             {
                 // A caller-owned strategy proves that the exact settings reach the real parser,
                 // without consulting process environment or creating any Key Vault client.
-                Regex pattern = settings.ReplacementStrategies.Keys.Single();
+                Regex pattern = settings.ReplacementStrategies.Keys.Single(
+                    key => key.ToString() == DeserializationVariableReplacementSettings.OUTER_ENV_PATTERN);
                 settings.ReplacementStrategies[pattern] = _ => { replacements++; return CONNECTION_STRING; };
             }
 

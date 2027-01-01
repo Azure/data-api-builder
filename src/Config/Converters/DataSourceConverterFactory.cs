@@ -75,7 +75,22 @@ internal class DataSourceConverterFactory : JsonConverterFactory
                                 break;
 
                             case "connection-string":
-                                connectionString = reader.DeserializeString(_replacementSettings)!;
+                                if (_replacementSettings is null)
+                                {
+                                    connectionString = reader.DeserializeString(_replacementSettings)!;
+                                    break;
+                                }
+
+                                _replacementSettings.IsReadingConnectionString = true;
+                                try
+                                {
+                                    connectionString = reader.DeserializeString(_replacementSettings)!;
+                                }
+                                finally
+                                {
+                                    _replacementSettings.IsReadingConnectionString = false;
+                                }
+
                                 break;
 
                             case "health":

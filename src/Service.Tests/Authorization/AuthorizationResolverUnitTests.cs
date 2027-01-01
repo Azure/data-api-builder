@@ -1471,13 +1471,14 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
         }
 
         /// <summary>
-        /// A policy with a percent-encoded sequence is read literally, so loading it logs a warning.
+        /// A policy with a percent-encoded sequence is read literally, so loading it logs an error,
+        /// which stays visible under the production default log level.
         /// </summary>
         [DataTestMethod]
         [DataRow("@item.col1 ne 'a%26b'", 1, DisplayName = "Percent-encoded sequence is flagged")]
         [DataRow("@item.col1 ne 'a&b'", 0, DisplayName = "Literal character is not flagged")]
         [DataRow("@item.col1 ne '100%'", 0, DisplayName = "Lone percent sign is not flagged")]
-        public void DbPolicy_PercentEncodedSequenceLogsWarning(string policy, int expectedWarnings)
+        public void DbPolicy_PercentEncodedSequenceIsLogged(string policy, int expectedLogs)
         {
             RuntimeConfig runtimeConfig = InitRuntimeConfig(
                 entityName: TEST_ENTITY,
@@ -1489,8 +1490,8 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
 
             AuthorizationHelpers.InitAuthorizationResolver(runtimeConfig, logger.Object);
 
-            Assert.AreEqual(expectedWarnings, logger.Invocations.Count(invocation =>
-                invocation.Method.Name == nameof(ILogger.Log) && (LogLevel)invocation.Arguments[0] == LogLevel.Warning));
+            Assert.AreEqual(expectedLogs, logger.Invocations.Count(invocation =>
+                invocation.Method.Name == nameof(ILogger.Log) && (LogLevel)invocation.Arguments[0] == LogLevel.Error));
         }
 
         /// <summary>

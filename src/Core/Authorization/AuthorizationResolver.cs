@@ -373,13 +373,14 @@ public class AuthorizationResolver : IAuthorizationResolver
                     {
                         operationToColumn.DatabasePolicy = entityAction.Policy.Database;
 
-                        // Percent-encoded text used to be decoded before parsing, so flag policies whose meaning differs now.
-                        if (Regex.IsMatch(entityAction.Policy.Database, "%[0-9A-Fa-f]{2}"))
+                        // Some text used to be rewritten or URI-decoded, so flag policies whose meaning differs now.
+                        if (HasTextPreviouslyRewritten(entityAction.Policy.Database))
                         {
                             // Error level, because the production default log level hides warnings.
                             _logger?.LogError(
-                                "The database policy for entity {Entity} and role {Role} contains a percent-encoded sequence. " +
-                                "Policy text is read literally; if decoding was intended, replace the sequence with the character it represents.",
+                                "The database policy for entity {Entity} and role {Role} contains text that is now read literally: " +
+                                "a percent-encoded sequence, '+' (previously read as a space), or @item./@claims. inside quotes. " +
+                                "Verify that the policy still filters as intended.",
                                 entityName,
                                 role);
                         }
@@ -592,6 +593,13 @@ public class AuthorizationResolver : IAuthorizationResolver
         }
 
         return operation is EntityActionOperation.All ? EntityAction.ValidPermissionOperations : new List<EntityActionOperation> { operation };
+    }
+
+    private static bool HasTextPreviouslyRewritten(string policy)
+    {
+        return Regex.IsMatch(policy, @"%[0-9A-Fa-f]{2}|\+")
+            || Regex.Matches(policy, "'[^']*'").Any(literal =>
+                literal.Value.Contains(FIELD_PREFIX) || literal.Value.Contains(CLAIM_PREFIX));
     }
 
     /// <summary>

@@ -1471,20 +1471,24 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
         }
 
         /// <summary>
-        /// A policy with a percent-encoded sequence is read literally, so loading it logs an error,
+        /// A policy containing text that used to be decoded or rewritten logs an error,
         /// which stays visible under the production default log level.
         /// </summary>
         [DataTestMethod]
         [DataRow("@item.col1 ne 'a%26b'", 1, DisplayName = "Percent-encoded sequence is flagged")]
+        [DataRow("@item.col1 ne 'a+b'", 1, DisplayName = "Plus sign is flagged")]
+        [DataRow("@item.col1 ne '@item.col2'", 1, DisplayName = "Quoted field reference is flagged")]
+        [DataRow("@item.col1 ne 'x/@claims.userId'", 1, DisplayName = "Quoted claim reference is flagged")]
         [DataRow("@item.col1 ne 'a&b'", 0, DisplayName = "Literal character is not flagged")]
         [DataRow("@item.col1 ne '100%'", 0, DisplayName = "Lone percent sign is not flagged")]
-        public void DbPolicy_PercentEncodedSequenceIsLogged(string policy, int expectedLogs)
+        [DataRow("@item.col1 eq 'a' and @item.col2 eq 'b'", 0, DisplayName = "Reference between literals is not flagged")]
+        public void DbPolicy_TextPreviouslyRewrittenIsLogged(string policy, int expectedLogs)
         {
             RuntimeConfig runtimeConfig = InitRuntimeConfig(
                 entityName: TEST_ENTITY,
                 roleName: TEST_ROLE,
                 operation: TEST_OPERATION,
-                includedCols: new HashSet<string> { "col1" },
+                includedCols: new HashSet<string> { "col1", "col2" },
                 databasePolicy: policy);
             Mock<ILogger<IAuthorizationResolver>> logger = new();
 

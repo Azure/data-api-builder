@@ -776,14 +776,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         .First();
 
                     AddGraphQLFields(fragmentDocumentNode.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind == SyntaxKind.InlineFragment)
                 {
                     InlineFragmentNode inlineFragment = (InlineFragmentNode)node;
                     AddGraphQLFields(inlineFragment.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind != SyntaxKind.Field)
@@ -826,6 +826,36 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                             message: "No GraphQL context exists",
                             statusCode: HttpStatusCode.InternalServerError,
                             subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
+                    }
+
+                    // Fragment expansion plus continue can surface the same relationship twice in one
+                    // selection set. Hot Chocolate merges those for execution; walk and merge here so
+                    // PaginationMetadata.Subqueries does not throw on duplicate keys.
+                    if (TryGetJoinSubqueryForRelationshipField(fieldName, out SqlQueryStructure? existingSubquery))
+                    {
+                        IReadOnlyList<ISelectionNode> relationshipSelections = field.SelectionSet!.Selections;
+                        if (QueryBuilder.IsPaginationType(subschemaField.Type.NamedType<ObjectType>()))
+                        {
+                            existingSubquery!.ProcessPaginationFields(relationshipSelections);
+                            FieldNode? itemsField = ExtractQueryField(field);
+                            relationshipSelections = itemsField?.SelectionSet?.Selections
+                                ?? Array.Empty<ISelectionNode>();
+                        }
+
+                        if (relationshipSelections.Count > 0)
+                        {
+                            existingSubquery!.AddGraphQLFields(relationshipSelections, runtimeConfigProvider);
+                        }
+
+                        foreach (KeyValuePair<string, DbConnectionParam> parameter in existingSubquery!.Parameters)
+                        {
+                            if (!Parameters.ContainsKey(parameter.Key))
+                            {
+                                Parameters.Add(parameter.Key, parameter.Value);
+                            }
+                        }
+
+                        continue;
                     }
 
                     IDictionary<string, object?> subqueryParams = ExecutionHelper.GetParametersFromSchemaAndQueryFields(subschemaField, field, _ctx.Variables);
@@ -878,6 +908,26 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               tableAlias: subqueryAlias));
                 }
             }
+        }
+
+        /// <summary>
+        /// Returns the join subquery already registered for a relationship field selection.
+        /// </summary>
+        private bool TryGetJoinSubqueryForRelationshipField(string relationshipFieldName, out SqlQueryStructure? subquery)
+        {
+            subquery = null;
+            foreach (LabelledColumn column in Columns)
+            {
+                if (column.Label == relationshipFieldName
+                    && column.ColumnName == DATA_IDENT
+                    && column.TableAlias is not null
+                    && JoinQueries.TryGetValue(column.TableAlias, out subquery))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

@@ -1666,6 +1666,67 @@ fragment p on book { id }
             Assert.AreEqual(1, response.GetProperty("id").GetInt32());
         }
 
+        /// <summary>
+        /// Regression for #3861: fields after an inline fragment with <c>@include</c> must still
+        /// be selected. Hot Chocolate 16.7.3 leaves directive-bearing inline fragments in the
+        /// selection set that reaches <c>AddGraphQLFields</c> (unlike directive-free spreads).
+        /// </summary>
+        [TestMethod]
+        public async Task QueryWithInlineFragmentIncludeDirectiveAndTrailingFields()
+        {
+            string query = @"
+query {
+    book_by_pk(id: 1) {
+        ... on book @include(if: true) {
+            id
+        }
+        title
+        publishers {
+            name
+        }
+    }
+}
+";
+
+            JsonElement response = await ExecuteGraphQLRequestAsync(query, "book_by_pk", false);
+
+            Assert.AreEqual(1, response.GetProperty("id").GetInt32());
+            Assert.AreEqual("Awesome book", response.GetProperty("title").GetString());
+            Assert.AreEqual(
+                "Big Company",
+                response.GetProperty("publishers").GetProperty("name").GetString());
+        }
+
+        /// <summary>
+        /// When a directive-bearing inline fragment and a following sibling both select the same
+        /// relationship with different child fields, both selections must be merged (not deduplicated
+        /// by keeping only the first).
+        /// </summary>
+        [TestMethod]
+        public async Task QueryWithInlineFragmentIncludeDirectiveAndOverlappingRelationshipSelection()
+        {
+            string query = @"
+query {
+    book_by_pk(id: 1) {
+        ... on book @include(if: true) {
+            publishers {
+                name
+            }
+        }
+        publishers {
+            id
+        }
+    }
+}
+";
+
+            JsonElement response = await ExecuteGraphQLRequestAsync(query, "book_by_pk", false);
+
+            JsonElement publishers = response.GetProperty("publishers");
+            Assert.AreEqual(1, publishers.GetProperty("id").GetInt32());
+            Assert.AreEqual("Big Company", publishers.GetProperty("name").GetString());
+        }
+
         [TestMethod]
         public async Task GraphQLQueryWithMultipleOfTheSameFieldReturnsFieldOnce()
         {

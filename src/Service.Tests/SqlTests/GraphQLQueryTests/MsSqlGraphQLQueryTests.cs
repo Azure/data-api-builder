@@ -179,6 +179,57 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         }
 
         /// <summary>
+        /// A root field occurrence inside an excluded conditional fragment doesn't require permissions.
+        /// </summary>
+        [TestMethod]
+        public async Task RootOccurrenceInExcludedFragmentIsNotAuthorized()
+        {
+            string query = @"query($no: Boolean = false) {
+                booksNF(first: 1) { items { id } }
+                ... @include(if: $no) { booksNF(first: 1) { items { authors { hasNextPage } } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestNestedFilter_EntityReadForbidden");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A skipped aggregation in a repeated root field occurrence doesn't require permissions.
+        /// </summary>
+        [TestMethod]
+        public async Task SkippedAggregationInRepeatedRootFieldIsNotAuthorized()
+        {
+            string query = @"query($yes: Boolean = true, $omit: Boolean = true) {
+                booksNF { groupBy { aggregations { max(field: id) } } }
+                booksNF @include(if: $yes) { groupBy { aggregations { min(field: publisher_id) @skip(if: $omit) } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestFieldExcludedForAggregation");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A relationship selected both inside an included inline fragment and directly is queried once.
+        /// </summary>
+        [TestMethod]
+        public async Task RelationshipInIncludedFragmentAndSiblingIsMerged()
+        {
+            string query = @"query($yes: Boolean = true) {
+                book_by_pk(id: 2) {
+                    ... @include(if: $yes) { authors(first: 1) { items { name } } }
+                    authors(first: 1) { items { name } }
+                }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "book_by_pk", isAuthenticated: false);
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+            Assert.AreEqual("Aniruddh", result.GetProperty("authors").GetProperty("items")[0].GetProperty("name").GetString(), result.ToString());
+        }
+
+        /// <summary>
         /// Endpoint-level boundary test for the GraphQL nested-filter depth guard.
         /// A filter nesting the maximum allowed number of relationship levels (20) executes and returns HTTP 200,
         /// while one additional level (21) is rejected with HTTP 400 and a DatabaseInputError code.

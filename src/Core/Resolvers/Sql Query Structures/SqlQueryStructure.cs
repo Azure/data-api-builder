@@ -15,6 +15,8 @@ using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using Azure.DataApiBuilder.Service.Services;
+using HotChocolate.Execution;
+using HotChocolate.Execution.Processing;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
@@ -134,7 +136,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 new IncrementingInteger(),
                 runtimeConfigProvider,
                 gQLFilterParser,
-                rootQueryFields: ctx.Selection.SyntaxNodes.ToArray().Select(syntaxNode => syntaxNode.Node).ToArray())
+                rootQueryFields: GetIncludedRootSyntaxNodes(ctx))
         {
             // support identification of entities by primary key when query is non list type nor paginated
             // only perform this action for the outermost query as subqueries shouldn't provide primary key search
@@ -428,7 +430,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             _ctx = ctx;
             if (rootQueryFields is not null)
             {
-                queryField = MergeExecutableRootFields(rootQueryFields);
+                queryField = MergeExecutableRootFields(rootQueryFields, schemaField.Type.NamedType() as ObjectType);
             }
 
             IOutputType outputType = schemaField.Type;
@@ -964,7 +966,55 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return false;
         }
 
-        private FieldNode? MergeExecutableRootFields(IReadOnlyList<FieldNode> rootQueryFields)
+        /// <summary>
+        /// Backing syntax nodes of the root selection whose enclosing conditional fragments are active for this request.
+        /// </summary>
+        private static IReadOnlyList<FieldNode> GetIncludedRootSyntaxNodes(IMiddlewareContext ctx)
+        {
+            ConditionFlags includeFlags = ctx.IncludeConditionFlags;
+            List<FieldNode> includedNodes = new();
+            foreach (FieldSelectionNode syntaxNode in ctx.Selection.SyntaxNodes)
+            {
+                if (IsPathIncluded(syntaxNode.PathConditionFlags, includeFlags))
+                {
+                    includedNodes.Add(syntaxNode.Node);
+                }
+            }
+
+            return includedNodes;
+        }
+
+        /// <summary>
+        /// A path is included when every condition flag it requires, including those in overflow words,
+        /// is set for the request. Mirrors Hot Chocolate's Selection.IsIncluded(ConditionFlags).
+        /// </summary>
+        private static bool IsPathIncluded(ConditionFlags pathFlags, ConditionFlags includeFlags)
+        {
+            if ((pathFlags.Word0 & includeFlags.Word0) != pathFlags.Word0)
+            {
+                return false;
+            }
+
+            ulong[]? pathOverflow = pathFlags.Overflow;
+            if (pathOverflow is null)
+            {
+                return true;
+            }
+
+            ulong[]? requestOverflow = includeFlags.Overflow;
+            for (int i = 0; i < pathOverflow.Length; i++)
+            {
+                ulong requestWord = requestOverflow is not null && i < requestOverflow.Length ? requestOverflow[i] : 0UL;
+                if ((pathOverflow[i] & requestWord) != pathOverflow[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private FieldNode? MergeExecutableRootFields(IReadOnlyList<FieldNode> rootQueryFields, ObjectType? rootType)
         {
             List<FieldNode> executableRootFields = rootQueryFields
                 .Where(rootQueryField => !IsExcludedFromExecution(rootQueryField))
@@ -984,38 +1034,26 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 .Where(rootQueryField => rootQueryField.SelectionSet is not null)
                 .SelectMany(rootQueryField => rootQueryField.SelectionSet!.Selections);
             return firstRootField.WithSelectionSet(
-                new SelectionSetNode(MergeExecutableSelectionNodes(rootSelections.ToArray())));
+                new SelectionSetNode(MergeExecutableSelectionNodes(rootSelections.ToArray(), rootType)));
         }
 
-        private IReadOnlyList<ISelectionNode> MergeExecutableSelectionNodes(IReadOnlyList<ISelectionNode> selections)
+        /// <summary>
+        /// Normalizes selections to the executed fields: excluded selections are dropped, executable fragments
+        /// are expanded into the enclosing selection set and fields sharing a response name are combined.
+        /// </summary>
+        private IReadOnlyList<ISelectionNode> MergeExecutableSelectionNodes(IReadOnlyList<ISelectionNode> selections, ObjectType? parentType)
         {
             List<ISelectionNode> mergedSelections = new();
             Dictionary<string, int> fieldIndicesByResponseName = new(StringComparer.Ordinal);
 
-            foreach (ISelectionNode selection in selections)
+            foreach (FieldNode field in ExpandExecutableFields(selections, parentType))
             {
-                // Match AddGraphQLFields' execution filtering before combining fields.
-                if (selection is not FieldNode { SelectionSet: null } && IsExcludedFromExecution(selection))
-                {
-                    continue;
-                }
-
-                if (selection is InlineFragmentNode inlineFragment)
-                {
-                    mergedSelections.Add(inlineFragment.WithSelectionSet(
-                        new SelectionSetNode(MergeExecutableSelectionNodes(inlineFragment.SelectionSet.Selections))));
-                    continue;
-                }
-
-                if (selection is not FieldNode field)
-                {
-                    mergedSelections.Add(selection);
-                    continue;
-                }
-
+                ObjectType? fieldType = parentType is not null && parentType.Fields.TryGetField(field.Name.Value, out ObjectField? schemaField)
+                    ? schemaField.Type.NamedType() as ObjectType
+                    : null;
                 FieldNode mergedField = field.SelectionSet is null
                     ? field
-                    : field.WithSelectionSet(new SelectionSetNode(MergeExecutableSelectionNodes(field.SelectionSet.Selections)));
+                    : field.WithSelectionSet(new SelectionSetNode(MergeExecutableSelectionNodes(field.SelectionSet.Selections, fieldType)));
                 string responseName = field.Alias?.Value ?? field.Name.Value;
                 if (!fieldIndicesByResponseName.TryGetValue(responseName, out int existingIndex))
                 {
@@ -1031,11 +1069,58 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     IEnumerable<ISelectionNode> combinedSelections = existingField.SelectionSet.Selections
                         .Concat(mergedField.SelectionSet.Selections);
                     mergedSelections[existingIndex] = existingField.WithSelectionSet(
-                        new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections.ToArray())));
+                        new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections.ToArray(), fieldType)));
                 }
             }
 
             return mergedSelections;
+        }
+
+        private IEnumerable<FieldNode> ExpandExecutableFields(IEnumerable<ISelectionNode> selections, ObjectType? parentType)
+        {
+            foreach (ISelectionNode selection in selections)
+            {
+                if (IsExcludedFromExecution(selection))
+                {
+                    continue;
+                }
+
+                SelectionSetNode? fragmentSelectionSet = selection switch
+                {
+                    InlineFragmentNode inlineFragment when IsTypeConditionApplicable(inlineFragment.TypeCondition, parentType)
+                        => inlineFragment.SelectionSet,
+                    FragmentSpreadNode fragmentSpread => GetApplicableFragmentSelectionSet(fragmentSpread, parentType),
+                    _ => null
+                };
+
+                if (selection is FieldNode field)
+                {
+                    yield return field;
+                }
+                else if (fragmentSelectionSet is not null)
+                {
+                    foreach (FieldNode fragmentField in ExpandExecutableFields(fragmentSelectionSet.Selections, parentType))
+                    {
+                        yield return fragmentField;
+                    }
+                }
+            }
+        }
+
+        private SelectionSetNode? GetApplicableFragmentSelectionSet(FragmentSpreadNode fragmentSpread, ObjectType? parentType)
+        {
+            FragmentDefinitionNode fragment = _ctx!.Operation.Document.Definitions
+                .OfType<FragmentDefinitionNode>()
+                .First(definition => definition.Name.Value == fragmentSpread.Name.Value);
+            return IsTypeConditionApplicable(fragment.TypeCondition, parentType) ? fragment.SelectionSet : null;
+        }
+
+        private bool IsTypeConditionApplicable(NamedTypeNode? typeCondition, ObjectType? parentType)
+        {
+            return typeCondition is null
+                || parentType is null
+                || (_ctx!.Schema.Types.TryGetType(typeCondition.Name.Value, out ITypeDefinition? conditionType)
+                    && conditionType.IsAssignableFrom(parentType));
         }
 
         /// <summary>

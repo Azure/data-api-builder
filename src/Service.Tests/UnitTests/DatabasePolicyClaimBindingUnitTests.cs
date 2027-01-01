@@ -7,7 +7,6 @@ using System.Data;
 using System.Linq;
 using System.Net;
 using System.Security.Claims;
-using System.Text;
 using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;

@@ -1984,6 +1984,8 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             DisplayName = "All fields referenced by db policy present in included.")]
         [DataRow(@"""@item.id ne 140 and @item.id ne 'tag/@item.name'""", true, @"[ ""id"" ]", @"[ ""name"" ]", false,
             DisplayName = "Field reference text inside a string literal needs no field access.")]
+        [DataRow(@"""@item. 1 eq 1""", true, @"[ ""id"" ]", null, true,
+            DisplayName = "Empty field reference is rejected when included fields are restricted.")]
         [DataRow(@"""@item.id ne @claims.userId and @item.name eq @claims.userDetails""", true, @"[ ""id"" ]", @"[""name""]", true,
             DisplayName = "One field referenced by db policy present in excluded.")]
         [DataRow(@"""@item.id ne @claims.userId and @item.name eq @claims.userDetails""", true, @"[]", @"[]", true,

@@ -870,10 +870,8 @@ public class AuthorizationResolver : IAuthorizationResolver
                 index++;
             }
 
-            if (index > fieldStart)
-            {
-                yield return policy[fieldStart..index];
-            }
+            // An empty name is returned too, so that restricted field lists reject it.
+            yield return policy[fieldStart..index];
         }
     }
 

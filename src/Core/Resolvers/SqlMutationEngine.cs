@@ -350,7 +350,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 sqlMetadataProvider,
                 _authorizationResolver,
                 _gQLFilterParser,
-                context.ResolvedParameters);
+                context.RequestSuppliedParameters);
             string queryText = queryBuilder.Build(executeQueryStructure);
 
             JsonArray? resultArray = null;

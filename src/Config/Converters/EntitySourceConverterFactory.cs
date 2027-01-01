@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Azure.DataApiBuilder.Config.ObjectModel;
@@ -65,7 +66,8 @@ internal class EntitySourceConverterFactory : JsonConverterFactory
                 List<ParameterMetadata> paramList = [];
                 foreach (JsonProperty prop in parametersElement.EnumerateObject())
                 {
-                    string? defaultValue = GetClrValue(prop.Value)?.ToString();
+                    // JSON numeric defaults must match the invariant parameter parser.
+                    string? defaultValue = Convert.ToString(GetClrValue(prop.Value), CultureInfo.InvariantCulture);
                     paramList.Add(new ParameterMetadata
                     {
                         Name = prop.Name,

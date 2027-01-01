@@ -3,9 +3,12 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using Azure.DataApiBuilder.Auth;
+using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Authorization;
@@ -158,6 +161,183 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(2.5d, InvokeParse("2.5", typeof(double)));
             Assert.AreEqual(3.75m, InvokeParse("3.75", typeof(decimal)));
             Assert.AreEqual(new TimeOnly(12, 34, 56), InvokeParse("12:34:56", typeof(TimeOnly)));
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        [DataRow("en-US")]
+        public void ParseParamAsSystemType_ParsesDotDecimalRegardlessOfHostCulture(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                Assert.AreEqual(1.25f, InvokeParse("1.25", typeof(float)));
+                Assert.AreEqual(-1234.5d, InvokeParse("-1234.5", typeof(double)));
+                Assert.AreEqual(1234.5m, InvokeParse("1234.5", typeof(decimal)));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(typeof(float))]
+        [DataRow(typeof(double))]
+        [DataRow(typeof(decimal))]
+        public void ParseParamAsSystemType_RejectsCommaInsteadOfTreatingItAsGrouping(Type targetType)
+        {
+            TargetInvocationException exception = Assert.ThrowsException<TargetInvocationException>(
+                () => InvokeParse("12,34", targetType));
+            Assert.IsInstanceOfType<FormatException>(exception.InnerException);
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        public void StringifiedNumericParametersRoundTripRegardlessOfHostCulture(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                var (structure, _) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                foreach (object number in new object[] { 1.25f, -1234.5d, 1234.5m })
+                {
+                    string formatted = TestSqlQueryStructure.Stringify(number);
+                    Assert.AreEqual(number, InvokeParse(formatted, number.GetType()));
+                    Assert.AreEqual(number, structure.ParseTypedWithContext(number, "amount", number.GetType()));
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("pl-PL")]
+        [DataRow("de-DE")]
+        [DataRow("en-US")]
+        [DataRow("ar-SA")]
+        public void SqlExecuteStructure_OmittedLegacyNumericDefaultsAreCultureIndependent(string cultureName)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+                const string json = """
+                    {
+                      "object": "dbo.books",
+                      "type": "stored-procedure",
+                      "parameters": {
+                        "single": 1.25,
+                        "double": -1234.5,
+                        "decimal": 1234.5,
+                        "int16": -42,
+                        "int32": -42,
+                        "int64": -42
+                      }
+                    }
+                    """;
+                EntitySource source = JsonSerializer.Deserialize<EntitySource>(json, RuntimeConfigLoader.GetSerializationOptions())!;
+                var (_, metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                StoredProcedureDefinition definition = (StoredProcedureDefinition)metadata.Object.GetSourceDefinition("Book");
+                Dictionary<string, object> expected = new()
+                {
+                    ["single"] = 1.25f,
+                    ["double"] = -1234.5d,
+                    ["decimal"] = 1234.5m,
+                    ["int16"] = (short)-42,
+                    ["int32"] = -42,
+                    ["int64"] = -42L
+                };
+
+                foreach (ParameterMetadata parameter in source.Parameters!)
+                {
+                    definition.Parameters[parameter.Name] = new ParameterDefinition
+                    {
+                        Name = parameter.Name,
+                        SystemType = expected[parameter.Name].GetType(),
+                        HasConfigDefault = parameter.Default is not null,
+                        ConfigDefaultValue = parameter.Default
+                    };
+                }
+
+                metadata.Setup(x => x.GetStoredProcedureDefinition("Book")).Returns(definition);
+                SqlExecuteStructure structure = new(
+                    "Book", metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, new Dictionary<string, object?>());
+
+                Assert.AreEqual(expected.Count, structure.ProcedureParameters.Count);
+                foreach ((string name, object value) in expected)
+                {
+                    string parameterName = (string)structure.ProcedureParameters[name];
+                    Assert.AreEqual(value, structure.Parameters[parameterName].Value);
+                }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(typeof(short))]
+        [DataRow(typeof(int))]
+        [DataRow(typeof(long))]
+        public void SqlExecuteStructure_IntegerDefaultsAcceptInvariantTextWithoutChangingRequestParsing(Type targetType)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("ar-SA");
+                string localizedNegative = (-42).ToString(CultureInfo.CurrentCulture);
+                Assert.AreNotEqual("-42", localizedNegative);
+                var (_, metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                StoredProcedureDefinition definition = (StoredProcedureDefinition)metadata.Object.GetSourceDefinition("Book");
+                ParameterDefinition parameter = new()
+                {
+                    Name = "amount",
+                    SystemType = targetType,
+                    HasConfigDefault = true,
+                    ConfigDefaultValue = "-42"
+                };
+                definition.Parameters["amount"] = parameter;
+                metadata.Setup(x => x.GetStoredProcedureDefinition("Book")).Returns(definition);
+                object expected = Convert.ChangeType(-42, targetType, CultureInfo.InvariantCulture);
+
+                object? Bind(IDictionary<string, object?> requestParams)
+                {
+                    SqlExecuteStructure structure = new(
+                        "Book", metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, requestParams);
+                    return structure.Parameters[(string)structure.ProcedureParameters["amount"]].Value;
+                }
+
+                // Request-provided integers keep their existing current-culture semantics.
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?> { ["amount"] = localizedNegative }));
+                Assert.ThrowsException<DataApiBuilderException>(
+                    () => Bind(new Dictionary<string, object?> { ["amount"] = "-42" }));
+
+                // Accept invariant config defaults while retaining localized configured strings.
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?>()));
+
+                // MCP contexts may populate configured defaults before SQL binding.
+                StoredProcedureRequestContext context = new(
+                    "Book", metadata.Object.EntityToDatabaseObject["Book"], null, EntityActionOperation.Execute);
+                context.ApplyConfigDefault("amount", parameter.ConfigDefaultValue);
+                context.PopulateResolvedParameters();
+                Assert.AreEqual("-42", context.ResolvedParameters["amount"]);
+                Assert.AreEqual(expected, Bind(context.RequestSuppliedParameters));
+
+                parameter.ConfigDefaultValue = localizedNegative;
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?>()));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
         }
 
         [TestMethod]
@@ -337,7 +517,12 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             {
             }
 
+            public static string Stringify(object value) => GetStringifiedValue(value);
+
             public object ParseWithContext(string value, string fieldName, Type type) =>
+                GetParamAsSystemType(value, fieldName, type);
+
+            public object ParseTypedWithContext(object value, string fieldName, Type type) =>
                 GetParamAsSystemType(value, fieldName, type);
         }
     }

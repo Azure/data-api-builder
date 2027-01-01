@@ -482,9 +482,10 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 "Int16" => short.Parse(param),
                 "Int32" => int.Parse(param),
                 "Int64" => long.Parse(param),
-                "Single" => float.Parse(param),
-                "Double" => double.Parse(param),
-                "Decimal" => decimal.Parse(param),
+                // Wire values use a decimal point and do not contain digit-group separators.
+                "Single" => float.Parse(param, NumberStyles.Float, CultureInfo.InvariantCulture),
+                "Double" => double.Parse(param, NumberStyles.Float, CultureInfo.InvariantCulture),
+                "Decimal" => decimal.Parse(param, NumberStyles.Number & ~NumberStyles.AllowThousands, CultureInfo.InvariantCulture),
                 "Boolean" => bool.Parse(param),
                 // When GraphQL input specifies a TZ offset "12-31-2024T12:00:00+03:00"
                 // and DAB has resolved the ColumnDefinition.SystemType to DateTime,
@@ -690,6 +691,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         }
 
         /// <summary>
+        /// Converts a typed parameter to the wire format before parsing it as the target system type.
+        /// </summary>
+        protected object GetParamAsSystemType(object fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(GetScalarParameterString(fieldValue), fieldName, systemType);
+
+        /// <summary>
         /// Gets the value of the parameter cast as the system type
         /// </summary>
         /// <param name="fieldValue">Field value as a string</param>
@@ -698,10 +705,34 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// <returns>The parameter value parsed to the specified system type</returns>
         /// <exception cref="DataApiBuilderException">Raised when the conversion of parameter value to the specified system type fails. The error message returned will be different in development
         /// and production modes. In production mode, the error message returned will be generic so as to not reveal information about the database object backing the entity</exception>
-        protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType)
+        protected object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(fieldValue, fieldName, systemType, isConfigDefault: false);
+
+        /// <summary>
+        /// Converts a stored procedure's configured default, accepting invariant integer text.
+        /// </summary>
+        protected object GetConfigDefaultAsSystemType(object fieldValue, string fieldName, Type systemType) =>
+            GetParamAsSystemType(GetScalarParameterString(fieldValue), fieldName, systemType, isConfigDefault: true);
+
+        private object GetParamAsSystemType(string fieldValue, string fieldName, Type systemType, bool isConfigDefault)
         {
             try
             {
+                if (isConfigDefault)
+                {
+                    // Legacy JSON numeric defaults use invariant formatting. Preserve support
+                    // for localized integer strings by falling back to the existing parser.
+                    switch (systemType.Name)
+                    {
+                        case "Int16" when short.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out short shortValue):
+                            return shortValue;
+                        case "Int32" when int.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intValue):
+                            return intValue;
+                        case "Int64" when long.TryParse(fieldValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long longValue):
+                            return longValue;
+                    }
+                }
+
                 return ParseParamAsSystemType(fieldValue, systemType);
             }
             catch (Exception e) when (e is FormatException || e is ArgumentNullException || e is OverflowException)
@@ -758,6 +789,18 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return value switch
             {
                 IEnumerable<IValueNode> valueNodes => JsonSerializer.Serialize(valueNodes.Select(TypeHelper.GetValue)),
+                _ => GetScalarParameterString(value)
+            };
+        }
+
+        private static string GetScalarParameterString(object value)
+        {
+            // Match the invariant parser, without changing how non-numeric values are formatted.
+            return value switch
+            {
+                float single => single.ToString(CultureInfo.InvariantCulture),
+                double doubleValue => doubleValue.ToString(CultureInfo.InvariantCulture),
+                decimal decimalValue => decimalValue.ToString(CultureInfo.InvariantCulture),
                 _ => value.ToString()!
             };
         }

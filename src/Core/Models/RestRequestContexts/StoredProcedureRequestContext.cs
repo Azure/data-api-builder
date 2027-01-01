@@ -19,6 +19,29 @@ public class StoredProcedureRequestContext : RestRequestContext
     /// </summary>
     public Dictionary<string, object?> ResolvedParameters { get; private set; } = new();
 
+    private readonly HashSet<string> _configDefaultParameterNames = new();
+
+    /// <summary>
+    /// Parameters supplied by the caller, excluding configuration defaults that were
+    /// populated in the request context. The SQL binder applies those defaults itself.
+    /// </summary>
+    public IDictionary<string, object?> RequestSuppliedParameters =>
+        _configDefaultParameterNames.Count == 0
+            ? ResolvedParameters
+            : ResolvedParameters.Where(parameter => !_configDefaultParameterNames.Contains(parameter.Key))
+                .ToDictionary(parameter => parameter.Key, parameter => parameter.Value);
+
+    /// <summary>
+    /// Records a configured default in the context without overwriting a supplied value.
+    /// </summary>
+    public void ApplyConfigDefault(string name, object? value)
+    {
+        if (FieldValuePairsInBody.TryAdd(name, value))
+        {
+            _configDefaultParameterNames.Add(name);
+        }
+    }
+
     /// <summary>
     /// Represents a request to execute a stored procedure. At the time of construction, populates the FieldValuePairsInBody
     /// </summary>

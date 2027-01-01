@@ -134,7 +134,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     string paramIdentifier;
                     if (param.Value is not null)
                     {
-                        paramIdentifier = MakeDbConnectionParam(GetParamAsSystemType(param.Value.ToString()!, backingColumn!, GetColumnSystemType(backingColumn!)), backingColumn);
+                        paramIdentifier = MakeDbConnectionParam(GetParamAsSystemType(param.Value, backingColumn!, GetColumnSystemType(backingColumn!)), backingColumn);
                     }
                     else
                     {

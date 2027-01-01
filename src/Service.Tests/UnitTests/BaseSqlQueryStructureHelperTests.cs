@@ -221,6 +221,7 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
         [DataRow("pl-PL")]
         [DataRow("de-DE")]
         [DataRow("en-US")]
+        [DataRow("ar-SA")]
         public void SqlExecuteStructure_OmittedLegacyNumericDefaultsAreCultureIndependent(string cultureName)
         {
             CultureInfo previousCulture = CultureInfo.CurrentCulture;
@@ -234,7 +235,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                       "parameters": {
                         "single": 1.25,
                         "double": -1234.5,
-                        "decimal": 1234.5
+                        "decimal": 1234.5,
+                        "int16": -42,
+                        "int32": -42,
+                        "int64": -42
                       }
                     }
                     """;
@@ -245,7 +249,10 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                 {
                     ["single"] = 1.25f,
                     ["double"] = -1234.5d,
-                    ["decimal"] = 1234.5m
+                    ["decimal"] = 1234.5m,
+                    ["int16"] = (short)-42,
+                    ["int32"] = -42,
+                    ["int64"] = -42L
                 };
 
                 foreach (ParameterMetadata parameter in source.Parameters!)
@@ -269,6 +276,63 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
                     string parameterName = (string)structure.ProcedureParameters[name];
                     Assert.AreEqual(value, structure.Parameters[parameterName].Value);
                 }
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(typeof(short))]
+        [DataRow(typeof(int))]
+        [DataRow(typeof(long))]
+        public void SqlExecuteStructure_IntegerDefaultsAcceptInvariantTextWithoutChangingRequestParsing(Type targetType)
+        {
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("ar-SA");
+                string localizedNegative = (-42).ToString(CultureInfo.CurrentCulture);
+                Assert.AreNotEqual("-42", localizedNegative);
+                var (_, metadata) = CreateStructure(EntitySourceType.StoredProcedure, isDevelopment: true);
+                StoredProcedureDefinition definition = (StoredProcedureDefinition)metadata.Object.GetSourceDefinition("Book");
+                ParameterDefinition parameter = new()
+                {
+                    Name = "amount",
+                    SystemType = targetType,
+                    HasConfigDefault = true,
+                    ConfigDefaultValue = "-42"
+                };
+                definition.Parameters["amount"] = parameter;
+                metadata.Setup(x => x.GetStoredProcedureDefinition("Book")).Returns(definition);
+                object expected = Convert.ChangeType(-42, targetType, CultureInfo.InvariantCulture);
+
+                object? Bind(IDictionary<string, object?> requestParams)
+                {
+                    SqlExecuteStructure structure = new(
+                        "Book", metadata.Object, new Mock<IAuthorizationResolver>().Object, null!, requestParams);
+                    return structure.Parameters[(string)structure.ProcedureParameters["amount"]].Value;
+                }
+
+                // Request-provided integers keep their existing current-culture semantics.
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?> { ["amount"] = localizedNegative }));
+                Assert.ThrowsException<DataApiBuilderException>(
+                    () => Bind(new Dictionary<string, object?> { ["amount"] = "-42" }));
+
+                // Accept invariant config defaults while retaining localized configured strings.
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?>()));
+
+                // MCP contexts may populate configured defaults before SQL binding.
+                StoredProcedureRequestContext context = new(
+                    "Book", metadata.Object.EntityToDatabaseObject["Book"], null, EntityActionOperation.Execute);
+                context.ApplyConfigDefault("amount", parameter.ConfigDefaultValue);
+                context.PopulateResolvedParameters();
+                Assert.AreEqual("-42", context.ResolvedParameters["amount"]);
+                Assert.AreEqual(expected, Bind(context.RequestSuppliedParameters));
+
+                parameter.ConfigDefaultValue = localizedNegative;
+                Assert.AreEqual(expected, Bind(new Dictionary<string, object?>()));
             }
             finally
             {

@@ -833,8 +833,21 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     // PaginationMetadata.Subqueries does not throw on duplicate keys.
                     if (TryGetJoinSubqueryForRelationshipField(fieldName, out SqlQueryStructure? existingSubquery))
                     {
-                        existingSubquery!.AddGraphQLFields(field.SelectionSet!.Selections, runtimeConfigProvider);
-                        foreach (KeyValuePair<string, DbConnectionParam> parameter in existingSubquery.Parameters)
+                        IReadOnlyList<ISelectionNode> relationshipSelections = field.SelectionSet!.Selections;
+                        if (QueryBuilder.IsPaginationType(subschemaField.Type.NamedType<ObjectType>()))
+                        {
+                            existingSubquery!.ProcessPaginationFields(relationshipSelections);
+                            FieldNode? itemsField = ExtractQueryField(field);
+                            relationshipSelections = itemsField?.SelectionSet?.Selections
+                                ?? Array.Empty<ISelectionNode>();
+                        }
+
+                        if (relationshipSelections.Count > 0)
+                        {
+                            existingSubquery!.AddGraphQLFields(relationshipSelections, runtimeConfigProvider);
+                        }
+
+                        foreach (KeyValuePair<string, DbConnectionParam> parameter in existingSubquery!.Parameters)
                         {
                             if (!Parameters.ContainsKey(parameter.Key))
                             {

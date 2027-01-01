@@ -3,9 +3,12 @@
 
 using System.Collections.Generic;
 using System.Linq;
+using Azure.DataApiBuilder.Auth;
 using Azure.DataApiBuilder.Config.DatabasePrimitives;
 using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
 using Azure.DataApiBuilder.Core.Parsers;
+using Azure.DataApiBuilder.Core.Resolvers;
 using Azure.DataApiBuilder.Core.Services;
 using HotChocolate.Language;
 using Microsoft.OData.Edm;
@@ -130,6 +133,30 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
 
             BinaryOperatorNode comparison = (BinaryOperatorNode)filterClause.Expression;
             Assert.AreEqual("Mars", ((ConstantNode)comparison.Right).Value);
+        }
+
+        [DataTestMethod]
+        [DataRow("100%")]
+        [DataRow("a%27b")]
+        [DataRow("a%26b")]
+        [DataRow("a&b")]
+        [DataRow("a+b")]
+        [DataRow("a#b")]
+        public void DatabasePolicyLiteral_IsParsedAsWritten(string literal)
+        {
+            ODataParser parser = new();
+            parser.BuildModel(Utf8GraphQLParser.Parse("type Planet @model(name: \"Planet\") { id: ID name: String }"));
+            Mock<ISqlMetadataProvider> provider = new();
+            provider.Setup(x => x.GetODataParser()).Returns(parser);
+
+            FilterClause filterClause = AuthorizationPolicyHelpers.GetDBPolicyClauseForQueryStructure(
+                new ResolvedDatabasePolicy($"name eq '{literal}'", new Dictionary<string, object>()),
+                entityName: "Planet",
+                resourcePath: "Planet",
+                provider.Object);
+
+            BinaryOperatorNode comparison = (BinaryOperatorNode)filterClause.Expression;
+            Assert.AreEqual(literal, ((ConstantNode)comparison.Right).Value);
         }
 
         #region Helpers

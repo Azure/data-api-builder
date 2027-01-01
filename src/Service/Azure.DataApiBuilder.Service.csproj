@@ -23,6 +23,11 @@
       <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     </PropertyGroup>
 
+    <!-- Microsoft release builds only; builds from source embed no product telemetry destination. -->
+    <ItemGroup Condition="'$(DabProductTelemetryConnectionString)' != ''">
+        <AssemblyMetadata Include="DabProductTelemetryConnectionString" Value="$(DabProductTelemetryConnectionString)" />
+    </ItemGroup>
+
     <ItemGroup>
         <InternalsVisibleTo Include="Azure.DataApiBuilder.Service.Tests" />
         <InternalsVisibleTo Include="Microsoft.DataApiBuilder" />

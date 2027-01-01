@@ -31,8 +31,8 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product
     }
 
     /// <summary>
-    /// One CLI invocation's best-effort product telemetry. Disabled unless explicitly enabled for
-    /// synthetic validation; the CLI bootstrap must separately validate destination/SDK policy.
+    /// One CLI invocation's best-effort product telemetry. Disabled unless the CLI bootstrap
+    /// supplies a validated product destination.
     /// Only three event names are produced: first_run, command and engine_launch. No disposal,
     /// cancellation or stop path manufactures a command or a final event.
     /// </summary>

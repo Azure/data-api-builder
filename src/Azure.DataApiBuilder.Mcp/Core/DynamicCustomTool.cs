@@ -263,7 +263,7 @@ namespace Azure.DataApiBuilder.Mcp.Core
                     {
                         if (!context.FieldValuePairsInBody.ContainsKey(paramName) && paramDef.HasConfigDefault)
                         {
-                            context.FieldValuePairsInBody[paramName] = paramDef.ConfigDefaultValue;
+                            context.ApplyConfigDefault(paramName, paramDef.ConfigDefaultValue);
                         }
                     }
                 }

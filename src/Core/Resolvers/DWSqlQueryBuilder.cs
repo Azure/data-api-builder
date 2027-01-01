@@ -431,6 +431,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                        structure.GetDbPolicyForOperation(EntityActionOperation.Update),
                        Build(structure.Predicates));
 
+            if (structure.UpdateOperations.Count == 0)
+            {
+                return $"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {predicates};";
+            }
+
             StringBuilder updateQuery = new($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} ");
             updateQuery.Append($"WHERE {predicates};");
             return updateQuery.ToString();
@@ -462,7 +467,6 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Predicates by virtue of PK.
             string pkPredicates = JoinPredicateStrings(Build(structure.Predicates));
 
-            string updateOperations = Build(structure.UpdateOperations, ", ");
             // Data Warehouse logical keys are not necessarily enforced by a unique constraint. For an
             // insert-capable upsert, take and hold an exclusive source-table lock before checking whether
             // the key exists so concurrent requests cannot both choose INSERT. Update-only fallback queries
@@ -487,10 +491,15 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             // Query to update record (if there exists one for given PK).
             StringBuilder updateQuery = new(
                 $"IF @ROWS_TO_UPDATE = 1 " +
-                $"BEGIN " +
-                $"UPDATE {tableName} " +
-                $"SET {updateOperations} " +
-                $"WHERE {updatePredicates} ");
+                $"BEGIN ");
+            if (structure.UpdateOperations.Count == 0)
+            {
+                updateQuery.Append($"SELECT {Build(structure.OutputColumns)} FROM {tableName} WHERE {updatePredicates};");
+            }
+            else
+            {
+                updateQuery.Append($"UPDATE {tableName} SET {Build(structure.UpdateOperations, ", ")} WHERE {updatePredicates} ");
+            }
 
             // End the IF block.
             updateQuery.Append("END ");

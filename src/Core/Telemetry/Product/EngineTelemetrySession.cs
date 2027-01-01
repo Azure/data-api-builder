@@ -12,8 +12,8 @@ using Path = System.IO.Path;
 namespace Azure.DataApiBuilder.Core.Telemetry.Product
 {
     /// <summary>
-    /// One engine's product telemetry, isolated from all customer diagnostic providers. Only
-    /// deliberate synthetic validation can enable this implementation before privacy approval.
+    /// One engine's product telemetry, isolated from all customer diagnostic providers. Disabled
+    /// unless a standalone host supplies a validated product destination.
     /// Request adapters supply closed categories and never forward diagnostics or payloads.
     /// </summary>
     internal sealed class EngineTelemetrySession : IProductTelemetryControl, IDisposable

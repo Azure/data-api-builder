@@ -1471,6 +1471,29 @@ namespace Azure.DataApiBuilder.Service.Tests.Authorization
         }
 
         /// <summary>
+        /// A policy with a percent-encoded sequence is read literally, so loading it logs a warning.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("@item.col1 ne 'a%26b'", 1, DisplayName = "Percent-encoded sequence is flagged")]
+        [DataRow("@item.col1 ne 'a&b'", 0, DisplayName = "Literal character is not flagged")]
+        [DataRow("@item.col1 ne '100%'", 0, DisplayName = "Lone percent sign is not flagged")]
+        public void DbPolicy_PercentEncodedSequenceLogsWarning(string policy, int expectedWarnings)
+        {
+            RuntimeConfig runtimeConfig = InitRuntimeConfig(
+                entityName: TEST_ENTITY,
+                roleName: TEST_ROLE,
+                operation: TEST_OPERATION,
+                includedCols: new HashSet<string> { "col1" },
+                databasePolicy: policy);
+            Mock<ILogger<IAuthorizationResolver>> logger = new();
+
+            AuthorizationHelpers.InitAuthorizationResolver(runtimeConfig, logger.Object);
+
+            Assert.AreEqual(expectedWarnings, logger.Invocations.Count(invocation =>
+                invocation.Method.Name == nameof(ILogger.Log) && (LogLevel)invocation.Arguments[0] == LogLevel.Warning));
+        }
+
+        /// <summary>
         /// Validates that a string claim is kept out of database authorization policy text and
         /// associated with an inert OData parameter alias. This prevents claim contents from
         /// being reinterpreted as policy syntax during URI parsing.

@@ -372,6 +372,16 @@ public class AuthorizationResolver : IAuthorizationResolver
                     if (entityAction.Policy is not null && entityAction.Policy.Database is not null)
                     {
                         operationToColumn.DatabasePolicy = entityAction.Policy.Database;
+
+                        // Percent-encoded text used to be decoded before parsing, so flag policies whose meaning differs now.
+                        if (Regex.IsMatch(entityAction.Policy.Database, "%[0-9A-Fa-f]{2}"))
+                        {
+                            _logger?.LogWarning(
+                                "The database policy for entity {Entity} and role {Role} contains a percent-encoded sequence. " +
+                                "Policy text is read literally; if decoding was intended, replace the sequence with the character it represents.",
+                                entityName,
+                                role);
+                        }
                     }
 
                     // Calculate the set of allowed backing column names.

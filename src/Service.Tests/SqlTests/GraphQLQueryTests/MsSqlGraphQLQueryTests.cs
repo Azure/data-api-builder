@@ -50,9 +50,14 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         [DataRow("TestFieldExcludedForAggregation", "authors { hasNextPage }", DisplayName = "Role absent from target entity")]
         [DataRow("TestNestedFilter_EntityReadForbidden", "authors(after: \"W10=\") { hasNextPage }", DisplayName = "Denied before arguments are processed")]
         [DataRow("TestNestedFilter_EntityReadForbidden", "... on bookNF { id } authors { hasNextPage }", DisplayName = "Relationship after a fragment")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "...idInfo authors { hasNextPage }", DisplayName = "Relationship after a fragment spread")]
         public async Task NestedRelationshipRequiresReadPermission(string role, string selection)
         {
             string query = $"{{ booksNF(first: 1) {{ items {{ {selection} }} }} }}";
+            if (selection.Contains("...idInfo"))
+            {
+                query += " fragment idInfo on bookNF { id }";
+            }
 
             JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: role);
 
@@ -72,11 +77,19 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         [DataRow("unconfigured_role", true, "booksNF", "authors", DisplayName = "Inherited permission")]
         public async Task NestedRelationshipAllowsReadPermission(string role, bool isAuthenticated, string queryName, string relationship)
         {
-            string query = $"{{ {queryName}(first: 1) {{ items {{ {relationship}(first: 1) {{ hasNextPage endCursor items {{ __typename }} }} }} }} }}";
+            string filter = queryName == "series" ? "id: { eq: 3001 }" : "id: { eq: 2 }";
+            string query = $"{{ {queryName}(first: 1, filter: {{ {filter} }}) {{ items {{ {relationship}(first: 1) {{ hasNextPage endCursor items {{ __typename }} }} }} }} }}";
 
             JsonElement result = await ExecuteGraphQLRequestAsync(query, queryName, isAuthenticated, clientRoleHeader: role);
 
-            Assert.IsTrue(result.TryGetProperty("items", out _), result.ToString());
+            JsonElement parentItems = result.GetProperty("items");
+            Assert.AreEqual(1, parentItems.GetArrayLength(), result.ToString());
+
+            JsonElement relationshipPayload = parentItems[0].GetProperty(relationship);
+            Assert.AreEqual(JsonValueKind.Object, relationshipPayload.ValueKind, result.ToString());
+            Assert.AreEqual(JsonValueKind.Array, relationshipPayload.GetProperty("items").ValueKind, result.ToString());
+            Assert.IsTrue(relationshipPayload.GetProperty("items").GetArrayLength() > 0, result.ToString());
+            Assert.AreEqual(JsonValueKind.String, relationshipPayload.GetProperty("items")[0].GetProperty("__typename").ValueKind, result.ToString());
         }
 
         /// <summary>
@@ -86,11 +99,50 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         [TestMethod]
         public async Task NestedRelationshipAllowsPublicEntity()
         {
-            string query = "{ booksNF(first: 1) { items { websiteplacement { __typename } } } }";
+            string query = "{ booksNF(first: 1, filter: { id: { eq: 2 } }) { items { websiteplacement { __typename } } } }";
 
             JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "authenticated");
 
-            Assert.IsTrue(result.TryGetProperty("items", out _), result.ToString());
+            JsonElement parentItems = result.GetProperty("items");
+            Assert.AreEqual(1, parentItems.GetArrayLength(), result.ToString());
+            Assert.AreEqual("BookWebsitePlacement", parentItems[0].GetProperty("websiteplacement").GetProperty("__typename").GetString(), result.ToString());
+        }
+
+        /// <summary>
+        /// An excluded occurrence of a merged by-primary-key root field must not hide fields
+        /// selected by another executable occurrence.
+        /// </summary>
+        [TestMethod]
+        public async Task ExcludedByPrimaryKeyOccurrenceDoesNotHideExecutableFields()
+        {
+            string query = @"{
+                book_by_pk(id: 2) @skip(if: true) {
+                    title
+                }
+                book_by_pk(id: 2) {
+                    title
+                    authors(first: 1) {
+                        items {
+                            name
+                        }
+                    }
+                }
+                book_by_pk(id: 2) {
+                    authors(first: 1) {
+                        items {
+                            birthdate
+                        }
+                    }
+                }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "book_by_pk", isAuthenticated: false);
+
+            Assert.AreEqual("Also Awesome book", result.GetProperty("title").GetString(), result.ToString());
+            JsonElement authors = result.GetProperty("authors").GetProperty("items");
+            Assert.AreEqual(1, authors.GetArrayLength(), result.ToString());
+            Assert.AreEqual("Aniruddh", authors[0].GetProperty("name").GetString(), result.ToString());
+            Assert.AreEqual(JsonValueKind.String, authors[0].GetProperty("birthdate").ValueKind, result.ToString());
         }
 
         /// <summary>

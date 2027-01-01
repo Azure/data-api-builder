@@ -133,7 +133,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // all subqueries in this query.
                 new IncrementingInteger(),
                 runtimeConfigProvider,
-                gQLFilterParser)
+                gQLFilterParser,
+                rootQueryFields: ctx.Selection.SyntaxNodes.ToArray().Select(syntaxNode => syntaxNode.Node).ToArray())
         {
             // support identification of entities by primary key when query is non list type nor paginated
             // only perform this action for the outermost query as subqueries shouldn't provide primary key search
@@ -414,7 +415,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 IncrementingInteger counter,
                 RuntimeConfigProvider runtimeConfigProvider,
                 GQLFilterParser gQLFilterParser,
-                string entityName = "")
+                string entityName = "",
+                IReadOnlyList<FieldNode>? rootQueryFields = null)
             : this(sqlMetadataProvider,
                   authorizationResolver,
                   gQLFilterParser,
@@ -424,6 +426,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                   counter: counter)
         {
             _ctx = ctx;
+            if (rootQueryFields is not null)
+            {
+                queryField = MergeExecutableRootFields(rootQueryFields);
+            }
+
             IOutputType outputType = schemaField.Type;
             _underlyingFieldType = outputType.NamedType<ObjectType>();
 
@@ -782,14 +789,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         .First();
 
                     AddGraphQLFields(fragmentDocumentNode.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind == SyntaxKind.InlineFragment)
                 {
                     InlineFragmentNode inlineFragment = (InlineFragmentNode)node;
                     AddGraphQLFields(inlineFragment.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind != SyntaxKind.Field)
@@ -955,6 +962,80 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             }
 
             return false;
+        }
+
+        private FieldNode? MergeExecutableRootFields(IReadOnlyList<FieldNode> rootQueryFields)
+        {
+            List<FieldNode> executableRootFields = rootQueryFields
+                .Where(rootQueryField => !IsExcludedFromExecution(rootQueryField))
+                .ToList();
+            if (executableRootFields.Count == 0)
+            {
+                return null;
+            }
+
+            FieldNode firstRootField = executableRootFields[0];
+            if (firstRootField.SelectionSet is null)
+            {
+                return firstRootField;
+            }
+
+            IEnumerable<ISelectionNode> rootSelections = executableRootFields
+                .Where(rootQueryField => rootQueryField.SelectionSet is not null)
+                .SelectMany(rootQueryField => rootQueryField.SelectionSet!.Selections);
+            return firstRootField.WithSelectionSet(
+                new SelectionSetNode(MergeExecutableSelectionNodes(rootSelections.ToArray())));
+        }
+
+        private IReadOnlyList<ISelectionNode> MergeExecutableSelectionNodes(IReadOnlyList<ISelectionNode> selections)
+        {
+            List<ISelectionNode> mergedSelections = new();
+            Dictionary<string, int> fieldIndicesByResponseName = new(StringComparer.Ordinal);
+
+            foreach (ISelectionNode selection in selections)
+            {
+                // Match AddGraphQLFields' execution filtering before combining fields.
+                if (selection is not FieldNode { SelectionSet: null } && IsExcludedFromExecution(selection))
+                {
+                    continue;
+                }
+
+                if (selection is InlineFragmentNode inlineFragment)
+                {
+                    mergedSelections.Add(inlineFragment.WithSelectionSet(
+                        new SelectionSetNode(MergeExecutableSelectionNodes(inlineFragment.SelectionSet.Selections))));
+                    continue;
+                }
+
+                if (selection is not FieldNode field)
+                {
+                    mergedSelections.Add(selection);
+                    continue;
+                }
+
+                FieldNode mergedField = field.SelectionSet is null
+                    ? field
+                    : field.WithSelectionSet(new SelectionSetNode(MergeExecutableSelectionNodes(field.SelectionSet.Selections)));
+                string responseName = field.Alias?.Value ?? field.Name.Value;
+                if (!fieldIndicesByResponseName.TryGetValue(responseName, out int existingIndex))
+                {
+                    fieldIndicesByResponseName.Add(responseName, mergedSelections.Count);
+                    mergedSelections.Add(mergedField);
+                    continue;
+                }
+
+                if (mergedSelections[existingIndex] is FieldNode existingField
+                    && existingField.SelectionSet is not null
+                    && mergedField.SelectionSet is not null)
+                {
+                    IEnumerable<ISelectionNode> combinedSelections = existingField.SelectionSet.Selections
+                        .Concat(mergedField.SelectionSet.Selections);
+                    mergedSelections[existingIndex] = existingField.WithSelectionSet(
+                        new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections.ToArray())));
+                }
+            }
+
+            return mergedSelections;
         }
 
         /// <summary>

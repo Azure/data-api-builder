@@ -2,8 +2,18 @@
 // Licensed under the MIT License.
 
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Threading.Tasks;
+using Azure.DataApiBuilder.Config.ObjectModel;
+using Azure.DataApiBuilder.Core.Authorization;
+using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
+using Azure.DataApiBuilder.Service.Tests.Configuration;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
@@ -179,6 +189,99 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLFilterTests
                            AND table5.author_id = table3.id)";
 
             await TestNestedFilterWithOrAndIN(existsPredicate, roleName: "authenticated");
+        }
+
+        /// <summary>
+        /// Tests a nested filter on one of two relationships from Player to Club.
+        /// Every player has a different current club and new club, so the filter only returns
+        /// the expected player when the EXISTS subquery joins on the filtered relationship's field alone.
+        /// </summary>
+        [TestMethod]
+        public async Task TestNestedFilterOnOneOfMultipleRelationshipsToSameEntity()
+        {
+            RuntimeConfig configuration = SqlTestHelper.InitBasicRuntimeConfigWithNoEntity(DatabaseType.PostgreSQL, TestCategory.POSTGRESQL);
+
+            Entity clubEntity = new(
+                Source: new("clubs", EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: new(Enabled: true),
+                GraphQL: new("club", "clubs"),
+                Permissions: new[] { ConfigurationTests.GetMinimalPermissionConfig(AuthorizationResolver.ROLE_ANONYMOUS) },
+                Relationships: null,
+                Mappings: null
+            );
+
+            Entity playerEntity = new(
+                Source: new("players", EntitySourceType.Table, null, null),
+                Fields: null,
+                Rest: new(Enabled: true),
+                GraphQL: new("player", "players"),
+                Permissions: new[] { ConfigurationTests.GetMinimalPermissionConfig(AuthorizationResolver.ROLE_ANONYMOUS) },
+                Relationships: new Dictionary<string, EntityRelationship>()
+                {
+                    { "current_club", new(
+                        Cardinality: Cardinality.One,
+                        TargetEntity: "Club",
+                        SourceFields: new[] { "current_club_id" },
+                        TargetFields: new[] { "id" },
+                        LinkingObject: null,
+                        LinkingSourceFields: null,
+                        LinkingTargetFields: null
+                    )},
+                    { "new_club", new(
+                        Cardinality: Cardinality.One,
+                        TargetEntity: "Club",
+                        SourceFields: new[] { "new_club_id" },
+                        TargetFields: new[] { "id" },
+                        LinkingObject: null,
+                        LinkingSourceFields: null,
+                        LinkingTargetFields: null
+                    )}
+                },
+                Mappings: null
+            );
+
+            Dictionary<string, Entity> entities = new(configuration.Entities) {
+                { "Club", clubEntity },
+                { "Player", playerEntity }
+            };
+
+            RuntimeConfig updatedConfig = configuration with { Entities = new(entities) };
+
+            const string CUSTOM_CONFIG = "custom-config.json";
+            File.WriteAllText(CUSTOM_CONFIG, updatedConfig.ToJson());
+
+            string[] args = new[] { $"--ConfigFileName={CUSTOM_CONFIG}" };
+
+            using TestServer server = new(Program.CreateWebHostBuilder(args));
+            using HttpClient client = server.CreateClient();
+
+            // Real Madrid (1113) is the new club of player 2 and the current club of player 1.
+            string query = @"{
+                players(" + QueryBuilder.FILTER_FIELD_NAME + @": { new_club: { id: { eq: 1113 } } }) {
+                    items {
+                        id
+                    }
+                }
+            }";
+
+            HttpRequestMessage graphQLRequest = new(HttpMethod.Post, "/graphql")
+            {
+                Content = JsonContent.Create(new { query })
+            };
+
+            HttpResponseMessage graphQLResponse = await client.SendAsync(graphQLRequest);
+            Assert.AreEqual(HttpStatusCode.OK, graphQLResponse.StatusCode);
+
+            string body = await graphQLResponse.Content.ReadAsStringAsync();
+            JsonElement graphQLResult = JsonSerializer.Deserialize<JsonElement>(body);
+            Assert.IsFalse(graphQLResult.TryGetProperty("errors", out _), body);
+
+            int[] playerIds = graphQLResult.GetProperty("data").GetProperty("players").GetProperty("items")
+                .EnumerateArray()
+                .Select(player => player.GetProperty("id").GetInt32())
+                .ToArray();
+            CollectionAssert.AreEqual(new[] { 2 }, playerIds);
         }
 
         [TestMethod]

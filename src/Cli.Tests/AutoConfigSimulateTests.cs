@@ -398,6 +398,69 @@ public class AutoConfigSimulateTests
     }
 
     /// <summary>
+    /// An @akv() reference can also come from an environment variable: the env pass substitutes the
+    /// connection string from @env('DAB_TEST_DB_CONNECTION') and the AKV pass then runs on its value.
+    /// The config file itself holds no @akv() reference, so the unresolved secret must be caught from
+    /// the load's own substitution rather than from the raw config.
+    /// </summary>
+    [DataTestMethod]
+    [DataRow(true, "references the Azure Key Vault secret 'db-password', which could not be found",
+        DisplayName = "Secret missing from the configured vault")]
+    [DataRow(false, "no 'azure-key-vault' section", DisplayName = "No vault configured")]
+    public void TestSimulateAutoentities_AkvReferenceIntroducedByEnvVar_Fails(bool configureVault, string expectedError)
+    {
+        // Arrange
+        ClearOpenTelemetryEnvironmentVariables();
+        Environment.SetEnvironmentVariable(CONNECTION_STRING_ENV_VAR_NAME, MSSQL_AKV_CONNECTION_STRING);
+        GenerateConfigWithAutoentity("@env('" + CONNECTION_STRING_ENV_VAR_NAME + "')");
+        if (configureVault)
+        {
+            ConfigureLocalAkvFile("other-secret=placeholder");
+        }
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success);
+        AssertErrorLogged(loggerMock, expectedError);
+        AssertErrorNotLogged(loggerMock, "Failed to query the database");
+    }
+
+    /// <summary>
+    /// Counterpart of <see cref="TestSimulateAutoentities_AkvReferenceIntroducedByEnvVar_Fails"/>: when the
+    /// vault holds the secret referenced from the environment variable's value, the reference resolves and
+    /// the simulation reaches the query stage.
+    /// </summary>
+    [TestMethod]
+    public void TestSimulateAutoentities_AkvReferenceIntroducedByEnvVar_ResolvedFromVault_ReachesQueryStage()
+    {
+        // Arrange
+        ClearOpenTelemetryEnvironmentVariables();
+        Environment.SetEnvironmentVariable(CONNECTION_STRING_ENV_VAR_NAME, MSSQL_AKV_CONNECTION_STRING);
+        GenerateConfigWithAutoentity("@env('" + CONNECTION_STRING_ENV_VAR_NAME + "')");
+        ConfigureLocalAkvFile("db-password=placeholder");
+
+        Mock<ILogger<ConfigGenerator>> loggerMock = new();
+        SetLoggerForCliConfigGenerator(loggerMock.Object);
+
+        AutoConfigSimulateOptions options = new(config: TEST_RUNTIME_CONFIG_FILE);
+
+        // Act
+        bool success = TrySimulateAutoentities(options, _runtimeConfigLoader!, _fileSystem!);
+
+        // Assert
+        Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
+        AssertErrorLogged(loggerMock, "Failed to query the database");
+        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+    }
+
+    /// <summary>
     /// Integration test: verifies that an autoentities filter matching a known table (dbo.books)
     /// produces correct console output containing the filter name, entity name, and database object.
     /// Requires a running MSSQL instance with MSSQL_SA_PASSWORD environment variable set.

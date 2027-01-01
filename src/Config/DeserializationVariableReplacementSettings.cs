@@ -26,6 +26,20 @@ namespace Azure.DataApiBuilder.Config
         /// </summary>
         public bool SkipApplicationNameInjection { get; set; }
 
+        /// <summary>
+        /// The @env()/@akv() references that Ignore mode left unresolved in the data source's connection string
+        /// while these settings were in use. Because the AKV pass runs on the output of the env pass, this also
+        /// captures an @akv() reference introduced by an environment variable's value. Callers use it to reject a
+        /// placeholder that would otherwise be passed to the database as a literal.
+        /// </summary>
+        public List<string> UnresolvedConnectionStringReferences { get; init; } = new();
+
+        /// <summary>
+        /// True only while the data source's connection-string field is being deserialized, so that
+        /// <see cref="UnresolvedConnectionStringReferences"/> is limited to that field.
+        /// </summary>
+        internal bool IsReadingConnectionString { get; set; }
+
         // @env\('  : match @env('
         // @akv\('  : match @akv('
         // .*?      : lazy match any character except newline 0 or more times
@@ -93,6 +107,25 @@ namespace Azure.DataApiBuilder.Config
                     new Regex(OUTER_AKV_PATTERN, RegexOptions.Compiled),
                     ReplaceAkvVariable);
             }
+            else if (DoReplaceAkvVar)
+            {
+                // No `azure-key-vault` section to resolve from: leave every @akv() reference as written, but still
+                // record it so an unresolvable reference in the connection string can be reported.
+                ReplacementStrategies.Add(
+                    new Regex(OUTER_AKV_PATTERN, RegexOptions.Compiled),
+                    match => RecordUnresolvedReference(match.Value));
+            }
+        }
+
+        // Records a reference left in place by the replacement and returns it unchanged.
+        private string RecordUnresolvedReference(string reference)
+        {
+            if (IsReadingConnectionString)
+            {
+                UnresolvedConnectionStringReferences.Add(reference);
+            }
+
+            return reference;
         }
 
         // Checks if the endpoint is a path to a local .akv file.
@@ -156,7 +189,7 @@ namespace Azure.DataApiBuilder.Config
             }
             else
             {
-                return value ?? match.Value;
+                return value ?? RecordUnresolvedReference(match.Value);
             }
         }
 
@@ -188,7 +221,7 @@ namespace Azure.DataApiBuilder.Config
             }
             else
             {
-                return value ?? match.Value;
+                return value ?? RecordUnresolvedReference(match.Value);
             }
         }
 

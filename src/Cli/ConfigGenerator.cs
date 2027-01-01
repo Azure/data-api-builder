@@ -6,7 +6,6 @@ using System.Data;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Abstractions;
 using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Azure.DataApiBuilder.Config;
 using Azure.DataApiBuilder.Config.Converters;
@@ -3949,86 +3948,48 @@ namespace Cli
         private const string AUTOENTITIES_COLUMN_SCHEMA = "schema";
 
         /// <summary>
-        /// Checks that every @env()/@akv() reference in the config's connection string was resolved by the
-        /// Ignore-mode load. The references are taken from the connection string as written in the config
-        /// file, and one counts as unresolved only if its exact text survived into the loaded connection
-        /// string, which is what Ignore mode does with a reference it cannot resolve. A resolved credential
-        /// that merely contains placeholder-like text (for example a password containing "@env('") is
-        /// therefore accepted.
+        /// Checks that the Ignore-mode load left no @env()/@akv() reference unresolved in the connection string.
+        /// The references come from the same load that produced the connection string, recorded during its
+        /// substitution, so they include references introduced by an earlier substitution (for example an @akv()
+        /// reference inside an environment variable's value), while a resolved credential that merely contains
+        /// placeholder-like text (for example a password containing "@env('") is accepted.
         /// </summary>
-        /// <param name="fileSystem">The filesystem used to read the raw config file.</param>
-        /// <param name="runtimeConfigFile">The config file that was loaded.</param>
-        /// <param name="resolvedConnectionString">The connection string produced by the Ignore-mode load.</param>
+        /// <param name="unresolvedReferences">The references the load left unresolved in the connection string.</param>
         /// <param name="azureKeyVaultOptions">The `azure-key-vault` options from the loaded config, if any.</param>
         /// <param name="errorMessage">An actionable message describing the unresolved reference, if any.</param>
         /// <returns>True if no reference was left unresolved; otherwise, false.</returns>
         private static bool TryValidateConnectionStringReferences(
-            IFileSystem fileSystem,
-            string runtimeConfigFile,
-            string resolvedConnectionString,
+            IReadOnlyList<string> unresolvedReferences,
             AzureKeyVaultOptions? azureKeyVaultOptions,
             [NotNullWhen(false)] out string? errorMessage)
         {
             errorMessage = null;
-            string? rawConnectionString = GetRawConnectionString(fileSystem, runtimeConfigFile);
-            if (rawConnectionString is null)
+            if (unresolvedReferences.Count == 0)
             {
                 return true;
             }
 
-            foreach (Match reference in Regex.Matches(rawConnectionString, DeserializationVariableReplacementSettings.OUTER_ENV_PATTERN))
+            string reference = unresolvedReferences[0];
+            if (Regex.IsMatch(reference, $"^{DeserializationVariableReplacementSettings.OUTER_ENV_PATTERN}$"))
             {
-                if (resolvedConnectionString.Contains(reference.Value, StringComparison.Ordinal))
-                {
-                    string name = Regex.Match(reference.Value, DeserializationVariableReplacementSettings.INNER_ENV_PATTERN).Value[1..^1];
-                    errorMessage =
-                        $"The connection string in the config file references the environment variable '{name}', which is not set. " +
-                        "Set it (or provide it in a .env file) before running the simulation.";
-                    return false;
-                }
+                string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_ENV_PATTERN).Value[1..^1];
+                errorMessage =
+                    $"The connection string in the config file references the environment variable '{name}', which is not set. " +
+                    "Set it (or provide it in a .env file) before running the simulation.";
+            }
+            else
+            {
+                string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_AKV_PATTERN).Value[1..^1];
+                errorMessage = azureKeyVaultOptions is null
+                    ? $"The connection string in the config file references the Azure Key Vault secret '{name}', but the config has no " +
+                      "'azure-key-vault' section to resolve it from. Configure 'azure-key-vault' (a vault endpoint or a local .akv file) " +
+                      "before running the simulation."
+                    : $"The connection string in the config file references the Azure Key Vault secret '{name}', which could not be found " +
+                      $"in the vault configured under 'azure-key-vault' ({azureKeyVaultOptions.Endpoint}). Make sure the secret exists there " +
+                      "and that you have access to it before running the simulation.";
             }
 
-            foreach (Match reference in Regex.Matches(rawConnectionString, DeserializationVariableReplacementSettings.OUTER_AKV_PATTERN))
-            {
-                if (resolvedConnectionString.Contains(reference.Value, StringComparison.Ordinal))
-                {
-                    string name = Regex.Match(reference.Value, DeserializationVariableReplacementSettings.INNER_AKV_PATTERN).Value[1..^1];
-                    errorMessage = azureKeyVaultOptions is null
-                        ? $"The connection string in the config file references the Azure Key Vault secret '{name}', but the config has no " +
-                          "'azure-key-vault' section to resolve it from. Configure 'azure-key-vault' (a vault endpoint or a local .akv file) " +
-                          "before running the simulation."
-                        : $"The connection string in the config file references the Azure Key Vault secret '{name}', which could not be found " +
-                          $"in the vault configured under 'azure-key-vault' ({azureKeyVaultOptions.Endpoint}). Make sure the secret exists there " +
-                          "and that you have access to it before running the simulation.";
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        /// <summary>
-        /// Reads the connection string exactly as written in the config file, before any variable replacement.
-        /// </summary>
-        /// <returns>The raw connection string, or null if it cannot be read.</returns>
-        private static string? GetRawConnectionString(IFileSystem fileSystem, string runtimeConfigFile)
-        {
-            try
-            {
-                using JsonDocument document = JsonDocument.Parse(
-                    fileSystem.File.ReadAllText(runtimeConfigFile),
-                    new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
-
-                return document.RootElement.TryGetProperty("data-source", out JsonElement dataSource)
-                    && dataSource.TryGetProperty("connection-string", out JsonElement connectionString)
-                    && connectionString.ValueKind is JsonValueKind.String
-                    ? connectionString.GetString()
-                    : null;
-            }
-            catch (Exception ex) when (ex is JsonException or IOException)
-            {
-                return null;
-            }
+            return false;
         }
 
         /// <summary>
@@ -4106,7 +4067,7 @@ namespace Cli
             // The config is loaded in Ignore mode, so an @env()/@akv() reference that was not resolved is
             // left in place verbatim rather than failing the load. Such a placeholder would be sent to the
             // database as a literal, producing a confusing connection error, so reject it here instead.
-            if (!TryValidateConnectionStringReferences(fileSystem, runtimeConfigFile, connectionString, runtimeConfig.AzureKeyVault, out string? referenceError))
+            if (!TryValidateConnectionStringReferences(replacementSettings.UnresolvedConnectionStringReferences, runtimeConfig.AzureKeyVault, out string? referenceError))
             {
                 options.ProductTelemetry?.MarkFailure(CliTelemetryOutcome.ValidationFailure, CliTelemetryFailureCategory.Configuration);
                 _logger.LogError("{ReferenceError}", referenceError);

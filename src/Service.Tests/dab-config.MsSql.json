@@ -2012,6 +2012,41 @@
         }
       }
     },
+    "BigIntPagination": {
+      "source": {
+        "object": "bigint_pagination_items",
+        "type": "table"
+      },
+      "fields": [],
+      "graphql": {
+        "enabled": true,
+        "type": {
+          "singular": "BigIntPagination",
+          "plural": "BigIntPaginations"
+        }
+      },
+      "rest": {
+        "enabled": true
+      },
+      "permissions": [
+        {
+          "role": "anonymous",
+          "actions": [
+            {
+              "action": "read"
+            }
+          ]
+        },
+        {
+          "role": "authenticated",
+          "actions": [
+            {
+              "action": "read"
+            }
+          ]
+        }
+      ]
+    },
     "GeometryType": {
       "source": {
         "object": "geometry_type_table",

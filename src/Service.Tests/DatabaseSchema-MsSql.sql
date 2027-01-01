@@ -49,6 +49,7 @@ DROP TABLE IF EXISTS stocks;
 DROP TABLE IF EXISTS comics;
 DROP TABLE IF EXISTS brokers;
 DROP TABLE IF EXISTS type_table;
+DROP TABLE IF EXISTS bigint_pagination_items;
 DROP TABLE IF EXISTS vector_type_table;
 DROP TABLE IF EXISTS vector_owners;
 DROP TABLE IF EXISTS geometry_type_table;
@@ -437,6 +438,11 @@ CREATE TABLE bookmarks (
 	bkname nvarchar(1000) NOT NULL
 )
 
+CREATE TABLE bigint_pagination_items(
+	id bigint PRIMARY KEY NOT NULL,
+	label nvarchar(100) NOT NULL
+)
+
 CREATE TABLE mappedbookmarks (
 	id int IDENTITY(1,1) PRIMARY KEY,
 	bkname nvarchar(50) NOT NULL
@@ -638,6 +644,12 @@ SELECT
 FROM cteN WHERE [Number] <= @UpperBound;
 
 SET IDENTITY_INSERT mappedbookmarks OFF
+
+INSERT INTO bigint_pagination_items(id, label)
+VALUES
+(9007199254740993, 'above-2^53-row-1'),
+(9007199254740994, 'above-2^53-row-2'),
+(9007199254740995, 'above-2^53-row-3');
 
 SET IDENTITY_INSERT books ON
 INSERT INTO books(id, title, publisher_id)

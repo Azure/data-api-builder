@@ -1933,6 +1933,40 @@
       }
     },
     {
+      BigIntPagination: {
+        Source: {
+          Object: bigint_pagination_items,
+          Type: Table
+        },
+        GraphQL: {
+          Singular: BigIntPagination,
+          Plural: BigIntPaginations,
+          Enabled: true
+        },
+        Rest: {
+          Enabled: true
+        },
+        Permissions: [
+          {
+            Role: anonymous,
+            Actions: [
+              {
+                Action: Read
+              }
+            ]
+          },
+          {
+            Role: authenticated,
+            Actions: [
+              {
+                Action: Read
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       GeometryType: {
         Source: {
           Object: geometry_type_table,

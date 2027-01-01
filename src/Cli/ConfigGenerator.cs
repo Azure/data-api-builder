@@ -3974,17 +3974,17 @@ namespace Cli
             {
                 string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_ENV_PATTERN).Value[1..^1];
                 errorMessage =
-                    $"The connection string in the config file references the environment variable '{name}', which is not set. " +
+                    $"The connection string references the environment variable '{name}', which is not set. " +
                     "Set it (or provide it in a .env file) before running the simulation.";
             }
             else
             {
                 string name = Regex.Match(reference, DeserializationVariableReplacementSettings.INNER_AKV_PATTERN).Value[1..^1];
                 errorMessage = azureKeyVaultOptions is null
-                    ? $"The connection string in the config file references the Azure Key Vault secret '{name}', but the config has no " +
+                    ? $"The connection string references the Azure Key Vault secret '{name}', but the config has no " +
                       "'azure-key-vault' section to resolve it from. Configure 'azure-key-vault' (a vault endpoint or a local .akv file) " +
                       "before running the simulation."
-                    : $"The connection string in the config file references the Azure Key Vault secret '{name}', which could not be found " +
+                    : $"The connection string references the Azure Key Vault secret '{name}', which could not be found " +
                       $"in the vault configured under 'azure-key-vault' ({azureKeyVaultOptions.Endpoint}). Make sure the secret exists there " +
                       "and that you have access to it before running the simulation.";
             }

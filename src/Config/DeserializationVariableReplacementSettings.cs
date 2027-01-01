@@ -27,12 +27,18 @@ namespace Azure.DataApiBuilder.Config
         public bool SkipApplicationNameInjection { get; set; }
 
         /// <summary>
-        /// The @env()/@akv() references that Ignore mode left unresolved in the data source's connection string
+        /// The @env()/@akv() references left unresolved (kept verbatim) in the data source's connection string
         /// while these settings were in use. Because the AKV pass runs on the output of the env pass, this also
         /// captures an @akv() reference introduced by an environment variable's value. Callers use it to reject a
         /// placeholder that would otherwise be passed to the database as a literal.
         /// </summary>
-        public List<string> UnresolvedConnectionStringReferences { get; init; } = new();
+        public IReadOnlyList<string> UnresolvedConnectionStringReferences => UnresolvedConnectionStringReferenceSink;
+
+        /// <summary>
+        /// Backing list for <see cref="UnresolvedConnectionStringReferences"/>. The loader shares it with the
+        /// settings it rebuilds once the `azure-key-vault` options are known, so the caller still sees the result.
+        /// </summary>
+        internal List<string> UnresolvedConnectionStringReferenceSink { get; init; } = new();
 
         /// <summary>
         /// True only while the data source's connection-string field is being deserialized, so that
@@ -122,7 +128,7 @@ namespace Azure.DataApiBuilder.Config
         {
             if (IsReadingConnectionString)
             {
-                UnresolvedConnectionStringReferences.Add(reference);
+                UnresolvedConnectionStringReferenceSink.Add(reference);
             }
 
             return reference;

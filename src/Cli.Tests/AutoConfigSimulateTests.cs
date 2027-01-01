@@ -316,7 +316,7 @@ public class AutoConfigSimulateTests
         // Assert
         Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
         AssertErrorLogged(loggerMock, "Failed to query the database");
-        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+        AssertErrorNotLogged(loggerMock, "The connection string references");
     }
 
     /// <summary>
@@ -342,7 +342,7 @@ public class AutoConfigSimulateTests
         // Assert
         Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
         AssertErrorLogged(loggerMock, "Failed to query the database");
-        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+        AssertErrorNotLogged(loggerMock, "The connection string references");
     }
 
     /// <summary>
@@ -457,7 +457,7 @@ public class AutoConfigSimulateTests
         // Assert
         Assert.IsFalse(success, "No database is listening, so the simulation cannot succeed.");
         AssertErrorLogged(loggerMock, "Failed to query the database");
-        AssertErrorNotLogged(loggerMock, "The connection string in the config file references");
+        AssertErrorNotLogged(loggerMock, "The connection string references");
     }
 
     /// <summary>

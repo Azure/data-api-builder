@@ -293,7 +293,7 @@ public abstract class RuntimeConfigLoader
                     // configs still defer Application Name injection to the top-level load.
                     SkipApplicationNameInjection = replacementSettings.SkipApplicationNameInjection,
                     // Share the caller's list so references left unresolved by this rebuilt instance reach the caller.
-                    UnresolvedConnectionStringReferences = replacementSettings.UnresolvedConnectionStringReferences
+                    UnresolvedConnectionStringReferenceSink = replacementSettings.UnresolvedConnectionStringReferenceSink
                 };
             }
         }

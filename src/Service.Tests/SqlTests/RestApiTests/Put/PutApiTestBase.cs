@@ -3,6 +3,7 @@
 
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Azure.DataApiBuilder.Config.ObjectModel;
 using Azure.DataApiBuilder.Core.Services;
@@ -19,7 +20,86 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Put
     [TestClass]
     public abstract class PutApiTestBase : RestApiTestBase
     {
+        private const string KEY_ONLY_ROLE = "key_only_put";
+
+        protected static RuntimeConfig ConfigureKeyOnlyPut(RuntimeConfig config)
+        {
+            Dictionary<string, Entity> entities = new(config.Entities.Entities);
+            Entity notebook = entities["Notebook"];
+            entities["Notebook"] = notebook with
+            {
+                Permissions =
+                [
+                    .. notebook.Permissions,
+                    new EntityPermission(KEY_ONLY_ROLE,
+                    [
+                        new(EntityActionOperation.Create, null, null),
+                        new(EntityActionOperation.Read, null, null),
+                        new(EntityActionOperation.Update,
+                            new EntityActionFields(Exclude: ["notebookname", "color", "ownername"]),
+                            new EntityActionPolicy(Database: "@item.id ne 1"))
+                    ])
+                ]
+            };
+            return config with { Entities = new RuntimeEntities(entities) };
+        }
+
         public abstract string GetUniqueDbErrorMessage();
+
+        [DataTestMethod]
+        [DataRow(9001, HttpStatusCode.Created, null, null, null, false)]
+        [DataRow(2, HttpStatusCode.OK, "Notebook2", "green", "Ani", false)]
+        [DataRow(2, HttpStatusCode.OK, "Notebook2", "green", "Ani", true)]
+        public async Task PutOne_KeyOnly_CreatesOrPreservesRow(
+            int id, HttpStatusCode status, string notebookName, string color, string ownerName, bool ifMatch)
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: $"id/{id}",
+                queryString: null,
+                entityNameOrPath: "Notebook",
+                sqlQuery: $"SELECT id, notebookname, color, ownername FROM notebooks WHERE id = {id}",
+                operationType: EntityActionOperation.Upsert,
+                headers: ifMatch ? new HeaderDictionary { ["If-Match"] = "*" } : null,
+                requestBody: "{}",
+                expectedStatusCode: status,
+                expectJson: false,
+                clientRoleHeader: KEY_ONLY_ROLE,
+                verifyHttpStatusCode: true);
+
+            await AssertNotebookAsync(id, notebookName, color, ownerName);
+        }
+
+        [TestMethod]
+        public async Task PutOne_KeyOnly_RejectsExistingRowWhenUpdatePolicyFails()
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: "id/1",
+                queryString: null,
+                entityNameOrPath: "Notebook",
+                sqlQuery: string.Empty,
+                operationType: EntityActionOperation.Upsert,
+                requestBody: "{}",
+                exceptionExpected: true,
+                expectedErrorMessage: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                expectedStatusCode: HttpStatusCode.Forbidden,
+                expectedSubStatusCode: DataApiBuilderException.SubStatusCodes.DatabasePolicyFailure.ToString(),
+                clientRoleHeader: KEY_ONLY_ROLE,
+                verifyHttpStatusCode: true);
+
+            await AssertNotebookAsync(1, "Notebook1", "red", "Sean");
+        }
+
+        private static async Task AssertNotebookAsync(int id, string notebookName, string color, string ownerName)
+        {
+            string result = await GetDatabaseResultAsync(
+                $"SELECT notebookname, color, ownername FROM notebooks WHERE id = {id}", expectJson: false);
+            using JsonDocument document = JsonDocument.Parse(result);
+            Assert.AreEqual(1, document.RootElement.GetArrayLength());
+            JsonElement row = document.RootElement[0];
+            Assert.AreEqual(notebookName, row.GetProperty("notebookname").GetString());
+            Assert.AreEqual(color, row.GetProperty("color").GetString());
+            Assert.AreEqual(ownerName, row.GetProperty("ownername").GetString());
+        }
 
         #region Positive Tests
 

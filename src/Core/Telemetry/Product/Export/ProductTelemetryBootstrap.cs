@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using Azure.DataApiBuilder.Config.Telemetry;
 
 namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
@@ -13,30 +14,39 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
         internal const string OPT_OUT_VARIABLE = ProductTelemetryPolicy.OPT_OUT_ENV_VAR;
         internal const string CONNECTION_STRING_VARIABLE = "DAB_PRODUCT_TELEMETRY_CONNECTION_STRING";
 
-        internal static bool TryGetDestination([NotNullWhen(true)] out ApplicationInsightsTelemetryDestination? destination)
-            => TryGetDestination(Environment.GetEnvironmentVariable, out destination);
+        /// <summary>Assembly metadata key the release pipeline sets on the CLI and engine assemblies.</summary>
+        internal const string RELEASE_CONNECTION_STRING_METADATA = "DabProductTelemetryConnectionString";
+
+        /// <summary>
+        /// On by default when the release pipeline embedded a destination in the host's assembly.
+        /// Builds from source have none and send nothing; DAB_TELEMETRY_OPT_OUT always wins.
+        /// </summary>
+        internal static bool TryGetDestination(Assembly productAssembly, [NotNullWhen(true)] out ApplicationInsightsTelemetryDestination? destination)
+            => TryGetDestination(Environment.GetEnvironmentVariable, () => GetReleaseConnectionString(productAssembly), out destination);
 
         /// <summary>Test seam for optional environment failures and short-circuiting, without changing process settings.</summary>
         internal static bool TryGetDestination(
             Func<string, string?> readEnvironmentVariable,
+            Func<string?> readReleaseConnectionString,
             [NotNullWhen(true)] out ApplicationInsightsTelemetryDestination? destination)
         {
             destination = null;
             try
             {
                 ArgumentNullException.ThrowIfNull(readEnvironmentVariable);
+                ArgumentNullException.ThrowIfNull(readReleaseConnectionString);
                 string? optOut = readEnvironmentVariable(OPT_OUT_VARIABLE);
-                if (ProductTelemetryPolicy.IsOptedOut(optOut) ||
-                    !ProductTelemetryPolicy.IsSyntheticCollectionEnabled(readEnvironmentVariable(TEST_MODE_VARIABLE), optOut) ||
-                    !EngineTelemetryApplicationInsightsExporter.AreSdkStatisticsDisabled(readEnvironmentVariable))
+                if (ProductTelemetryPolicy.IsOptedOut(optOut))
                 {
                     return false;
                 }
 
-                // Do not even read routing when collection has been vetoed. Customer Application
-                // Insights configuration is never a fallback for the product's explicit destination.
-                return ApplicationInsightsTelemetryDestination.TryParse(
-                    readEnvironmentVariable(CONNECTION_STRING_VARIABLE), out destination);
+                // Test mode routes only to its explicit destination, never falling back to the release
+                // destination. Customer Application Insights configuration is never a fallback either.
+                string? connectionString = ProductTelemetryPolicy.IsSyntheticCollectionEnabled(readEnvironmentVariable(TEST_MODE_VARIABLE), optOut)
+                    ? readEnvironmentVariable(CONNECTION_STRING_VARIABLE)
+                    : readReleaseConnectionString();
+                return ApplicationInsightsTelemetryDestination.TryParse(connectionString, out destination);
             }
             catch (Exception)
             {
@@ -45,5 +55,9 @@ namespace Azure.DataApiBuilder.Core.Telemetry.Product.Export
                 return false;
             }
         }
+
+        internal static string? GetReleaseConnectionString(Assembly productAssembly) => productAssembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(attribute => attribute.Key == RELEASE_CONNECTION_STRING_METADATA)?.Value;
     }
 }

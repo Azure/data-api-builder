@@ -91,9 +91,10 @@ namespace Azure.DataApiBuilder.Core.Services
 
         /// <summary>
         /// Maps an entity name to a DatabaseObject.
+        /// Entity names are identifiers, compared ordinally as in the runtime config and authorization.
         /// </summary>
         public virtual Dictionary<string, DatabaseObject> EntityToDatabaseObject { get; set; } =
-            new(StringComparer.InvariantCulture);
+            new(StringComparer.Ordinal);
 
         protected readonly ILogger<ISqlMetadataProvider> _logger;
 

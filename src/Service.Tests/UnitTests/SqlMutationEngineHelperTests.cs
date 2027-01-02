@@ -371,6 +371,48 @@ namespace Azure.DataApiBuilder.Service.Tests.UnitTests
             Assert.AreEqual(0, structure.ReferencedRelationships.Count);
         }
 
+        /// <summary>
+        /// Verifies entity names differing only by case are not treated as the same referencing entity.
+        /// </summary>
+        [TestMethod]
+        public void DetermineRelationships_CaseDistinctReferencingTargetIsReferencing()
+        {
+            DatabaseTable sourceTable = new("dbo", "books") { TableDefinition = new() };
+            DatabaseTable targetTable = new("dbo", "book_notes") { TableDefinition = new() };
+            RelationshipMetadata relationshipMetadata = new();
+            relationshipMetadata.TargetEntityToFkDefinitionMap["book"] = new()
+            {
+                new ForeignKeyDefinition
+                {
+                    Pair = new(referencingDbObject: targetTable, referencedDbObject: sourceTable),
+                    ReferencingColumns = new() { "book_id" },
+                    ReferencedColumns = new() { "id" }
+                }
+            };
+            sourceTable.TableDefinition.SourceEntityRelationshipMap["Book"] = relationshipMetadata;
+            Mock<ISqlMetadataProvider> metadata = new();
+            metadata.Setup(x => x.GetEntityNamesAndDbObjects()).Returns(new Dictionary<string, DatabaseObject>(StringComparer.Ordinal)
+            {
+                ["Book"] = sourceTable,
+                ["book"] = targetTable
+            });
+            MultipleCreateStructure structure = new("Book", string.Empty, new Dictionary<string, object?> { ["notes"] = new object() });
+            Dictionary<string, EntityRelationship> relationships = new()
+            {
+                ["notes"] = new(Cardinality.Many, "book", null, null, null, null, null)
+            };
+
+            InvokeStatic<object?>("DetermineReferencedAndReferencingRelationships",
+                new Mock<IMiddlewareContext>().Object,
+                structure,
+                metadata.Object,
+                relationships,
+                new List<ObjectFieldNode> { new("notes", new ObjectValueNode()) });
+
+            Assert.AreEqual(1, structure.ReferencingRelationships.Count);
+            Assert.AreEqual(0, structure.ReferencedRelationships.Count);
+        }
+
         [TestMethod]
         public void MultipleCreateArgumentParsing_MissingRootFieldThrowsBadRequest()
         {

@@ -38,6 +38,215 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
 
         #region Tests
         /// <summary>
+        /// Every selection on a nested relationship requires read permission on the target entity,
+        /// including selections that don't reference a field of that entity.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { hasNextPage }", DisplayName = "Many-many hasNextPage")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors(first: 1) { endCursor }", DisplayName = "Many-many endCursor")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { __typename } }", DisplayName = "Many-many item typename")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors { items { id } }", DisplayName = "Many-many item field")]
+        [DataRow("TestNestedFilterChained_EntityReadForbidden", "publishers { __typename }", DisplayName = "Many-one typename")]
+        [DataRow("TestFieldExcludedForAggregation", "authors { hasNextPage }", DisplayName = "Role absent from target entity")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "authors(after: \"W10=\") { hasNextPage }", DisplayName = "Denied before arguments are processed")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "... on bookNF { id } authors { hasNextPage }", DisplayName = "Relationship after a fragment")]
+        [DataRow("TestNestedFilter_EntityReadForbidden", "...idInfo authors { hasNextPage }", DisplayName = "Relationship after a fragment spread")]
+        public async Task NestedRelationshipRequiresReadPermission(string role, string selection)
+        {
+            string query = $"{{ booksNF(first: 1) {{ items {{ {selection} }} }} }}";
+            if (selection.Contains("...idInfo"))
+            {
+                query += " fragment idInfo on bookNF { id }";
+            }
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: role);
+
+            SqlTestHelper.TestForErrorInGraphQLResponse(
+                result.ToString(),
+                message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                statusCode: nameof(DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed));
+        }
+
+        /// <summary>
+        /// Nested relationships remain available to roles with read permission on the target entity,
+        /// whether configured explicitly or inherited.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("anonymous", false, "series", "comics", DisplayName = "Anonymous permission")]
+        [DataRow("authenticated", true, "booksNF", "authors", DisplayName = "Explicit permission")]
+        [DataRow("unconfigured_role", true, "booksNF", "authors", DisplayName = "Inherited permission")]
+        public async Task NestedRelationshipAllowsReadPermission(string role, bool isAuthenticated, string queryName, string relationship)
+        {
+            string filter = queryName == "series" ? "id: { eq: 3001 }" : "id: { eq: 2 }";
+            string query = $"{{ {queryName}(first: 1, filter: {{ {filter} }}) {{ items {{ {relationship}(first: 1) {{ hasNextPage endCursor items {{ __typename }} }} }} }} }}";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, queryName, isAuthenticated, clientRoleHeader: role);
+
+            JsonElement parentItems = result.GetProperty("items");
+            Assert.AreEqual(1, parentItems.GetArrayLength(), result.ToString());
+
+            JsonElement relationshipPayload = parentItems[0].GetProperty(relationship);
+            Assert.AreEqual(JsonValueKind.Object, relationshipPayload.ValueKind, result.ToString());
+            Assert.AreEqual(JsonValueKind.Array, relationshipPayload.GetProperty("items").ValueKind, result.ToString());
+            Assert.IsTrue(relationshipPayload.GetProperty("items").GetArrayLength() > 0, result.ToString());
+            Assert.AreEqual(JsonValueKind.String, relationshipPayload.GetProperty("items")[0].GetProperty("__typename").ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// An entity readable by 'anonymous' is readable through a relationship by every role,
+        /// even when the role's own permissions on it don't include read.
+        /// </summary>
+        [TestMethod]
+        public async Task NestedRelationshipAllowsPublicEntity()
+        {
+            string query = "{ booksNF(first: 1, filter: { id: { eq: 2 } }) { items { websiteplacement { __typename } } } }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "authenticated");
+
+            JsonElement parentItems = result.GetProperty("items");
+            Assert.AreEqual(1, parentItems.GetArrayLength(), result.ToString());
+            Assert.AreEqual("BookWebsitePlacement", parentItems[0].GetProperty("websiteplacement").GetProperty("__typename").GetString(), result.ToString());
+        }
+
+        /// <summary>
+        /// An excluded occurrence of a merged by-primary-key root field must not hide fields
+        /// selected by another executable occurrence.
+        /// </summary>
+        [TestMethod]
+        public async Task ExcludedByPrimaryKeyOccurrenceDoesNotHideExecutableFields()
+        {
+            string query = @"{
+                book_by_pk(id: 2) @skip(if: true) {
+                    title
+                }
+                book_by_pk(id: 2) {
+                    title
+                    authors(first: 1) {
+                        items {
+                            name
+                        }
+                    }
+                }
+                book_by_pk(id: 2) {
+                    authors(first: 1) {
+                        items {
+                            birthdate
+                        }
+                    }
+                }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "book_by_pk", isAuthenticated: false);
+
+            Assert.AreEqual("Also Awesome book", result.GetProperty("title").GetString(), result.ToString());
+            JsonElement authors = result.GetProperty("authors").GetProperty("items");
+            Assert.AreEqual(1, authors.GetArrayLength(), result.ToString());
+            Assert.AreEqual("Aniruddh", authors[0].GetProperty("name").GetString(), result.ToString());
+            Assert.AreEqual(JsonValueKind.String, authors[0].GetProperty("birthdate").ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// Selections removed by @skip or @include don't require permissions.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("items { id authors @skip(if: true) { hasNextPage } }", DisplayName = "Skipped relationship")]
+        [DataRow("items { id authors @include(if: $no) { hasNextPage } }", DisplayName = "Variable-driven include")]
+        [DataRow("items { id ... @include(if: false) { authors { hasNextPage } } }", DisplayName = "Excluded inline fragment")]
+        [DataRow("items { id ...authorInfo @skip(if: true) }", DisplayName = "Excluded fragment spread")]
+        [DataRow("items @skip(if: true) { authors { hasNextPage } } hasNextPage", DisplayName = "Skipped items")]
+        public async Task NestedRelationshipExcludedByDirectiveIsNotAuthorized(string selection)
+        {
+            string query = (selection.Contains("$no") ? "query($no: Boolean = false) " : string.Empty)
+                + $"{{ booksNF(first: 1) {{ {selection} }} }}"
+                + (selection.Contains("...authorInfo") ? " fragment authorInfo on bookNF { authors { hasNextPage } }" : string.Empty);
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestNestedFilter_EntityReadForbidden");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// An excluded 'items' alias doesn't affect the columns fetched for an executed one.
+        /// </summary>
+        [TestMethod]
+        public async Task ExcludedItemsAliasDoesNotAffectExecutedItems()
+        {
+            string query = "{ booksNF(first: 1) { visible: items { title } hidden: items @skip(if: true) { title } } }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true);
+
+            Assert.AreEqual(JsonValueKind.String, result.GetProperty("visible")[0].GetProperty("title").ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A root field occurrence inside an excluded conditional fragment doesn't require permissions.
+        /// </summary>
+        [TestMethod]
+        public async Task RootOccurrenceInExcludedFragmentIsNotAuthorized()
+        {
+            string query = @"query($no: Boolean = false) {
+                booksNF(first: 1) { items { id } }
+                ... @include(if: $no) { booksNF(first: 1) { items { authors { hasNextPage } } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestNestedFilter_EntityReadForbidden");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A skipped aggregation in a repeated root field occurrence doesn't require permissions.
+        /// </summary>
+        [TestMethod]
+        public async Task SkippedAggregationInRepeatedRootFieldIsNotAuthorized()
+        {
+            string query = @"query($yes: Boolean = true, $omit: Boolean = true) {
+                booksNF { groupBy { aggregations { max(field: id) } } }
+                booksNF @include(if: $yes) { groupBy { aggregations { min(field: publisher_id) @skip(if: $omit) } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true, clientRoleHeader: "TestFieldExcludedForAggregation");
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A groupBy whose only aggregation is skipped still produces a valid query returning one aggregate row.
+        /// </summary>
+        [TestMethod]
+        public async Task GroupByWithOnlySkippedAggregationReturnsAggregateRow()
+        {
+            string query = @"query($omit: Boolean = true) {
+                booksNF { groupBy { aggregations { max(field: id) @skip(if: $omit) } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true);
+
+            JsonElement groupBy = result.GetProperty("groupBy");
+            Assert.AreEqual(1, groupBy.GetArrayLength(), result.ToString());
+            Assert.AreEqual(JsonValueKind.Object, groupBy[0].GetProperty("aggregations").ValueKind, result.ToString());
+        }
+
+        /// <summary>
+        /// A relationship selected both inside an included inline fragment and directly is queried once.
+        /// </summary>
+        [TestMethod]
+        public async Task RelationshipInIncludedFragmentAndSiblingIsMerged()
+        {
+            string query = @"query($yes: Boolean = true) {
+                book_by_pk(id: 2) {
+                    ... @include(if: $yes) { authors(first: 1) { items { name } } }
+                    authors(first: 1) { items { name } }
+                }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "book_by_pk", isAuthenticated: false);
+
+            Assert.AreEqual(JsonValueKind.Object, result.ValueKind, result.ToString());
+            Assert.AreEqual("Aniruddh", result.GetProperty("authors").GetProperty("items")[0].GetProperty("name").GetString(), result.ToString());
+        }
+
+        /// <summary>
         /// Endpoint-level boundary test for the GraphQL nested-filter depth guard.
         /// A filter nesting the maximum allowed number of relationship levels (20) executes and returns HTTP 200,
         /// while one additional level (21) is rejected with HTTP 400 and a DatabaseInputError code.

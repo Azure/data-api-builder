@@ -15,6 +15,8 @@ using Azure.DataApiBuilder.Service.GraphQLBuilder;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.GraphQLTypes;
 using Azure.DataApiBuilder.Service.GraphQLBuilder.Queries;
 using Azure.DataApiBuilder.Service.Services;
+using HotChocolate.Execution;
+using HotChocolate.Execution.Processing;
 using HotChocolate.Language;
 using HotChocolate.Resolvers;
 using Microsoft.AspNetCore.Http;
@@ -133,7 +135,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 // all subqueries in this query.
                 new IncrementingInteger(),
                 runtimeConfigProvider,
-                gQLFilterParser)
+                gQLFilterParser,
+                rootQueryFields: GetIncludedRootSyntaxNodes(ctx))
         {
             // support identification of entities by primary key when query is non list type nor paginated
             // only perform this action for the outermost query as subqueries shouldn't provide primary key search
@@ -174,7 +177,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             IsMultipleCreateOperation = isMultipleCreateOperation;
 
             ObjectField schemaField = _ctx.Selection.Field;
-            FieldNode? queryField = _ctx.Selection.RequireFieldNode();
+            FieldNode? queryField = MergeExecutableRootFields(GetIncludedRootSyntaxNodes(ctx), schemaField.Type.NamedType() as ObjectType);
 
             IOutputType outputType = schemaField.Type;
             _underlyingFieldType = outputType.NamedType<ObjectType>();
@@ -189,7 +192,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     ProcessPaginationFields(queryField.SelectionSet.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
-                    queryField = ExtractQueryField(queryField);
+                    queryField = ExtractExecutedQueryField(queryField);
                 }
 
                 schemaField = ExtractItemsSchemaField(schemaField);
@@ -227,7 +230,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
 
             // SelectionSet will not be null when a field is not a leaf.
             // There may be another entity to resolve as a sub-query.
-            if (queryField != null && queryField.SelectionSet != null)
+            if (queryField != null && queryField.SelectionSet != null && !IsExcludedFromExecution(queryField))
             {
                 AddGraphQLFields(queryField.SelectionSet.Selections, runtimeConfigProvider);
             }
@@ -414,7 +417,8 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 IncrementingInteger counter,
                 RuntimeConfigProvider runtimeConfigProvider,
                 GQLFilterParser gQLFilterParser,
-                string entityName = "")
+                string entityName = "",
+                IReadOnlyList<FieldNode>? rootQueryFields = null)
             : this(sqlMetadataProvider,
                   authorizationResolver,
                   gQLFilterParser,
@@ -424,6 +428,11 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                   counter: counter)
         {
             _ctx = ctx;
+            if (rootQueryFields is not null)
+            {
+                queryField = MergeExecutableRootFields(rootQueryFields, schemaField.Type.NamedType() as ObjectType);
+            }
+
             IOutputType outputType = schemaField.Type;
             _underlyingFieldType = outputType.NamedType<ObjectType>();
 
@@ -441,7 +450,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                     ProcessPaginationFields(queryField.SelectionSet.Selections);
 
                     // override schemaField and queryField with the schemaField and queryField of *Connection.items
-                    queryField = ExtractQueryField(queryField);
+                    queryField = ExtractExecutedQueryField(queryField);
                 }
 
                 schemaField = ExtractItemsSchemaField(schemaField);
@@ -482,7 +491,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                 {
                     ProcessGroupByField(queryField, ctx, authorizationResolver);
                 }
-                else
+                else if (!IsExcludedFromExecution(queryField))
                 {
                     AddGraphQLFields(queryField.SelectionSet.Selections, runtimeConfigProvider);
                 }
@@ -567,6 +576,20 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             if (!Columns.Any() && !isGroupByQuery)
             {
                 AddColumn(PrimaryKey()[0]);
+            }
+            else if (!Columns.Any() && GroupByMetadata.Aggregations.Count == 0)
+            {
+                // Every projection of this groupBy was skipped. An unrequested aggregate keeps the SELECT list
+                // valid while preserving the single row an ungrouped aggregate query returns.
+                AggregationColumn placeholder = new(
+                    DatabaseObject.SchemaName,
+                    DatabaseObject.Name,
+                    PrimaryKey()[0],
+                    AggregationType.count,
+                    "__dab_placeholder",
+                    false,
+                    SourceAlias);
+                GroupByMetadata.Aggregations.Add(new AggregationOperation(placeholder, having: new List<Predicate>()));
             }
 
             ParametrizeColumns();
@@ -757,6 +780,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         {
             foreach (ISelectionNode node in selections)
             {
+                // Fragments and relationships which won't be executed must not be queried or authorized.
+                if (node is not FieldNode { SelectionSet: null } && IsExcludedFromExecution(node))
+                {
+                    continue;
+                }
+
                 if (node.Kind == SyntaxKind.FragmentSpread)
                 {
                     if (_ctx == null)
@@ -776,14 +805,14 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                         .First();
 
                     AddGraphQLFields(fragmentDocumentNode.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind == SyntaxKind.InlineFragment)
                 {
                     InlineFragmentNode inlineFragment = (InlineFragmentNode)node;
                     AddGraphQLFields(inlineFragment.SelectionSet.Selections, runtimeConfigProvider);
-                    return;
+                    continue;
                 }
 
                 if (node.Kind != SyntaxKind.Field)
@@ -827,6 +856,9 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                             statusCode: HttpStatusCode.InternalServerError,
                             subStatusCode: DataApiBuilderException.SubStatusCodes.UnexpectedError);
                     }
+
+                    // Authorize before the subquery is built, so that its arguments aren't processed for a denied role.
+                    ValidateReadPermissionForNestedEntity(GetRelationshipTargetEntityName(subschemaField));
 
                     IDictionary<string, object?> subqueryParams = ExecutionHelper.GetParametersFromSchemaAndQueryFields(subschemaField, field, _ctx.Variables);
                     SqlQueryStructure subquery = new(
@@ -877,6 +909,267 @@ namespace Azure.DataApiBuilder.Core.Resolvers
                               label: fieldName,
                               tableAlias: subqueryAlias));
                 }
+            }
+        }
+
+        private static string GetRelationshipTargetEntityName(ObjectField relationshipField)
+        {
+            ObjectType targetType = relationshipField.Type.NamedType<ObjectType>();
+            if (QueryBuilder.IsPaginationType(targetType))
+            {
+                targetType = ExtractItemsSchemaField(relationshipField).Type.NamedType<ObjectType>();
+            }
+
+            return GraphQLUtils.TryExtractGraphQLFieldModelName(targetType.Directives, out string? modelName)
+                ? modelName
+                : targetType.Name;
+        }
+
+        /// <summary>
+        /// ExtractQueryField keeps the last 'items' selection of a connection. When that one is excluded
+        /// by a directive, use an aliased 'items' selection which is executed instead.
+        /// </summary>
+        private FieldNode? ExtractExecutedQueryField(FieldNode connectionField)
+        {
+            FieldNode? queryField = ExtractQueryField(connectionField);
+            if (queryField?.Name.Value != QueryBuilder.PAGINATION_FIELD_NAME || !IsExcludedFromExecution(queryField))
+            {
+                return queryField;
+            }
+
+            return connectionField.SelectionSet!.Selections
+                .OfType<FieldNode>()
+                .LastOrDefault(field => field.Name.Value == QueryBuilder.PAGINATION_FIELD_NAME && !IsExcludedFromExecution(field))
+                ?? queryField;
+        }
+
+        /// <summary>
+        /// Whether a @skip or @include directive removes the selection from the request.
+        /// </summary>
+        private bool IsExcludedFromExecution(ISelectionNode node)
+        {
+            IReadOnlyList<DirectiveNode> directives = node switch
+            {
+                FieldNode field => field.Directives,
+                FragmentSpreadNode fragmentSpread => fragmentSpread.Directives,
+                InlineFragmentNode inlineFragment => inlineFragment.Directives,
+                _ => Array.Empty<DirectiveNode>()
+            };
+
+            foreach (DirectiveNode directive in directives)
+            {
+                bool isSkip = directive.Name.Value == "skip";
+                if (!isSkip && directive.Name.Value != "include")
+                {
+                    continue;
+                }
+
+                IValueNode condition = directive.Arguments.First(argument => argument.Name.Value == "if").Value;
+                if (condition is VariableNode variable)
+                {
+                    condition = _ctx!.Variables.GetValue<IValueNode>(variable.Name.Value);
+                }
+
+                // @skip excludes when true, @include excludes when false.
+                if (condition is BooleanValueNode boolean && boolean.Value == isSkip)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Backing syntax nodes of the root selection whose enclosing conditional fragments are active for this request.
+        /// </summary>
+        private static IReadOnlyList<FieldNode> GetIncludedRootSyntaxNodes(IMiddlewareContext ctx)
+        {
+            ConditionFlags includeFlags = ctx.IncludeConditionFlags;
+            List<FieldNode> includedNodes = new();
+            foreach (FieldSelectionNode syntaxNode in ctx.Selection.SyntaxNodes)
+            {
+                if (IsPathIncluded(syntaxNode.PathConditionFlags, includeFlags))
+                {
+                    includedNodes.Add(syntaxNode.Node);
+                }
+            }
+
+            return includedNodes;
+        }
+
+        /// <summary>
+        /// A path is included when every condition flag it requires, including those in overflow words,
+        /// is set for the request. Mirrors Hot Chocolate's Selection.IsIncluded(ConditionFlags).
+        /// </summary>
+        private static bool IsPathIncluded(ConditionFlags pathFlags, ConditionFlags includeFlags)
+        {
+            if ((pathFlags.Word0 & includeFlags.Word0) != pathFlags.Word0)
+            {
+                return false;
+            }
+
+            ulong[]? pathOverflow = pathFlags.Overflow;
+            if (pathOverflow is null)
+            {
+                return true;
+            }
+
+            ulong[]? requestOverflow = includeFlags.Overflow;
+            for (int i = 0; i < pathOverflow.Length; i++)
+            {
+                ulong requestWord = requestOverflow is not null && i < requestOverflow.Length ? requestOverflow[i] : 0UL;
+                if ((pathOverflow[i] & requestWord) != pathOverflow[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private FieldNode? MergeExecutableRootFields(IReadOnlyList<FieldNode> rootQueryFields, ObjectType? rootType)
+        {
+            List<FieldNode> executableRootFields = rootQueryFields
+                .Where(rootQueryField => !IsExcludedFromExecution(rootQueryField))
+                .ToList();
+            if (executableRootFields.Count == 0)
+            {
+                return null;
+            }
+
+            FieldNode firstRootField = executableRootFields[0];
+            if (firstRootField.SelectionSet is null)
+            {
+                return firstRootField;
+            }
+
+            IEnumerable<ISelectionNode> rootSelections = executableRootFields
+                .Where(rootQueryField => rootQueryField.SelectionSet is not null)
+                .SelectMany(rootQueryField => rootQueryField.SelectionSet!.Selections);
+            return firstRootField.WithSelectionSet(
+                new SelectionSetNode(MergeExecutableSelectionNodes(rootSelections.ToArray(), rootType)));
+        }
+
+        /// <summary>
+        /// Normalizes selections to the executed fields: excluded selections are dropped, executable fragments
+        /// are expanded into the enclosing selection set and fields sharing a response name are combined.
+        /// </summary>
+        private IReadOnlyList<ISelectionNode> MergeExecutableSelectionNodes(IReadOnlyList<ISelectionNode> selections, ObjectType? parentType)
+        {
+            // Group occurrences by response name first so that each combined child selection set is merged once.
+            List<List<FieldNode>> fieldGroups = new();
+            Dictionary<string, List<FieldNode>> fieldGroupsByResponseName = new(StringComparer.Ordinal);
+            foreach (FieldNode field in ExpandExecutableFields(selections, parentType))
+            {
+                string responseName = field.Alias?.Value ?? field.Name.Value;
+                if (!fieldGroupsByResponseName.TryGetValue(responseName, out List<FieldNode>? fieldGroup))
+                {
+                    fieldGroup = new();
+                    fieldGroupsByResponseName.Add(responseName, fieldGroup);
+                    fieldGroups.Add(fieldGroup);
+                }
+
+                fieldGroup.Add(field);
+            }
+
+            List<ISelectionNode> mergedSelections = new(fieldGroups.Count);
+            foreach (List<FieldNode> fieldGroup in fieldGroups)
+            {
+                FieldNode firstField = fieldGroup[0];
+                if (firstField.SelectionSet is null)
+                {
+                    mergedSelections.Add(firstField);
+                    continue;
+                }
+
+                ObjectType? fieldType = parentType is not null && parentType.Fields.TryGetField(firstField.Name.Value, out ObjectField? schemaField)
+                    ? schemaField.Type.NamedType() as ObjectType
+                    : null;
+                ISelectionNode[] combinedSelections = fieldGroup
+                    .Where(field => field.SelectionSet is not null)
+                    .SelectMany(field => field.SelectionSet!.Selections)
+                    .ToArray();
+                mergedSelections.Add(firstField.WithSelectionSet(
+                    new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections, fieldType))));
+            }
+
+            return mergedSelections;
+        }
+
+        private IEnumerable<FieldNode> ExpandExecutableFields(IEnumerable<ISelectionNode> selections, ObjectType? parentType)
+        {
+            foreach (ISelectionNode selection in selections)
+            {
+                if (IsExcludedFromExecution(selection))
+                {
+                    continue;
+                }
+
+                SelectionSetNode? fragmentSelectionSet = selection switch
+                {
+                    InlineFragmentNode inlineFragment when IsTypeConditionApplicable(inlineFragment.TypeCondition, parentType)
+                        => inlineFragment.SelectionSet,
+                    FragmentSpreadNode fragmentSpread => GetApplicableFragmentSelectionSet(fragmentSpread, parentType),
+                    _ => null
+                };
+
+                if (selection is FieldNode field)
+                {
+                    yield return field;
+                }
+                else if (fragmentSelectionSet is not null)
+                {
+                    foreach (FieldNode fragmentField in ExpandExecutableFields(fragmentSelectionSet.Selections, parentType))
+                    {
+                        yield return fragmentField;
+                    }
+                }
+            }
+        }
+
+        private SelectionSetNode? GetApplicableFragmentSelectionSet(FragmentSpreadNode fragmentSpread, ObjectType? parentType)
+        {
+            FragmentDefinitionNode fragment = _ctx!.Operation.Document.Definitions
+                .OfType<FragmentDefinitionNode>()
+                .First(definition => definition.Name.Value == fragmentSpread.Name.Value);
+            return IsTypeConditionApplicable(fragment.TypeCondition, parentType) ? fragment.SelectionSet : null;
+        }
+
+        private bool IsTypeConditionApplicable(NamedTypeNode? typeCondition, ObjectType? parentType)
+        {
+            return typeCondition is null
+                || parentType is null
+                || (_ctx!.Schema.Types.TryGetType(typeCondition.Name.Value, out ITypeDefinition? conditionType)
+                    && conditionType.IsAssignableFrom(parentType));
+        }
+
+        /// <summary>
+        /// A relationship can be traversed only by a role which can read its target entity. This applies to
+        /// every selection on the relationship, including ones which reference none of the target's fields
+        /// such as hasNextPage or __typename.
+        /// </summary>
+        /// <param name="entityName">Target entity of the relationship.</param>
+        /// <exception cref="DataApiBuilderException">The role doesn't have read permission.</exception>
+        private void ValidateReadPermissionForNestedEntity(string entityName)
+        {
+            string role = Core.Authorization.AuthorizationResolver.GetRoleOfGraphQLRequest(_ctx!);
+
+            // Same rule as the @authorize directive of root queries, which is omitted (public) when
+            // 'anonymous' can read the entity.
+            List<string> readRoles = IAuthorizationResolver.GetRolesForOperation(
+                entityName,
+                EntityActionOperation.Read,
+                AuthorizationResolver.EntityPermissionsMap).ToList();
+            bool isReadAllowed = readRoles.Contains(Core.Authorization.AuthorizationResolver.ROLE_ANONYMOUS)
+                || AuthorizationResolver.IsRoleAllowedByDirective(role, readRoles);
+
+            if (!isReadAllowed)
+            {
+                throw new DataApiBuilderException(
+                    message: DataApiBuilderException.AUTHORIZATION_FAILURE,
+                    statusCode: HttpStatusCode.Forbidden,
+                    subStatusCode: DataApiBuilderException.SubStatusCodes.AuthorizationCheckFailed);
             }
         }
 

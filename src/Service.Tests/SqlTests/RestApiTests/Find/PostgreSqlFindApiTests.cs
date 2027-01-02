@@ -976,6 +976,16 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Find
                 "
             },
             {
+                "FindTestWithStringFunctionOnAllowedColumn",
+                @"
+                    SELECT json_agg(to_jsonb(subq)) AS data
+                    FROM (
+                        SELECT categoryid FROM " + _Composite_NonAutoGenPK_TableName + @"
+                        WHERE ""categoryName"" = 'Tales'
+                    ) AS subq
+                "
+            },
+            {
                 "FindWithSelectFieldsWithoutPKOnTableWithCompositePK",
                 @"
                     SELECT json_agg(to_jsonb(subq)) AS data

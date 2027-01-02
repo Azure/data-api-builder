@@ -556,6 +556,12 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Find
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER"
             },
             {
+                "FindTestWithStringFunctionOnAllowedColumn",
+                $"SELECT [categoryid] FROM {_Composite_NonAutoGenPK_TableName} " +
+                $"WHERE [categoryName] = 'Tales' " +
+                $"FOR JSON PATH, INCLUDE_NULL_VALUES"
+            },
+            {
                 "FindWithSelectFieldsWithoutPKOnTableWithCompositePK",
                 $"SELECT [categoryName] FROM {_Composite_NonAutoGenPK_TableName} " +
                 $"FOR JSON PATH, INCLUDE_NULL_VALUES"

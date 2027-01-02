@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Collections.Generic;
+using System.Net;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -637,6 +638,27 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.RestApiTests.Find
         public override string GetQuery(string key)
         {
             return _queryMap[key];
+        }
+
+        /// <summary>
+        /// String functions in $filter are not supported for DWSQL.
+        /// </summary>
+        [DataTestMethod]
+        [DataRow("contains(categoryName, 'ale')", DisplayName = "contains")]
+        [DataRow("startswith(categoryName, 'Tal')", DisplayName = "startswith")]
+        [DataRow("endswith(categoryName, 'les')", DisplayName = "endswith")]
+        public override async Task FindTestWithStringFunctionOnAllowedColumn(string filter)
+        {
+            await SetupAndRunRestApiTest(
+                primaryKeyRoute: string.Empty,
+                queryString: $"?$select=categoryid&$filter={filter}",
+                entityNameOrPath: _Composite_NonAutoGenPK_EntityPath,
+                sqlQuery: string.Empty,
+                exceptionExpected: true,
+                expectedErrorMessage: "$filter query parameter is not well formed.",
+                expectedStatusCode: HttpStatusCode.BadRequest,
+                clientRoleHeader: "authenticated"
+            );
         }
 
         #endregion

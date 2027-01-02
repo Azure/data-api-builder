@@ -30,6 +30,12 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             return _builder.QuoteIdentifier(ident);
         }
 
+        /// <inheritdoc />
+        public string BuildLikePredicate(string column, string pattern)
+        {
+            throw new NotSupportedException("LIKE patterns with escaped wildcards are not supported for DWSQL.");
+        }
+
         protected override string Build(OrderByColumn column, bool printDirection = true)
         {
             if (string.IsNullOrEmpty(column.TableSchema) && string.IsNullOrEmpty(column.TableName) && string.IsNullOrEmpty(column.TableAlias))

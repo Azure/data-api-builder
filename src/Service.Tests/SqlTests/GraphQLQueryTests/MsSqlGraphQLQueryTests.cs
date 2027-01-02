@@ -211,6 +211,23 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLQueryTests
         }
 
         /// <summary>
+        /// A groupBy whose only aggregation is skipped still produces a valid query returning one aggregate row.
+        /// </summary>
+        [TestMethod]
+        public async Task GroupByWithOnlySkippedAggregationReturnsAggregateRow()
+        {
+            string query = @"query($omit: Boolean = true) {
+                booksNF { groupBy { aggregations { max(field: id) @skip(if: $omit) } } }
+            }";
+
+            JsonElement result = await ExecuteGraphQLRequestAsync(query, "booksNF", isAuthenticated: true);
+
+            JsonElement groupBy = result.GetProperty("groupBy");
+            Assert.AreEqual(1, groupBy.GetArrayLength(), result.ToString());
+            Assert.AreEqual(JsonValueKind.Object, groupBy[0].GetProperty("aggregations").ValueKind, result.ToString());
+        }
+
+        /// <summary>
         /// A relationship selected both inside an included inline fragment and directly is queried once.
         /// </summary>
         [TestMethod]

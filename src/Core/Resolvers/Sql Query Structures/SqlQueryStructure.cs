@@ -177,7 +177,7 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             IsMultipleCreateOperation = isMultipleCreateOperation;
 
             ObjectField schemaField = _ctx.Selection.Field;
-            FieldNode? queryField = _ctx.Selection.RequireFieldNode();
+            FieldNode? queryField = MergeExecutableRootFields(GetIncludedRootSyntaxNodes(ctx), schemaField.Type.NamedType() as ObjectType);
 
             IOutputType outputType = schemaField.Type;
             _underlyingFieldType = outputType.NamedType<ObjectType>();
@@ -576,6 +576,20 @@ namespace Azure.DataApiBuilder.Core.Resolvers
             if (!Columns.Any() && !isGroupByQuery)
             {
                 AddColumn(PrimaryKey()[0]);
+            }
+            else if (!Columns.Any() && GroupByMetadata.Aggregations.Count == 0)
+            {
+                // Every projection of this groupBy was skipped. An unrequested aggregate keeps the SELECT list
+                // valid while preserving the single row an ungrouped aggregate query returns.
+                AggregationColumn placeholder = new(
+                    DatabaseObject.SchemaName,
+                    DatabaseObject.Name,
+                    PrimaryKey()[0],
+                    AggregationType.count,
+                    "__dab_placeholder",
+                    false,
+                    SourceAlias);
+                GroupByMetadata.Aggregations.Add(new AggregationOperation(placeholder, having: new List<Predicate>()));
             }
 
             ParametrizeColumns();
@@ -1043,34 +1057,41 @@ namespace Azure.DataApiBuilder.Core.Resolvers
         /// </summary>
         private IReadOnlyList<ISelectionNode> MergeExecutableSelectionNodes(IReadOnlyList<ISelectionNode> selections, ObjectType? parentType)
         {
-            List<ISelectionNode> mergedSelections = new();
-            Dictionary<string, int> fieldIndicesByResponseName = new(StringComparer.Ordinal);
-
+            // Group occurrences by response name first so that each combined child selection set is merged once.
+            List<List<FieldNode>> fieldGroups = new();
+            Dictionary<string, List<FieldNode>> fieldGroupsByResponseName = new(StringComparer.Ordinal);
             foreach (FieldNode field in ExpandExecutableFields(selections, parentType))
             {
-                ObjectType? fieldType = parentType is not null && parentType.Fields.TryGetField(field.Name.Value, out ObjectField? schemaField)
-                    ? schemaField.Type.NamedType() as ObjectType
-                    : null;
-                FieldNode mergedField = field.SelectionSet is null
-                    ? field
-                    : field.WithSelectionSet(new SelectionSetNode(MergeExecutableSelectionNodes(field.SelectionSet.Selections, fieldType)));
                 string responseName = field.Alias?.Value ?? field.Name.Value;
-                if (!fieldIndicesByResponseName.TryGetValue(responseName, out int existingIndex))
+                if (!fieldGroupsByResponseName.TryGetValue(responseName, out List<FieldNode>? fieldGroup))
                 {
-                    fieldIndicesByResponseName.Add(responseName, mergedSelections.Count);
-                    mergedSelections.Add(mergedField);
+                    fieldGroup = new();
+                    fieldGroupsByResponseName.Add(responseName, fieldGroup);
+                    fieldGroups.Add(fieldGroup);
+                }
+
+                fieldGroup.Add(field);
+            }
+
+            List<ISelectionNode> mergedSelections = new(fieldGroups.Count);
+            foreach (List<FieldNode> fieldGroup in fieldGroups)
+            {
+                FieldNode firstField = fieldGroup[0];
+                if (firstField.SelectionSet is null)
+                {
+                    mergedSelections.Add(firstField);
                     continue;
                 }
 
-                if (mergedSelections[existingIndex] is FieldNode existingField
-                    && existingField.SelectionSet is not null
-                    && mergedField.SelectionSet is not null)
-                {
-                    IEnumerable<ISelectionNode> combinedSelections = existingField.SelectionSet.Selections
-                        .Concat(mergedField.SelectionSet.Selections);
-                    mergedSelections[existingIndex] = existingField.WithSelectionSet(
-                        new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections.ToArray(), fieldType)));
-                }
+                ObjectType? fieldType = parentType is not null && parentType.Fields.TryGetField(firstField.Name.Value, out ObjectField? schemaField)
+                    ? schemaField.Type.NamedType() as ObjectType
+                    : null;
+                ISelectionNode[] combinedSelections = fieldGroup
+                    .Where(field => field.SelectionSet is not null)
+                    .SelectMany(field => field.SelectionSet!.Selections)
+                    .ToArray();
+                mergedSelections.Add(firstField.WithSelectionSet(
+                    new SelectionSetNode(MergeExecutableSelectionNodes(combinedSelections, fieldType))));
             }
 
             return mergedSelections;

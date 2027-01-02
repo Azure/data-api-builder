@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -35,6 +36,28 @@ namespace Azure.DataApiBuilder.Service.Tests.SqlTests.GraphQLMutationTests.Multi
         }
 
         #endregion
+
+        /// <summary>
+        /// The follow-up query of a many-type multiple create queries a relationship selected both inside an included
+        /// inline fragment and directly only once.
+        /// </summary>
+        [TestMethod]
+        public async Task ManyTypeMultipleCreateMergesRelationshipInIncludedFragmentAndSibling()
+        {
+            string mutation = @"mutation($yes: Boolean = true) {
+                createbooks(items: [{ title: ""Book #1"", publisher_id: 1234 }]) {
+                    items {
+                        title
+                        ... @include(if: $yes) { publishers { name } }
+                        publishers { name }
+                    }
+                }
+            }";
+
+            JsonElement actual = await ExecuteGraphQLRequestAsync(mutation, "createbooks", isAuthenticated: true);
+
+            Assert.AreEqual("Big Company", actual.GetProperty("items")[0].GetProperty("publishers").GetProperty("name").GetString(), actual.ToString());
+        }
 
         [TestMethod]
         public async Task MultipleCreateMutationWithManyToOneRelationship()
